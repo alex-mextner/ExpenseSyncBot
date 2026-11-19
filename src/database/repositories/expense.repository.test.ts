@@ -270,6 +270,45 @@ describe('ExpenseRepository', () => {
     });
   });
 
+  describe('getCategoryCurrencyTotals', () => {
+    test('preserves decimal totals and the inclusive group/category/currency/date scope', () => {
+      for (const currency of ['EUR', 'USD'] as const) {
+        expenseRepo.create(
+          makeExpense({ currency, amount: 0.1, eur_amount: 0.1, date: '2024-01-01' }),
+        );
+        expenseRepo.create(
+          makeExpense({ currency, amount: 0.24, eur_amount: 0.24, date: '2024-01-31' }),
+        );
+      }
+      expenseRepo.create(makeExpense({ category: 'Other', amount: 0.7, eur_amount: 0.7 }));
+      expenseRepo.create(makeExpense({ date: '2023-12-31', amount: 900, eur_amount: 900 }));
+      expenseRepo.create(makeExpense({ date: '2024-02-01', amount: 800, eur_amount: 800 }));
+      const otherGroup = groupRepo.create({ telegram_group_id: Date.now() + 20 });
+      const otherUser = userRepo.create({ telegram_id: Date.now() + 20, group_id: otherGroup.id });
+      expenseRepo.create(
+        makeExpense({
+          group_id: otherGroup.id,
+          user_id: otherUser.id,
+          amount: 700,
+          eur_amount: 700,
+        }),
+      );
+
+      const totals = expenseRepo.getCategoryCurrencyTotals(groupId, '2024-01-01', '2024-01-31');
+      expect(totals).toHaveLength(3);
+      expect(totals).toEqual(
+        expect.arrayContaining([
+          { category: 'Food', currency: 'EUR', amount: 0.34, eur_amount: 0.34 },
+          { category: 'Food', currency: 'USD', amount: 0.34, eur_amount: 0.34 },
+          { category: 'Other', currency: 'EUR', amount: 0.7, eur_amount: 0.7 },
+        ]),
+      );
+      expect(expenseRepo.getCategoryCurrencyTotals(groupId, '2020-01-01', '2020-01-31')).toEqual(
+        [],
+      );
+    });
+  });
+
   describe('getCategoryTotals', () => {
     test('returns category totals in EUR for date range', () => {
       expenseRepo.create(makeExpense({ category: 'Food', eur_amount: 30, date: '2024-01-10' }));

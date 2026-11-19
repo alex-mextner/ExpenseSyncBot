@@ -925,6 +925,7 @@ async function handleBulkCorrectionInput(
     }
   }
 
+  let correctionSaved = false;
   try {
     // Apply correction using AI — streams live JSON into the status message
     const newSummary = await applyCorrectionWithAI(
@@ -960,6 +961,7 @@ async function handleBulkCorrectionInput(
       ai_summary: JSON.stringify(newSummary),
       correction_history: JSON.stringify(correctionHistory),
     });
+    correctionSaved = true;
 
     // Format result message
     const summaryText = formatSummaryMessage(newSummary, items.length);
@@ -970,17 +972,28 @@ async function handleBulkCorrectionInput(
       reply_markup: createBulkEditKeyboard(queueItem.id),
     });
 
-    // Save message ID for buttons to work
-    if (sentMessage) {
-      database.photoQueue.update(queueItem.id, {
-        summary_message_id: sentMessage.message_id,
-      });
+    if (!sentMessage) {
+      throw new Error('[BULK_CORRECTION] Updated summary delivery was not acknowledged');
     }
+
+    // Save message ID for buttons to work
+    database.photoQueue.update(queueItem.id, {
+      summary_message_id: sentMessage.message_id,
+    });
 
     logger.info(`[BULK_CORRECTION] Correction applied successfully`);
   } catch (error) {
-    logger.error({ err: error }, '[BULK_CORRECTION] AI correction failed');
-    await statusWriter.finalize(
+    logger.error({ err: error }, '[BULK_CORRECTION] Correction response failed');
+    // A failed final edit may have already closed and removed the status message.
+    await statusWriter.close();
+    if (correctionSaved) {
+      await sendMessage(
+        '✅ Корректировка сохранена.\n\n' +
+          'Не удалось завершить обновление сводки. Повторять корректировку не нужно.',
+      );
+      return;
+    }
+    await sendMessage(
       '❌ Не удалось применить корректировку.\n\n' +
         'Попробуйте переформулировать. Например:\n' +
         '<code>перенеси салфетки в Хозтовары</code>\n' +

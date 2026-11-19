@@ -97,6 +97,7 @@ interface EnvConfig {
   CLAUDE_API_TOKEN: string;
   CLAUDE_API_TOKEN2: string;
   CLAUDE_BASE_URL: string;
+  AI_CLAUDE_TRANSPORT?: 'native' | 'openai';
   CLAUDE_MODEL: string;
   CLAUDE_FAST_MODEL: string;
   CLAUDE_VISION_MODEL: string;
@@ -127,6 +128,10 @@ interface EnvConfig {
   OPENROUTER_MODEL: string;
   OPENROUTER_FAST_MODEL: string;
 
+  // Jev approval remains disabled until the reviewed calibration policy passes.
+  JEV_API_KEY: string;
+  AI_GATEWAY_API_KEY: string;
+
   GITHUB_TOKEN: string;
   BOT_ADMIN_CHAT_ID: number | null;
   LARGE_TX_THRESHOLD_EUR: number;
@@ -145,6 +150,13 @@ function getEnvVariable(name: string, required = true): string {
   }
 
   return value || '';
+}
+
+function claudeTransport(): 'native' | 'openai' {
+  const value = getEnvVariable('AI_CLAUDE_TRANSPORT', false) || 'native';
+  if (value !== 'native' && value !== 'openai')
+    throw new Error('AI_CLAUDE_TRANSPORT must be native or openai');
+  return value;
 }
 
 function validateEnv(): EnvConfig {
@@ -168,6 +180,7 @@ function validateEnv(): EnvConfig {
     AI_SMART_CHAIN: parseChain('AI_SMART_CHAIN', DEFAULT_SMART_CHAIN),
     AI_FAST_CHAIN: parseChain('AI_FAST_CHAIN', DEFAULT_FAST_CHAIN),
 
+    AI_CLAUDE_TRANSPORT: claudeTransport(),
     CLAUDE_API_TOKEN: getEnvVariable('CLAUDE_API_TOKEN', false),
     CLAUDE_API_TOKEN2: getEnvVariable('CLAUDE_API_TOKEN2', false),
     CLAUDE_BASE_URL: getEnvVariable('CLAUDE_BASE_URL', false) || 'https://api.anthropic.com/v1/',
@@ -200,6 +213,9 @@ function validateEnv(): EnvConfig {
       getEnvVariable('OPENROUTER_BASE_URL', false) || 'https://openrouter.ai/api/v1',
     OPENROUTER_MODEL: getEnvVariable('OPENROUTER_MODEL', false),
     OPENROUTER_FAST_MODEL: getEnvVariable('OPENROUTER_FAST_MODEL', false),
+
+    JEV_API_KEY: getEnvVariable('JEV_API_KEY', false) || getEnvVariable('VERCEL_JEV', false),
+    AI_GATEWAY_API_KEY: getEnvVariable('AI_GATEWAY_API_KEY', false),
 
     GITHUB_TOKEN: getEnvVariable('GITHUB_TOKEN', false),
     BOT_ADMIN_CHAT_ID: process.env['BOT_ADMIN_CHAT_ID']

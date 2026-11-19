@@ -5,8 +5,11 @@ import { aiTrajectoryAndUsageMigrations } from './ai-trajectories-and-usage';
 import { analyticsAndDevTaskMigrations } from './analytics-and-dev-tasks';
 import { bankIntegrationMigrations } from './bank-integration';
 import { budgetPromptMigrations } from './budget-prompts';
+import { chatMessageProvenanceMigrations } from './chat-message-provenance';
 import { coreTableMigrations } from './core-tables';
+import { financialRevisionMigrations } from './financial-revisions';
 import { groupMemberAndReceiptMigrations } from './group-members-and-receipts';
+import { nativeCacheUsageMigration } from './native-cache-usage';
 import { photoQueueAndReceiptItemMigrations } from './photo-queue-and-receipt-items';
 import { snapshotAndDataFixMigrations } from './snapshots-and-data-fixes';
 import type { Migration } from './types';
@@ -20,4 +23,7 @@ export const migrations: Migration[] = [
   ...groupMemberAndReceiptMigrations,
   ...aiTrajectoryAndUsageMigrations,
   ...budgetPromptMigrations,
+  nativeCacheUsageMigration,
+  ...financialRevisionMigrations,
+  ...chatMessageProvenanceMigrations,
 ];
