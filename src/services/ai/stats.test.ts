@@ -1,14 +1,20 @@
 /** Tests for computeExpenseStats, formatStats, formatStatsDiff, formatStatsTrend */
 import { describe, expect, mock, test } from 'bun:test';
+import Big from 'big.js';
 import type { CurrencyCode } from '../../config/constants';
 
-// Mock convertCurrency — use simple 1:100 EUR→RSD rate for predictable tests
+// Number and decimal conversion paths share the declared synthetic 1 EUR = 100 RSD quote.
+function convertFixtureCurrency(amount: Big, from: string, to: string): Big {
+  if (from === to) return amount;
+  if (from === 'EUR' && to === 'RSD') return amount.times(100);
+  if (from === 'RSD' && to === 'EUR') return amount.div(100);
+  return amount;
+}
+
 mock.module('../currency/converter', () => ({
-  convertCurrency: (amount: number, _from: string, to: string) => {
-    if (to === 'RSD') return amount * 100; // 1 EUR = 100 RSD (test rate)
-    if (to === 'EUR') return amount / 100;
-    return amount;
-  },
+  convertCurrency: (amount: number, from: string, to: string) =>
+    convertFixtureCurrency(new Big(amount), from, to).toNumber(),
+  convertCurrencyBig: convertFixtureCurrency,
   formatAmount: (amount: number, currency: string) => `${Math.round(amount)} ${currency}`,
 }));
 
@@ -82,7 +88,7 @@ describe('computeExpenseStats', () => {
     expect(stats.max).toBeNull();
   });
 
-  test('computes correct stats for single expense', () => {
+  test('preserves the original amount for a single native-currency expense', () => {
     const expenses = [
       {
         amount: 1000,
@@ -95,10 +101,12 @@ describe('computeExpenseStats', () => {
     ];
     const stats = computeExpenseStats(expenses, 'RSD');
     expect(stats.count).toBe(1);
-    // 8.5 EUR * 100 = 850 RSD (via mock rate)
-    expect(stats.total).toBeCloseTo(850, 0);
-    expect(stats.avg).toBeCloseTo(850, 0);
-    expect(stats.median).toBeCloseTo(850, 0);
+    // The stored EUR value reflects an earlier rate; a native report uses the original 1000 RSD.
+    expect(stats.total).toBe(1000);
+    expect(stats.avg).toBe(1000);
+    expect(stats.median).toBe(1000);
+    expect(stats.min?.amount).toBe(1000);
+    expect(stats.max?.amount).toBe(1000);
     expect(stats.min?.comment).toBe('Хлеб');
     expect(stats.max?.comment).toBe('Хлеб');
   });
@@ -214,10 +222,10 @@ describe('computeExpenseStats', () => {
     expect(stats.max?.category).toBe('Ресторан');
   });
 
-  test('handles multi-currency by converting via eur_amount', () => {
+  test('converts only foreign expenses via eur_amount and preserves native amounts', () => {
     // Mock rate: 1 EUR = 100 RSD
     // 100 EUR → eur_amount=100 → 100*100 = 10000 RSD
-    // 1000 RSD → eur_amount=8.5 → 8.5*100 = 850 RSD
+    // 1000 RSD stays 1000 RSD even though its stored 8.5 EUR uses an earlier rate.
     const expenses = [
       {
         amount: 100,
@@ -241,9 +249,12 @@ describe('computeExpenseStats', () => {
     // max should be the EUR expense (10000 RSD via mock)
     expect(stats.max?.comment).toBe('euros');
     expect(stats.max?.amount).toBeCloseTo(10000, 0);
-    // min should be the RSD expense (850 RSD via mock)
+    // The native record is never reconstructed from rounded or historical EUR.
     expect(stats.min?.comment).toBe('dinars');
-    expect(stats.min?.amount).toBeCloseTo(850, 0);
+    expect(stats.min?.amount).toBe(1000);
+    expect(stats.total).toBe(11000);
+    expect(stats.avg).toBe(5500);
+    expect(stats.median).toBe(5500);
   });
 });
 
@@ -377,7 +388,7 @@ describe('formatStatsDiff', () => {
       max: null,
     });
     const exp = (category: string, eurAmount: number) => ({
-      amount: 0,
+      amount: eurAmount * 100, // Native fixture matches the declared test exchange rate.
       currency: 'RSD' as const,
       eur_amount: eurAmount,
       category,
