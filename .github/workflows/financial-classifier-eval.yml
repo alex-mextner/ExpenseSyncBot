@@ -50,11 +50,11 @@ jobs:
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6
       - run: bun install --frozen-lockfile
       - name: Check qualification source and dataset pins
-        run: bun scripts/evaluate-financial-classifier.ts --dry-run
-      - name: Calibrate and evaluate on separate synthetic traces
+        run: bun scripts/evaluate-financial-classifier.ts --verify-committed-policy --dry-run
+      - name: Verify committed runtime policy on synthetic traces
         env:
           JEV_API_KEY: ${{ secrets.JEV_API_KEY }}
-        run: bun scripts/evaluate-financial-classifier.ts --output-dir evaluation/financial-classifier
+        run: bun scripts/evaluate-financial-classifier.ts --verify-committed-policy --output-dir evaluation/financial-classifier
       - name: Preserve actual decisions and execution log
         if: always()
         uses: actions/upload-artifact@v4

@@ -1,5 +1,5 @@
 #!/usr/bin/env bun
-/** Calibrate Jev probabilities on synthetic traces, then evaluate a frozen threshold in CI/RunPod. */
+/** Calibrate Jev probabilities or verify the committed runtime policy on synthetic traces in CI/RunPod. */
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { appendFileSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
@@ -59,13 +59,25 @@ function evaluationApiKey(): string | undefined {
   return process.env['JEV_API_KEY'] || process.env['VERCEL_JEV'] || process.env['AI_GATEWAY_API_KEY'];
 }
 
-/** Free CI validation binds the committed policy to the exact measured inputs. */
+/** Validate a qualified runtime policy and bind it to the exact measured inputs before scoring. */
 function checkCommittedPolicy(datasetSha256: string, classifierSha256: string): void {
   if (committedPolicy.datasetSha256 !== datasetSha256) {
     throw new Error('classifier_policy_dataset_mismatch');
   }
   if (committedPolicy.classifierSha256 !== classifierSha256) {
     throw new Error('classifier_policy_source_mismatch');
+  }
+  if (
+    committedPolicy.schemaVersion !== 2 ||
+    committedPolicy.executionTraceSchemaVersion !== FINANCIAL_TRACE_SCHEMA_VERSION ||
+    committedPolicy.model !== 'typesafe-ai/jev-1.14.0' ||
+    committedPolicy.calibration !== 'passed' ||
+    typeof committedPolicy.rejectAtOrAbove !== 'number' ||
+    !Number.isFinite(committedPolicy.rejectAtOrAbove) ||
+    committedPolicy.rejectAtOrAbove <= 0 ||
+    committedPolicy.rejectAtOrAbove > 1
+  ) {
+    throw new Error('classifier_policy_unqualified');
   }
 }
 
@@ -157,8 +169,11 @@ async function main(): Promise<void> {
   const calibrationRows = financialClassifierCases.filter((row) => row.split === 'calibration');
   const heldOutRows = financialClassifierCases.filter((row) => row.split === 'held_out');
   log('dataset', `calibration=${calibrationRows.length} held_out=${heldOutRows.length} sha256=${datasetSha256}`);
-  if (process.argv.includes('--dry-run')) {
+  const verifyCommittedPolicy = process.argv.includes('--verify-committed-policy');
+  if (verifyCommittedPolicy || process.argv.includes('--dry-run')) {
     checkCommittedPolicy(datasetSha256, classifierSha256);
+  }
+  if (process.argv.includes('--dry-run')) {
     log('policy_binding', `dataset_sha256=${datasetSha256} classifier_sha256=${classifierSha256}`);
     const counts = Object.fromEntries(['calibration', 'held_out'].map((split) => [
       split, Object.fromEntries(['approve', 'reject'].map((label) => [
@@ -177,9 +192,11 @@ async function main(): Promise<void> {
   mkdirSync(outputDir, { recursive: true, mode: 0o700 });
   reportDir = outputDir;
   const calibration = await collect(calibrationRows, apiKey);
-  const threshold = fitThreshold(calibration);
+  const threshold = verifyCommittedPolicy ? committedPolicy.rejectAtOrAbove : fitThreshold(calibration);
   const calibrationMetrics = metrics(calibration, threshold);
-  log('policy_frozen', `reject_at_or_above=${threshold}; only calibration labels used`);
+  log('policy_frozen', verifyCommittedPolicy
+    ? `reject_at_or_above=${threshold}; committed runtime policy; no threshold fitting`
+    : `reject_at_or_above=${threshold}; only calibration labels used`);
   // Do not change questions/threshold based on these results. A failed run needs a new held-out set.
   const heldOut = await collect(heldOutRows, apiKey);
   const heldOutMetrics = metrics(heldOut, threshold);
@@ -201,7 +218,10 @@ async function main(): Promise<void> {
     classifierSha256,
     workflowRunId: process.env['GITHUB_RUN_ID'] ?? null, commit,
     runtime: process.env['RUNPOD_POD_ID'] ? 'runpod' : 'github-actions',
-    method: 'Threshold calibration on Jev probabilities; Jev weights are unchanged. Held-out labels are never used to fit the threshold.',
+    mode: verifyCommittedPolicy ? 'verify_committed_policy' : 'calibration',
+    method: verifyCommittedPolicy
+      ? 'Verification of the committed runtime threshold on both splits; no threshold fitting and no weight changes.'
+      : 'Threshold calibration on Jev probabilities; Jev weights are unchanged. Held-out labels are never used to fit the threshold.',
     passed, threshold, calibration: calibrationMetrics, heldOut: heldOutMetrics,
     rows: [...calibration, ...heldOut], elapsedMs: Date.now() - startedAt,
   };
