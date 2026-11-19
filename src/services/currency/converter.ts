@@ -77,8 +77,8 @@ const knownCurrencies: Set<string> = new Set(SUPPORTED_CURRENCIES);
 let cachedRates: Record<CurrencyCode, number> | null = null;
 // Rates for knownCurrencies fetched from API — used by convertAnyToEUR
 let cachedAllRates: Record<string, number> | null = null;
-// String-precision rates derived from API response via Big.js division (used by convertCurrencyBig)
-let cachedRatesStr: Record<CurrencyCode, string> | null = null;
+// Original EUR quotes retain exact decimal factors for convertCurrencyBig.
+let cachedQuotes: Partial<Record<CurrencyCode, string>> | null = null;
 let cacheTimestamp: number = 0;
 const CACHE_DURATION = 24 * 60 * 60 * 1000; // 24 hours in milliseconds
 
@@ -132,19 +132,20 @@ function buildEurRates(apiRates: Record<string, number>): Record<CurrencyCode, n
 }
 
 /**
- * String-precision rates for Big.js arithmetic: "1 currency = 1/X EUR" computed via Big.js
- * division to avoid float imprecision in convertCurrencyBig.
+ * Keep original "1 EUR = X currency" quotes; missing or invalid codes use their offline rates.
+ * Inverting and rounding a quote here can change later half-cent rounding.
  */
-function buildRateStrings(apiRates: Record<string, number>): Record<CurrencyCode, string> {
-  const rates = { EUR: '1' } as Record<CurrencyCode, string>;
+function buildQuoteStrings(
+  apiRates: Record<string, number>,
+): Partial<Record<CurrencyCode, string>> {
+  const quotes: Partial<Record<CurrencyCode, string>> = { EUR: '1' };
   for (const currency of NON_BASE_CURRENCIES) {
     const quote = apiRates[currency];
-    rates[currency] =
-      typeof quote === 'number' && Number.isFinite(quote) && quote > 0
-        ? new Big(1).div(String(quote)).toFixed(15)
-        : FALLBACK_RATES_STR[currency];
+    if (typeof quote === 'number' && Number.isFinite(quote) && quote > 0) {
+      quotes[currency] = String(quote);
+    }
   }
-  return rates;
+  return quotes;
 }
 
 /** Rates for known currencies only — populated lazily as new currencies are encountered. */
@@ -185,7 +186,7 @@ async function fetchExchangeRates(): Promise<Record<CurrencyCode, number> | null
 
     // Convert from "1 EUR = X OTHER" to "1 OTHER = X EUR"
     const rates = buildEurRates(data.rates);
-    cachedRatesStr = buildRateStrings(data.rates);
+    cachedQuotes = buildQuoteStrings(data.rates);
     cachedAllRates = buildKnownRates(data.rates);
 
     logger.info('[CURRENCY] ✅ Successfully fetched exchange rates from API');
@@ -223,7 +224,7 @@ async function getExchangeRates(): Promise<Record<CurrencyCode, number>> {
   }
 
   // API failed — reset caches so all callers fall back to hardcoded rates
-  cachedRatesStr = null;
+  cachedQuotes = null;
   cachedAllRates = null;
 
   // Fallback to hardcoded rates
@@ -348,7 +349,7 @@ export function formatAmount(amount: number, currency: string, aiContext = false
  */
 export async function updateExchangeRates(): Promise<void> {
   cachedRates = null;
-  cachedRatesStr = null;
+  cachedQuotes = null;
   cachedAllRates = null;
   cacheTimestamp = 0;
   await getExchangeRates();
@@ -364,23 +365,27 @@ export function getAllExchangeRates(): Record<CurrencyCode, number> {
 /**
  * Convert amount between currencies using exact Big.js arithmetic.
  * Preserves full decimal precision — no intermediate rounding.
- * Uses live API rates (as precise strings via Big.js division) when available,
- * falls back to FALLBACK_RATES_STR otherwise.
+ * Uses original live EUR quotes when available and per-code offline EUR rates otherwise.
+ * Combines the conversion factors before one final division, including mixed live/offline rates.
  * Intended for the AI calculator where intermediate rounding causes visible errors.
  */
 export function convertCurrencyBig(amount: Big, from: CurrencyCode, to: CurrencyCode): Big {
   if (from === to) return amount;
 
-  const rateTable = cachedRatesStr ?? FALLBACK_RATES_STR;
-  const fromRateStr = rateTable[from];
-  const toRateStr = rateTable[to];
-
-  if (!fromRateStr || !toRateStr) {
+  const fromOfflineRate = FALLBACK_RATES_STR[from];
+  const toOfflineRate = FALLBACK_RATES_STR[to];
+  if (!fromOfflineRate || !toOfflineRate) {
     throw new Error(`Exchange rate not found for ${from} or ${to}`);
   }
 
-  // rates[X] = "1 X = Y EUR" → from→EUR→to
-  return amount.times(new Big(fromRateStr)).div(new Big(toRateStr));
+  const fromQuote = cachedQuotes?.[from];
+  const toQuote = cachedQuotes?.[to];
+  // A live EUR rate is 1/quote; an offline EUR rate is rate/1.
+  const numerator = amount
+    .times(fromQuote === undefined ? fromOfflineRate : '1')
+    .times(toQuote ?? '1');
+  const denominator = new Big(fromQuote ?? '1').times(toQuote === undefined ? toOfflineRate : '1');
+  return numerator.div(denominator);
 }
 
 /**

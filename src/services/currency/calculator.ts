@@ -5,14 +5,13 @@ import Big from 'big.js';
 import type { CurrencyCode } from '../../config/constants';
 import { convertCurrencyBig } from './converter';
 import { evaluateMathExpressionBig } from './parser';
-import { CURRENCY_TOKEN_PATTERN, normalizeCurrencyAlias, normalizeCurrencyText } from './tokens';
+import {
+  CURRENCY_AMOUNT_PATTERN,
+  normalizeCalculationExpression,
+  normalizeCurrencyAlias,
+} from './tokens';
 
-// A complete token must border a number/operator or whitespace, never part of another word.
-const NUM = '\\d+(?:[.,]\\d+)?';
-const AMOUNT_RE = new RegExp(
-  `(?<![\\p{L}\\p{M}\\p{N}_])(?:(${CURRENCY_TOKEN_PATTERN})\\s*(${NUM})|(${NUM})\\s*(${CURRENCY_TOKEN_PATTERN}))(?![\\p{L}\\p{M}\\p{N}_])`,
-  'giu',
-);
+const AMOUNT_RE = new RegExp(CURRENCY_AMOUNT_PATTERN, 'giu');
 
 /**
  * Result of evaluating a currency-aware expression.
@@ -92,11 +91,13 @@ export function evaluateCurrencyExpression(
   targetCurrency: CurrencyCode,
 ): CurrencyExpressionResult | null {
   if (!expr || expr.trim().length === 0) return null;
+  const normalized = normalizeCalculationExpression(expr);
+  if (normalized === null) return null;
 
   let anyCurrencyReplaced = false;
 
   // Replace each currency amount with its value in targetCurrency
-  const converted = normalizeCurrencyText(expr).replace(
+  const converted = normalized.replace(
     AMOUNT_RE,
     (match, currBefore, numAfterCurr, numBeforeCurr, currAfter) => {
       const replacement = convertAmountMatch(

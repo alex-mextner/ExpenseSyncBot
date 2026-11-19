@@ -27,3 +27,44 @@ export const CURRENCY_TOKEN_PATTERN = Object.keys(CURRENCY_ALIASES)
     return CURRENCY_ALIASES[alias] === 'TRY' ? pattern.replace(/[iı]/g, '[iıİ]') : pattern;
   })
   .join('|');
+
+/** The evaluator and provenance checks recognize the same complete prefix/suffix amounts. */
+export const CURRENCY_AMOUNT_PATTERN = `(?<![\\p{L}\\p{M}\\p{N}_])(?:(${CURRENCY_TOKEN_PATTERN})\\s*(\\d+(?:[.,]\\d+)?)|(\\d+(?:[.,]\\d+)?)\\s*(${CURRENCY_TOKEN_PATTERN}))(?![\\p{L}\\p{M}\\p{N}_])`;
+
+export function currencyAmountTokens(text: string): {
+  amount: string;
+  currency: CurrencyCode;
+  start: number;
+  end: number;
+}[] {
+  return [...text.matchAll(new RegExp(CURRENCY_AMOUNT_PATTERN, 'giu'))].flatMap((match) => {
+    const prefix = match[1];
+    const currency = normalizeCurrencyAlias(prefix ?? match[4] ?? '');
+    const amount = prefix === undefined ? match[3] : match[2];
+    return currency && amount
+      ? [{ amount, currency, start: match.index, end: match.index + match[0].length }]
+      : [];
+  });
+}
+
+/** Calculator and provenance share complete operands; whitespace never joins separate amounts. */
+export function normalizeCalculationExpression(text: string): string | null {
+  let valid = true;
+  const normalized = normalizeCurrencyText(text).replace(/\d(?:[\d.,\s]*\d)?/gu, (number) => {
+    if (!/\s/u.test(number)) return number;
+    if (!/^\d{1,3}(?:[ \u00a0\u202f]\d{3})+(?:[.,]\d+)?$/u.test(number)) {
+      valid = false;
+      return number;
+    }
+    return number.replace(/[ \u00a0\u202f]/gu, '');
+  });
+  if (!valid) return null;
+  const structure = normalized.replace(
+    new RegExp(CURRENCY_AMOUNT_PATTERN, 'giu'),
+    (_match, prefix, after, before) => (prefix === undefined ? before : after),
+  );
+  // Validate before conversion too: two currency amounts still need an explicit operator.
+  return /^\s*\d+(?:[.,]\d+)?(?:\s*[+\-*×/]\s*\d+(?:[.,]\d+)?)*%?\s*$/u.test(structure)
+    ? normalized
+    : null;
+}
