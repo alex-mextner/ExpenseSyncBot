@@ -5,14 +5,9 @@ import Big from 'big.js';
 import type { CurrencyCode } from '../../config/constants';
 import { convertCurrencyBig } from './converter';
 import { evaluateMathExpressionBig } from './parser';
-import { CURRENCY_TOKEN_PATTERN, normalizeCurrencyAlias, normalizeCurrencyText } from './tokens';
+import { CURRENCY_AMOUNT_PATTERN, normalizeCurrencyAlias, normalizeCurrencyText } from './tokens';
 
-// A complete token must border a number/operator or whitespace, never part of another word.
-const NUM = '\\d+(?:[.,]\\d+)?';
-const AMOUNT_RE = new RegExp(
-  `(?<![\\p{L}\\p{M}\\p{N}_])(?:(${CURRENCY_TOKEN_PATTERN})\\s*(${NUM})|(${NUM})\\s*(${CURRENCY_TOKEN_PATTERN}))(?![\\p{L}\\p{M}\\p{N}_])`,
-  'giu',
-);
+const AMOUNT_RE = new RegExp(CURRENCY_AMOUNT_PATTERN, 'giu');
 
 /**
  * Result of evaluating a currency-aware expression.
