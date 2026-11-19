@@ -1,6 +1,7 @@
 // Spending analytics: anomalies, budget utilization, financial snapshot and category/interval profiles.
 import { afterAll, beforeAll, describe, expect, spyOn, test } from 'bun:test';
 import { format, startOfMonth, subMonths } from 'date-fns';
+import { formatAmount } from '../currency/converter';
 import {
   buildCategoryProfiles,
   currentMonth,
@@ -15,6 +16,7 @@ import {
 } from './spending-analytics-test-harness';
 
 const { db, expenseRepo, budgetRepo } = installAnalyticsFixture();
+const { formatSnapshotForPrompt } = await import('./formatters');
 
 let analytics: TestableSpendingAnalytics;
 
@@ -178,6 +180,97 @@ describe('computeAnomalies', () => {
 });
 
 describe('computeBudgetUtilization', () => {
+  test.each([
+    [201, 'RSD', 1900, 16.15, 3000, 1100, 63.3, 36.7],
+    [202, 'OMR', 0.901, 2.09, 1.001, 0.1, 90, 10],
+  ] as const)('preserves native budget values and advice scope for group %i (%s)', (groupId, currency, amount, eurAmount, limit, remaining, usedPercent, remainingPercent) => {
+    db.run(
+      'INSERT INTO groups (id, telegram_group_id, default_currency, enabled_currencies, custom_prompt) VALUES (?, ?, ?, ?, ?)',
+      [
+        groupId,
+        groupId,
+        currency,
+        JSON.stringify([currency]),
+        'Personal total cap: 750 EUR plus 280 USD.',
+      ],
+    );
+    db.run(
+      'INSERT INTO budgets (group_id, category, month, limit_amount, currency) VALUES (?, ?, ?, ?, ?)',
+      [groupId, 'Delivery', currentMonth, limit, currency],
+    );
+    for (const [date, category, value, expenseCurrency, eur] of [
+      [today, 'Delivery', amount, currency, eurAmount],
+      [today, 'Unbudgeted', 5, 'EUR', 5],
+      ['2020-01-10', 'Delivery', 1, 'EUR', 1],
+    ] as const) {
+      db.run(
+        'INSERT INTO expenses (group_id, user_id, date, category, comment, amount, currency, eur_amount) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+        [
+          groupId,
+          USER_ID,
+          date,
+          category,
+          'synthetic precision fixture',
+          value,
+          expenseCurrency,
+          eur,
+        ],
+      );
+    }
+
+    const snapshot = analytics.getFinancialSnapshot(groupId);
+    expect(snapshot.budgetUtilization).toEqual({
+      currency,
+      categories: ['Delivery'],
+      total_budget: limit,
+      total_spent: amount,
+      remaining,
+      utilization_percent: usedPercent,
+      remaining_percent: remainingPercent,
+    });
+    const prompt = formatSnapshotForPrompt(snapshot, groupId, currency);
+    const utilizationSection = prompt.split('=== ИСПОЛЬЗОВАНИЕ БЮДЖЕТА ===')[1]?.split('\n\n')[0];
+    expect(utilizationSection).toContain('Категории с бюджетами: Delivery');
+    expect(utilizationSection).toContain(`Сумма лимитов: ${formatAmount(limit, currency, true)}`);
+    expect(utilizationSection).toContain(
+      `Потрачено по этим категориям: ${formatAmount(amount, currency, true)}`,
+    );
+    expect(utilizationSection).toContain(`Остаток: ${formatAmount(remaining, currency, true)}`);
+    expect(utilizationSection).not.toContain('Общий бюджет');
+    expect(utilizationSection).not.toContain('Unbudgeted');
+  });
+
+  test('converts budget limits directly and rounds their scoped total once', () => {
+    const groupId = 203;
+    db.run(
+      'INSERT INTO groups (id, telegram_group_id, default_currency, enabled_currencies) VALUES (?, ?, ?, ?)',
+      [groupId, groupId, 'EUR', '["EUR"]'],
+    );
+    for (const category of ['Food', 'Transport']) {
+      db.run(
+        'INSERT INTO budgets (group_id, category, month, limit_amount, currency) VALUES (?, ?, ?, ?, ?)',
+        [groupId, category, currentMonth, 3, 'RSD'],
+      );
+    }
+    db.run(
+      'INSERT INTO expenses (group_id, user_id, date, category, comment, amount, currency, eur_amount) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+      [groupId, USER_ID, today, 'Food', 'synthetic rounding fixture', 0.01, 'EUR', 0.01],
+    );
+    const monthStart = format(startOfMonth(now), 'yyyy-MM-dd');
+
+    expect(
+      analytics.testComputeBudgetUtilization(groupId, currentMonth, monthStart, today),
+    ).toEqual({
+      currency: 'EUR',
+      categories: ['Food', 'Transport'],
+      total_budget: 0.05,
+      total_spent: 0.01,
+      remaining: 0.04,
+      utilization_percent: 20,
+      remaining_percent: 80,
+    });
+  });
+
   test('percentage of budget used is calculated', () => {
     const monthStart = format(startOfMonth(now), 'yyyy-MM-dd');
     const util = analytics.testComputeBudgetUtilization(GROUP_ID, currentMonth, monthStart, today);
