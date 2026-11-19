@@ -2,6 +2,29 @@
  * Types for the Anthropic AI agent
  */
 
+/** Internal numeric authority emitted from executor fields, independently of display labels. */
+export interface FinancialSourceFact {
+  value: string;
+  currency: string;
+  role:
+    | 'record'
+    | 'spent'
+    | 'limit'
+    | 'remaining'
+    | 'total'
+    | 'percentage'
+    | 'burn'
+    | 'projected'
+    | 'runway'
+    | 'copy';
+  categories: readonly string[];
+  periods: readonly string[];
+  /** Exact generated source row; table cells cannot borrow facts from another row. */
+  row?: string;
+  recordId?: number;
+  recordDate?: string;
+}
+
 export interface ToolResult {
   success: boolean;
   output?: string;
@@ -10,6 +33,14 @@ export interface ToolResult {
   data?: unknown;
   /** Human-readable summary appended alongside data. */
   summary?: string;
+  /** Present, including an empty array, when source text contains opaque user labels/comments. */
+  financialFacts?: readonly FinancialSourceFact[];
+  /** Pre-read sync outcome; omitted means its effects are unknown. */
+  dataChanged?: boolean;
+  /** Confirmed validation/pre-write rejection; independent of any preceding sync changes. */
+  operationNotRun?: boolean;
+  /** Actual per-item outcomes, retained independently of a bounded batch display. */
+  items?: Array<{ input: unknown; result: ToolResult }>;
 }
 
 export interface ToolCallResult {

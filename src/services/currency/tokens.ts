@@ -27,3 +27,22 @@ export const CURRENCY_TOKEN_PATTERN = Object.keys(CURRENCY_ALIASES)
     return CURRENCY_ALIASES[alias] === 'TRY' ? pattern.replace(/[iı]/g, '[iıİ]') : pattern;
   })
   .join('|');
+
+/** The evaluator and provenance checks recognize the same complete prefix/suffix amounts. */
+export const CURRENCY_AMOUNT_PATTERN = `(?<![\\p{L}\\p{M}\\p{N}_])(?:(${CURRENCY_TOKEN_PATTERN})\\s*(\\d+(?:[.,]\\d+)?)|(\\d+(?:[.,]\\d+)?)\\s*(${CURRENCY_TOKEN_PATTERN}))(?![\\p{L}\\p{M}\\p{N}_])`;
+
+export function currencyAmountTokens(text: string): {
+  amount: string;
+  currency: CurrencyCode;
+  start: number;
+  end: number;
+}[] {
+  return [...text.matchAll(new RegExp(CURRENCY_AMOUNT_PATTERN, 'giu'))].flatMap((match) => {
+    const prefix = match[1];
+    const currency = normalizeCurrencyAlias(prefix ?? match[4] ?? '');
+    const amount = prefix === undefined ? match[3] : match[2];
+    return currency && amount
+      ? [{ amount, currency, start: match.index, end: match.index + match[0].length }]
+      : [];
+  });
+}
