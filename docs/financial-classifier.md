@@ -123,7 +123,7 @@ and at most 10% false rejects. These rates describe the labeled sample.
 
 ### Reproduction and acceptance
 
-The evaluator:
+The evaluator's default calibration mode:
 
 1. Scores calibration cases using the pinned Jev model.
 2. Chooses a rejection threshold using calibration labels only.
@@ -134,14 +134,20 @@ The evaluator:
    results, no false accepts, and a false-reject rate at most 10%.
 
 The free `bun scripts/evaluate-financial-classifier.ts --dry-run` check validates
-trace structure and recomputes the dataset and classifier source hashes against
-the committed policy. Normal tooling tests exercise this check and reject stale
+trace structure, qualified policy metadata and the dataset and classifier source
+hashes against the committed policy. Normal tooling tests exercise this check and reject stale
 qualification pins without scoring any cases. Generated policy and evaluation
 report artifacts both include the measured classifier source hash.
 
 No Jev weights are changed. Dataset structure checks and mocked adapter or
 integration tests do not measure semantic accuracy. If a held-out result motivates
 changes to questions or policy, create a new held-out set before qualification.
+
+The evaluation workflow uses `--verify-committed-policy`. It checks the qualified
+policy metadata and source pins before scoring, then measures both splits at the
+committed runtime threshold without fitting a replacement. The same acceptance
+criteria apply to those measurements. Default calibration remains available for
+an intentional new qualification.
 
 The evaluation workflow skips paid inference for draft PRs. It runs for relevant
 same-repository ready PR updates, `ready_for_review`, or explicit
