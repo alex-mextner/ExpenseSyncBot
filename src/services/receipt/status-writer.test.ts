@@ -198,6 +198,52 @@ describe('StatusWriter', () => {
       expect(clearIntervalSpy).toHaveBeenCalled();
     });
 
+    test.each([
+      'factory',
+      'edit',
+    ] as const)('failed finalization during %s lets fallback remove the placeholder exactly once', async (failureAt) => {
+      const failure = new Error(`final ${failureAt} unavailable`);
+      if (failureAt === 'edit')
+        mockEditMessageText.mockImplementationOnce(async () => {
+          throw failure;
+        });
+      const writer = new StatusWriter({ header: 'H', mode: 'plain' });
+      await tick();
+      const factory = mock(() => {
+        if (failureAt === 'factory') throw failure;
+        return 'Fresh confirmed facts';
+      });
+
+      await expect(writer.finalize(factory)).rejects.toBe(failure);
+      // The advice fallback closes this writer before sending its own fresh plain message.
+      await writer.close();
+      await writer.close();
+
+      expect(factory).toHaveBeenCalledTimes(1);
+      expect(mockEditMessageText).toHaveBeenCalledTimes(failureAt === 'factory' ? 0 : 1);
+      expect(mockDeleteMessage).toHaveBeenCalledTimes(1);
+      expect(mockDeleteMessage).toHaveBeenCalledWith(42);
+      expect(clearIntervalSpy).toHaveBeenCalled();
+      expect(logMock.error).not.toHaveBeenCalled();
+      expect(logMock.warn).not.toHaveBeenCalled();
+    });
+
+    test('successful finalization remains visible when fallback cleanup is not needed', async () => {
+      const writer = new StatusWriter({ header: 'H', mode: 'plain' });
+      await tick();
+
+      await writer.finalize(() => 'Fresh confirmed facts');
+      await writer.close();
+
+      expect(mockEditMessageText).toHaveBeenCalledWith(42, 'Fresh confirmed facts', {
+        throwOnError: true,
+      });
+      expect(mockEditMessageText).toHaveBeenCalledTimes(1);
+      expect(mockDeleteMessage).not.toHaveBeenCalled();
+      expect(logMock.error).not.toHaveBeenCalled();
+      expect(logMock.warn).not.toHaveBeenCalled();
+    });
+
     test('throws when placeholder was never sent', async () => {
       mockSendMessage.mockImplementationOnce(async () => null);
       const writer = new StatusWriter({ header: 'H' });

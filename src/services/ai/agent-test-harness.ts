@@ -8,7 +8,7 @@
 import { mock } from 'bun:test';
 import { createMockLogger } from '../../test-utils/mocks/logger';
 import type { Role } from './model-presets';
-import type { ChainName, StreamRoundResult } from './streaming';
+import { type ChainName, type StreamRoundResult, stripThinkingTags } from './streaming';
 import type { AgentContext } from './types';
 
 export const logMock = createMockLogger();
@@ -34,6 +34,7 @@ export const mockNextProvider =
   mock<(chain: ChainName, exclude: readonly string[], role?: Role) => string | null>();
 
 mock.module('./streaming', () => ({
+  stripThinkingTags,
   aiStreamRound: mockAiStreamRound,
   isRetryableError: mockIsRetryableError,
   getBackoffDelay: mockGetBackoffDelay,
@@ -50,6 +51,15 @@ export const mockValidateResponse = mock<
 >(async () => ({ approved: true }));
 mock.module('./response-validator', () => ({
   validateResponse: mockValidateResponse,
+}));
+
+// Ordinary agent tests stay offline even when the process has a configured gateway key.
+// Jev integration tests may explicitly override this mock after resetAgentMocks().
+export const mockClassifyFinancialResponse = mock<
+  typeof import('./financial-response-classifier').classifyFinancialResponse
+>(async () => ({ status: 'unavailable', reason: 'mocked_classifier_unavailable' }));
+mock.module('./financial-response-classifier', () => ({
+  classifyFinancialResponse: mockClassifyFinancialResponse,
 }));
 
 export const mockReportAiFailureToAdmin = mock<(input: unknown) => Promise<void>>(() =>
@@ -232,6 +242,11 @@ export function resetAgentMocks() {
   // mockReset (not mockClear) so any queued one-shot impl can't leak into the next test.
   mockValidateResponse.mockReset();
   mockValidateResponse.mockResolvedValue({ approved: true });
+  mockClassifyFinancialResponse.mockReset();
+  mockClassifyFinancialResponse.mockResolvedValue({
+    status: 'unavailable',
+    reason: 'mocked_classifier_unavailable',
+  });
   mockExecuteTool.mockReset();
   mockExecuteTool.mockResolvedValue({
     success: true,

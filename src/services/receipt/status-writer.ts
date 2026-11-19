@@ -111,23 +111,32 @@ export class StatusWriter {
   /**
    * Replace the status with a final text and keep the message (no delete).
    * Useful when the status IS the final result (e.g. error notification).
+   * A synchronous factory reads fresh data after the placeholder is acknowledged.
    *
    * Throws on edit failure — callers that want to fall back to a plain-text
    * message (e.g. ask.ts / advice on HTML parse errors) need to know the edit
    * didn't land. Swallowing the error here would make their fallback
    * unreachable and leave the chat stuck with the partial streamed output.
    */
-  async finalize(finalText: string): Promise<void> {
+  async finalize(finalText: string | (() => string)): Promise<void> {
     if (this.closed) return;
     this.closed = true;
     this.stopTyping();
-    const messageId = await this.messageIdPromise;
-    if (messageId === null) {
-      throw new Error('[STATUS_WRITER] Cannot finalize — placeholder never sent');
+    try {
+      const messageId = await this.messageIdPromise;
+      if (messageId === null) {
+        throw new Error('[STATUS_WRITER] Cannot finalize — placeholder never sent');
+      }
+      // throwOnError: true — the caller explicitly cares about this edit
+      // landing (e.g. error-finalization, advice fallback).
+      const text = typeof finalText === 'function' ? finalText() : finalText;
+      await editMessageText(messageId, text, { throwOnError: true });
+    } catch (err) {
+      // A failed finalization must not leave an orphan before the caller sends its fallback.
+      this.closed = false;
+      await this.close();
+      throw err;
     }
-    // throwOnError: true — the caller explicitly cares about this edit
-    // landing (e.g. error-finalization, advice fallback).
-    await editMessageText(messageId, finalText, { throwOnError: true });
   }
 
   /**
