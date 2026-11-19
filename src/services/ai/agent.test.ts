@@ -1,13 +1,15 @@
 // src/services/ai/agent.test.ts
 // Tests for ExpenseBotAgent — construction, streaming basics, history and system prompt
 
-import { afterEach, beforeEach, describe, expect, it, mock } from 'bun:test';
+import { afterEach, beforeEach, describe, expect, it, mock, spyOn } from 'bun:test';
 import type { Bot } from 'gramio';
 import {
   ExpenseBotAgent,
   getLastCallOpts,
   makeCtx,
   makeMockBot,
+  makeTextResult,
+  makeToolCallResult,
   mockAiStreamRound,
   mockExecuteTool,
   mockReportAiFailureToAdmin,
@@ -17,8 +19,12 @@ import {
   resetAgentMocks,
   systemText,
 } from './agent-test-harness';
+import { systemCachePrefix } from './claude-cache-prefix';
+import { nativeRequest } from './claude-native-request';
 import { buildStaticSystemPrompt } from './system-prompt';
 import type { AgentContext } from './types';
+
+const expenseReport = 'Period: 2026-10-01 to 2026-10-31\nTotal for all 1 expenses: 100.00 EUR';
 
 describe('ExpenseBotAgent', () => {
   let agent: ExpenseBotAgent;
@@ -32,6 +38,47 @@ describe('ExpenseBotAgent', () => {
 
   afterEach(() => {
     mock.restore();
+  });
+
+  it('batch advice caches stable rules without marking its unique input for history caching', async () => {
+    mockStreamReturn(['Synthetic batch answer.']);
+    await agent.runBatch('Synthetic one-shot advice.');
+    const system = getLastCallOpts().messages.find((message) => message.role === 'system');
+    expect(system).toBeDefined();
+    expect(system && systemCachePrefix(system)).toBe(buildStaticSystemPrompt());
+    const body = nativeRequest({
+      model: 'claude-synthetic',
+      max_tokens: 128,
+      stream: true,
+      messages: getLastCallOpts().messages,
+    });
+    expect(body.cache_control).toBeUndefined();
+    expect(body.system?.[0]?.text).toBe(buildStaticSystemPrompt());
+    expect(body.system?.[0]?.cache_control).toEqual({ type: 'ephemeral' });
+    expect(body.system?.[1]?.cache_control).toBeUndefined();
+  });
+
+  it('validation retry omits ignored forced-final tool calls from assistant history', async () => {
+    spyOn(agent as unknown as { now: () => number }, 'now')
+      .mockReturnValueOnce(1_000_000)
+      .mockReturnValue(1_200_000);
+    mockAiStreamRound.mockImplementationOnce(async (opts, callbacks) => {
+      expect(opts.toolChoice).toBe('none');
+      callbacks.onTextDelta?.('Forced answer.');
+      return { ...makeToolCallResult('add_expense'), text: 'Forced answer.' };
+    });
+    mockAiStreamRound.mockImplementationOnce(async (opts, callbacks) => {
+      expect(opts.toolChoice).toBe('none');
+      const previous = opts.messages.filter((message) => message.role === 'assistant');
+      expect(previous).toEqual([{ role: 'assistant', content: 'Forced answer.' }]);
+      callbacks.onTextDelta?.('Corrected answer.');
+      return makeTextResult('Corrected answer.');
+    });
+    mockValidateResponse.mockResolvedValueOnce({ approved: false, reason: 'Synthetic rejection.' });
+    const answer = await agent.run('Synthetic question.', [], mockBot as unknown as Bot);
+    expect(answer).toBe('Corrected answer.');
+    expect(mockAiStreamRound).toHaveBeenCalledTimes(2);
+    expect(mockExecuteTool).not.toHaveBeenCalled();
   });
 
   // -- Construction ----------------------------------------------------------
@@ -67,7 +114,7 @@ describe('ExpenseBotAgent', () => {
       mockStreamReturn(['Hello', ' world']);
 
       const result = await agent.run(
-        'What are my expenses?',
+        'Please greet me.',
         [],
         mockBot as unknown as import('gramio').Bot,
       );
@@ -84,7 +131,7 @@ describe('ExpenseBotAgent', () => {
     it('calls aiStreamRound exactly once for no-tool response', async () => {
       mockStreamReturn(['Answer.']);
 
-      await agent.run('How much did I spend?', [], mockBot as unknown as import('gramio').Bot);
+      await agent.run('Please say hello now.', [], mockBot as unknown as import('gramio').Bot);
       expect(mockAiStreamRound).toHaveBeenCalledTimes(1);
     });
 
@@ -98,8 +145,9 @@ describe('ExpenseBotAgent', () => {
     });
 
     it('skips validation entirely when the initial answer already called tools', async () => {
+      mockExecuteTool.mockResolvedValueOnce({ success: true, output: expenseReport });
       mockToolCallRound('get_expenses'); // initial round 1: calls a tool
-      mockStreamReturn(['grounded answer']); // initial round 2: final text
+      mockStreamReturn([expenseReport]); // initial round 2: final text
 
       const result = await agent.run(
         'How much did I spend?',
@@ -109,17 +157,24 @@ describe('ExpenseBotAgent', () => {
       expect(mockExecuteTool).toHaveBeenCalledTimes(1);
       // Tool-grounded → the validation pass is never entered.
       expect(mockValidateResponse).not.toHaveBeenCalled();
-      expect(result).toBe('grounded answer');
+      expect(result).toBe(expenseReport);
     });
 
     it('caps at exactly one re-run (validates once) and surfaces the retry on a reject', async () => {
       // Initial answer and the retry both call no tools; the validator rejects the initial.
-      mockStreamReturn(['initial bad answer']);
+      const original = makeTextResult('initial bad answer');
+      const originalAssistant = original.assistantMessage;
+      if (originalAssistant.role !== 'assistant')
+        throw new Error('Expected assistant message fixture');
+      mockAiStreamRound.mockImplementationOnce(async (_opts, callbacks) => {
+        callbacks.onTextDelta?.(original.text);
+        return original;
+      });
       mockStreamReturn(['retry bad answer']);
       mockValidateResponse.mockResolvedValue({ approved: false, reason: 'no tools used' });
 
       const result = await agent.run(
-        'How much did I spend?',
+        'Please say hello now.',
         [],
         mockBot as unknown as import('gramio').Bot,
       );
@@ -129,14 +184,18 @@ describe('ExpenseBotAgent', () => {
       expect(mockValidateResponse).toHaveBeenCalledTimes(1);
       // Surfaced answer is the retry (the last attempt) rather than an error/abort.
       expect(result).toBe('retry bad answer');
+      expect(getLastCallOpts().messages.find((message) => message.role === 'assistant')).toBe(
+        originalAssistant,
+      );
       // A validation cap is a quality event, NOT a failure — it must not page the admin.
       expect(mockReportAiFailureToAdmin).not.toHaveBeenCalled();
     });
 
     it('trusts a retry that calls tools (no second validation of grounded data)', async () => {
+      mockExecuteTool.mockResolvedValueOnce({ success: true, output: expenseReport });
       mockStreamReturn(['initial bad answer']); // initial: no tools → rejected
       mockToolCallRound('get_expenses'); // retry round 1: calls a tool
-      mockStreamReturn(['grounded answer']); // retry round 2: final text after the tool
+      mockStreamReturn([expenseReport]); // retry round 2: final text after the tool
       mockValidateResponse.mockResolvedValueOnce({ approved: false, reason: 'no tools' });
 
       const result = await agent.run(
@@ -147,7 +206,7 @@ describe('ExpenseBotAgent', () => {
       expect(mockExecuteTool).toHaveBeenCalledTimes(1);
       // Only the initial answer was validated; the tool-grounded retry is trusted.
       expect(mockValidateResponse).toHaveBeenCalledTimes(1);
-      expect(result).toBe('grounded answer');
+      expect(result).toBe(expenseReport);
     });
 
     it('returns empty (caller treats as silent) when the capped retry produced no text', async () => {

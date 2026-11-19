@@ -17,10 +17,8 @@ bun run dev
 # Run in production mode
 bun run start
 
-# Type checking
-bun run type-check
-# or directly:
-tsc --noEmit
+# Whole-repository type checking (managed RunPod)
+sh scripts/run-heavy-check.sh -- bun run type-check
 
 # Linting
 bun run lint          # check
@@ -31,33 +29,44 @@ bun run format        # format with Biome
 node_modules/.bin/lefthook install --force
 ```
 
-### Heavy work runs on the server
+### Heavy verification: CI or RunPod only
 
-This workstation is shared by many agent sessions, the review queue and the owner's own
-desktop; a full suite here starves all of them (it froze the machine twice on 2026-10-10).
-**Rule: locally, a single test file at most; the full suite, coverage, whole-repo typecheck and
-docker go to the owner's server** via the shared `server-offload` skill
-(script `~/.agents/skills/server-offload/server-run`, on PATH as `server-run`). Never the
-odroid for heavy work.
-
-Heavy here: `bun run test` (the isolated runner over every test file), `bun run
-test:coverage`.
+Full suites, coverage, whole-repository typechecks and unused-code checks, adversarial tests,
+and mutation tests run only in established CI jobs or managed RunPod. Never run them manually
+on RDC, a workstation, home or bread, including over SSH. Setting `CI=1` does not turn a shell
+command into a CI job. Local verification is limited to one focused test file and linting the
+changed files. These rules follow the owner's 2026-11-13 correction.
 
 ```bash
-server-run -- bun run test                  # full suite on the server
-server-run -- bun run test:coverage         # coverage
+runpod-run -- bun run test                  # full isolated suite
+runpod-run -- bun run test:coverage         # coverage
+runpod-run -- bun run type-check            # whole-repository typecheck
+runpod-run -- bunx knip                     # unused-code check before a commit
 bun test src/<area>/<one>.test.ts           # local: one file, that's the limit
 ```
 
-The pre-push hook (`lefthook.yml`) runs the same `server-run -- bun run test`
-(`~/.agents/skills/server-offload/server-run` by absolute path, else `server-run` on PATH; machines
-with neither run it locally). The
-sync copies every tracked and untracked-but-not-ignored file in the checkout to the server:
-keep secrets (only `.env`, `.env.development.local`, `.env.test.local` and `.env.production.local` are ignored; a stray `.env.staging.local`, `tokens.local`, downloaded credential, …) out of
-the checkout or git-ignored before offloading — tests need no credentials.
+The pre-commit typecheck and pre-push full suite use `scripts/run-heavy-check.sh`, which invokes
+`runpod-run` from `PATH`, preserves its exit status, and fails closed if it is unavailable.
+Install the managed `runpod-offload` skill and configure its credentials before committing or
+pushing; GUI/IDE Git must also have `runpod-run` on `PATH`. There is no `server-run` or local
+fallback. Existing CI jobs run the same underlying commands directly in their isolated runners.
+The global git-hook dispatcher and staged-file lint remain enabled. The wrapper prints its private
+`/tmp/esb-heavy-check.<run-id>/run.log` path at startup and completion, records safe stage/check
+labels and the real exit code, and leaves detailed command output to the managed runner's logs.
+Read and remove task-owned wrapper logs when the task is complete; never delete another run's logs.
 
-`server-run --status` lists the remote checkouts; run `server-run --clean` when you finish a task so
-stale checkouts do not pile up on the server.
+RunPod sync includes uncommitted changes and untracked files unless Git ignores them. The
+installed runner builds its rsync exclusions from both ignored untracked files and ignored tracked
+files, so a force-added file matching an ignore rule is excluded too. This repository ignores
+all names beginning with `.env`, including `.env.staging`, `.env.staging.local`, `.envrc`,
+`.env-prod` and `.env_local`, while keeping `.env.example` templates available. Interrupted `.tmp-hooks-guard-*` and
+`.tmp-heavy-check-*` test sandboxes are excluded as well.
+
+Keep credentials with other filenames outside the checkout or add a specific ignore rule before
+offloading; the ordinary test suite needs no credentials. Additional non-Git `--sync-dir` folders
+receive only the runner's fixed exclusions and must not contain secrets. Follow the managed
+runner's budget and capacity limits. It terminates its pod after a run by default; verify
+`runpod-run --status` shows no pod owned by the task when done.
 
 ### Deployment
 
@@ -176,10 +185,10 @@ Bot has a full AI agent with tool calling, accessible by mentioning `@ExpenseSyn
 
 **Architecture:** `src/services/ai/`
 
-- [agent.ts](src/services/ai/agent.ts) - `ExpenseBotAgent` — Anthropic Claude agent with tool calling loop. Streams text to Telegram, executes tools, manages conversation. Only final text responses saved to chat history.
+- [agent.ts](src/services/ai/agent.ts) - `ExpenseBotAgent` — Anthropic Claude agent with tool calling loop. Shows tool progress, executes tools, and validates final text before publishing it to Telegram. Only final text responses are saved to chat history.
 - [tools.ts](src/services/ai/tools.ts) - Tool definitions (get expenses, budgets, stats, bank balances, etc.)
 - [tool-executor.ts](src/services/ai/tool-executor.ts) - Executes AI tool calls against the database
-- [telegram-stream.ts](src/services/ai/telegram-stream.ts) - Streams AI responses to Telegram in real-time via message editing
+- [telegram-stream.ts](src/services/ai/telegram-stream.ts) - Updates Telegram messages; the agent holds candidate answer text until financial validation completes
 - [response-validator.ts](src/services/ai/response-validator.ts) - Validates AI output (no markdown, no hallucinated links)
 - [debug-logger.ts](src/services/ai/debug-logger.ts) - Full request/response logging to `logs/chats/`
 
@@ -196,15 +205,19 @@ Bot has a full AI agent with tool calling, accessible by mentioning `@ExpenseSyn
 - There is no fixed round cap: the stall guard ([stall-guard.ts](src/services/ai/stall-guard.ts), spec `docs/specs/2026-10-13-agent-stall-guard.md`) judges every tool round. Signals: the same call+result 3×, 4 `calculate`-only rounds in a row, 3 all-error rounds, A/B alternation, 3 rounds with nothing new. First signal → a `[SYSTEM]` nudge; later ones → handoff: the provider that answered the stalled round is excluded for the rest of the run (`aiStreamRound({ excludeProviders })`, retries and the forced round included), the next one of the health-ordered smart chain continues with the whole history, and the work log shows `🔄 Передаю задачу <provider>…`. After 2 handoffs, or with no provider left, the run must answer. Safety caps: 40 tool rounds; answer once only 45 s (one provider timeout) are left of the 240 s run deadline. Thresholds were checked against the 2026-10-12 runs and the 171 healthy prod runs (zero false alarms) — re-check against `agent_trajectories` before changing them.
 - A nudge does not reset the guard's streaks: a round right after it that keeps the same pattern hands off at once (stage QA of PR #170: a post-nudge `calculate` had counted as a fresh start). Nudge, handoff note and forced final prompt all carry the partial-data rule: never present a sum of part of the data as the total.
 - `get_expenses` detail pages always state `Showing a–b of N expenses (page p of P)`, `Total for all N expenses: …` (the authoritative total, also in the group currency when another one was requested) and, while pages remain, a `More pages` line with the exact next call. Models summed page 1 of 8 as the month total before this (stage QA of PR #170).
-- When the stall guard ends the tool rounds, one forced final round runs with the tools still declared and `toolChoice: 'none'` (accepted by z.ai and Claude in the 2026-10-12 live check; dropping the tools made Claude refuse to sum, since rule 7 sends all arithmetic to `calculate`). Tool calls returned anyway are ignored. A mention, a run with a write tool, or a forced run never ends silently.
+- When the stall guard ends the tool rounds, one forced final round runs with the tools still declared and `toolChoice: 'none'` (accepted by z.ai and Claude in the 2026-10-12 live check). It may quote values already computed by successful tools; it may not add, convert, or invent missing values. Tool calls returned anyway are ignored. A mention, a run with a write tool, or a forced run never ends silently.
+- [financial-evidence.ts](src/services/ai/financial-evidence.ts) keeps successful financial evidence for the current run. Mutations and changed or unknown sync outcomes invalidate previous reads/calculations; unchanged reads and display-only operations preserve them. Confirmed write receipts, every batch item and operation errors remain visible independently of fresh calculation evidence.
+- Monetary write arguments must be copied from the user or a successful source, or computed by `calculate` before execution. Financial tables are checked before rendering. [financial-response-guard.ts](src/services/ai/financial-response-guard.ts) holds the complete answer before publication: unsupported claims allow one read-only repair, while supported but ambiguous rewrites use complete source text without another model loop. Ordinary help and clarification remain available.
+- Answer repair cannot execute writes. Provider recovery reuses completed operation outcomes, blocks replay of uncertain attempts (including batch children), and permits distinct remaining work. Receipts and unknown outcomes survive terminal provider failures; source text is neutralized before Telegram HTML handling.
+- `/advice` also holds candidate text until validation against its authoritative analytics snapshot. Budget forecast/runway claims are available only when the existing activity gate passes; missing analytics must never trigger an ungated linear forecast.
 - Empty or tools-only replies are never shipped (`TelegramStreamWriter.finalize`): silence is allowed only for non-mention chatter with no write tool and no forced answer — a blank/`...`/`[SKIP]` answer if no tools ran, only the bare `[SKIP]` marker after read-only tools; otherwise the user sees the no-answer message. The work log is always rendered as a collapsed `<blockquote expandable>` at the TOP of the reply.
 - Every `run()` writes one `agent_trajectories` row and one `agent_trajectory_rounds` row per tool round (dataset for the learned stall classifier, phases 1–3 of the spec): tool names, per-run-seeded arg/result hashes, providers, timings, decisions, outcome, and the gap to the group's next question if under 5 min. Never store message text, tool arguments or results there.
-- Every provider **attempt** of `aiStreamRound` writes one `ai_usage_events` row (migration 053; [usage-recorder.ts](src/services/ai/usage-recorder.ts)): `at`, `provider` (`zai`/`claude`/`hf`/`openrouter`; rows written before Groq was dropped carry `groq` and still render), `model`, `chain` (`smart`/`fast`/`ocr`), `purpose` (required `purpose` option of `aiStreamRound`: `agent`, `agent_final`, `agent_batch`, `advice`, `validator`, `advice_validator`, `prefill`, `merchant`, `receipt_parse`, `receipt_summary`, `ocr`, `dev_agent`, `code_review`, `replay`, `probe`), `outcome` (`ok`/`error`/`skipped`), `error_class` + `http_status` for errors (`timeout`, `rate_limit`, `quota`, `auth`, `server`, `empty`, `aborted`, `bad_request`, `other`, derived from the SDK error's status/code/name — never its body), `duration_ms`, token counts and a per-round `request_id` that links a failed attempt to the fallback that answered. Token columns are **NULL when the provider did not report usage — never 0** (a reported 0 stays 0); every request carries `stream_options: { include_usage: true }`, and a provider that answers 400 to it is remembered and retried at once without it (one attempt, one row, tokens unknown). `skipped` rows are the slots a stall handoff excluded (`excludeProviders`) or a local Claude credential cooldown omitted without HTTP; a slot whose key is absent is not in the chain and leaves no row. The insert runs on a later event-loop turn: a storage failure is `logger.warn`-ed and never reaches the answer. No prompts, completions, user ids or chat ids are stored. A daily cron (03:30 UTC, plus once at startup) prunes rows older than 180 days. **Role, preset and cost** (migration 054, stage B4; nullable, appended — never renumber): `role` (`planner`/`executor`/`repair` of a role-routed slot, NULL on legacy-chain rows and rows from before 054), `preset` (registry preset id of a role-routed `provider:preset` slot), `cost_micro_usd` = prompt × price_in + completion × price_out of the preset price table in [model-presets.ts](src/services/ai/model-presets.ts) (`priceUsdPerMTok`, list price, dated `asOf`, valid for its `via` provider; found by provider + model so a legacy chain naming a priced OpenRouter model is priced too). Cost is NULL — never 0 — when the route has no price or a token count was not reported; the reports sum the known rows and print `n/a` / `(?N)` for the unknown ones. `/ai_stats` and `bun run scripts/report-ai-usage.ts` show cost per model and a per-role, per-provider block (p50/p95 latency, tokens, cost; legacy rows are `legacy`) that appears only once some row carries a role.
+- Every provider **attempt** of `aiStreamRound` writes one `ai_usage_events` row (migration 053; [usage-recorder.ts](src/services/ai/usage-recorder.ts)): `at`, `provider` (`zai`/`claude`/`hf`/`openrouter`; rows written before Groq was dropped carry `groq` and still render), `model`, `chain` (`smart`/`fast`/`ocr`), `purpose` (required `purpose` option of `aiStreamRound`: `agent`, `agent_final`, `agent_batch`, `advice`, `validator`, `advice_validator`, `prefill`, `merchant`, `receipt_parse`, `receipt_summary`, `ocr`, `dev_agent`, `code_review`, `replay`, `probe`), `outcome` (`ok`/`error`/`skipped`), `error_class` + `http_status` for errors (`timeout`, `rate_limit`, `quota`, `auth`, `server`, `empty`, `aborted`, `bad_request`, `other`, derived from the SDK error's status/code/name — never its body), `duration_ms`, token counts and a per-round `request_id` that links a failed attempt to the fallback that answered. Token columns are **NULL when the provider did not report usage — never 0** (a reported 0 stays 0); OpenAI-compatible requests carry `stream_options: { include_usage: true }` (native Claude reports usage in message events), and a provider that answers 400 to it is remembered and retried at once without it (one attempt, one row, tokens unknown). `skipped` rows are the slots a stall handoff excluded (`excludeProviders`) or a local Claude credential cooldown omitted without HTTP; a slot whose key is absent is not in the chain and leaves no row. The insert runs on a later event-loop turn: a storage failure is `logger.warn`-ed and never reaches the answer. No prompts, completions, user ids or chat ids are stored. A daily cron (03:30 UTC, plus once at startup) prunes rows older than 180 days. **Role, preset and cost** (migration 054, stage B4; nullable, appended — never renumber): `role` (`planner`/`executor`/`repair` of a role-routed slot, NULL on legacy-chain rows and rows from before 054), `preset` (registry preset id of a role-routed `provider:preset` slot), `cost_micro_usd` = prompt × price_in + completion × price_out of the preset price table in [model-presets.ts](src/services/ai/model-presets.ts) (`priceUsdPerMTok`, list price, dated `asOf`, valid for its `via` provider; found by provider + model so a legacy chain naming a priced OpenRouter model is priced too). Cost is NULL — never 0 — when the route has no price or a token count was not reported; the reports sum the known rows and print `n/a` / `(?N)` for the unknown ones. `/ai_stats` and `bun run scripts/report-ai-usage.ts` show cost per model and a per-role, per-provider block (p50/p95 latency, tokens, cost; legacy rows are `legacy`) that appears only once some row carries a role.
 - **Speed telemetry** (migration 055): ok attempts also store `first_token_ms` (request start → first content/tool-call delta) and `generation_ms` (first → last such delta; 0 for a one-delta answer), measured in the slot's stream loop with no extra provider call; error/empty/skipped rows keep both NULL. Tokens per second is NOT stored: `outputTokensPerS` in [usage-report.ts](src/services/ai/usage-report.ts) derives it as `(completion_tokens − reasoning_tokens) × 1000 / generation_ms` (reasoning is billed in completion but not streamed; NULL when a piece is unknown, the window is under 50 ms, or nothing visible is left). `/ai_stats` and `scripts/report-ai-usage.ts [--json]` show p50/p95 first token, p50/p95 tok/s and total latency per `provider:model` and per role, each with `n` = ok rows that had a value (unknown is never counted as 0). Same column and JSON key names as HyperCalendarBot (`firstToken`, `generationSpeed`, `durationRows`).
 
-**Configuration:** All providers go through the OpenAI SDK with a fallback chain in [streaming.ts](src/services/ai/streaming.ts): smart = Claude Sonnet → z.ai GLM → HF; fast (validators, bank prefill, merchant agent) = Claude Haiku → z.ai GLM fast → HF; OCR = Claude (`CLAUDE_VISION_MODEL`, default Sonnet) → HF vision (fixed order, not configurable). The Claude slot is skipped when its key is absent — without either `CLAUDE_API_TOKEN` or `CLAUDE_API_TOKEN2` OCR runs HF-only. Claude stream creation uses both distinct credentials before changing provider; credential cooldown is shared by smart, fast, OCR and role chains. Authentication, billing/quota (HTTP 402 and the HTTP 400 credit-balance and "API usage limits" spend-cap bodies), transient failures and a share of the existing header budget can trigger one alternate-key attempt. An invalid, oversized or moderated request is returned as it is, without trying the other key or cooling any credential; a model-permission 403 tries the other key but cools neither. Retry-After is honored, caller cancellation stops rotation, and an already-open stream or financial tool execution is never replayed. Each failed credential followed by another HTTP attempt records its own usage error row; successful stream timing starts from the credential that answered. `ANTHROPIC_API_KEY` remains exclusively z.ai.
+**Configuration:** All providers use the OpenAI SDK transport; Claude defaults to native `/v1/messages` (`AI_CLAUDE_TRANSPORT=native`), with `openai` as the explicit compatibility rollback. Native auth uses the actual selected credential, and only native Messages supports prompt caching. Other providers use the OpenAI-compatible API with a fallback chain in [streaming.ts](src/services/ai/streaming.ts): smart = Claude Sonnet → z.ai GLM → HF; fast (validators, bank prefill, merchant agent) = Claude Haiku → z.ai GLM fast → HF; OCR = Claude (`CLAUDE_VISION_MODEL`, default Sonnet) → HF vision (fixed order, not configurable). The Claude slot is skipped when its key is absent — without either `CLAUDE_API_TOKEN` or `CLAUDE_API_TOKEN2` OCR runs HF-only. Claude stream creation uses both distinct credentials before changing provider; credential cooldown is shared by smart, fast, OCR and role chains. Authentication, billing/quota (HTTP 402 and the HTTP 400 credit-balance and "API usage limits" spend-cap bodies), transient failures and a share of the existing header budget can trigger one alternate-key attempt. An invalid, oversized or moderated request is returned as it is, without trying the other key or cooling any credential; a model-permission 403 tries the other key but cools neither. Retry-After is honored, caller cancellation stops rotation, and an already-open stream or financial tool execution is never replayed. Each failed credential followed by another HTTP attempt records its own usage error row; successful stream timing starts from the credential that answered. `ANTHROPIC_API_KEY` remains exclusively z.ai.
 
-Credential rotation edge cases: a token the SDK cannot send as an `Authorization` header (zero-width, non-Latin-1 or control characters) is excluded from rotation at client creation and never logged. A backup that becomes available only after the first attempt is not tried with a leftover budget below `min(timeout/4, 1s)`; the first failure is returned and the backup is not cooled. An attempt that times out on a per-key slice below 1s still rotates to the other key but does not cool the key it timed out on. Each key's cooldown keeps the failure that set its end time (a concurrent shorter failure never relabels it), and a request that finds every key cooling or being probed reports that cause. The `stream_options` compatibility retry runs inside the credential attempt that rejected the option; it never restarts rotation.
+Credential rotation edge cases: a token the SDK cannot send as an HTTP header (`x-api-key` for native Claude, `Authorization` for compatibility) (zero-width, non-Latin-1 or control characters) is excluded from rotation at client creation and never logged. A backup that becomes available only after the first attempt is not tried with a leftover budget below `min(timeout/4, 1s)`; the first failure is returned and the backup is not cooled. An attempt that times out on a per-key slice below 1s still rotates to the other key but does not cool the key it timed out on. Each key's cooldown keeps the failure that set its end time (a concurrent shorter failure never relabels it), and a request that finds every key cooling or being probed reports that cause. The `stream_options` compatibility retry runs inside the credential attempt that rejected the option; it never restarts rotation.
 
 **Model ids are env values, refreshed against the live catalogs** (2026-10-24; HF examples refreshed 2026-11-13). z.ai coding endpoint `/models`: newest are `glm-5.3` (`AI_MODEL`) and `glm-5.3-flash` (`AI_FAST_MODEL`); `glm-5.3-flashx` is not in the Max plan (code 1311). Both answer 429 code 1310 while the weekly premium quota is exhausted (an unknown id would be 400 code 1211), so a 429 does not mean a bad id and the chain continues to the next available provider. `glm-5.1` and `glm-4.5-flash` still exist but are superseded. Anthropic `/v1/models`: `claude-sonnet-5-5` and `claude-haiku-5-5` are the newest Sonnet and Haiku, both `max_tokens` 128000. HF Router examples now use `Qwen/Qwen3.8-2.4T-A95B:deepinfra` (smart), `meta-llama/Llama-4-Scout-17B-16E-Instruct:deepinfra` (fast), and `Qwen/Qwen3.8-Flash-Next-FP8:nscale` (vision), each listed with tools and structured output in `/v1/models` on 2026-11-13. Credentialed inference still returns 402 requiring prepaid credits; catalog membership is not successful inference. Applying these examples to the live environment and evaluating cost, latency and receipt accuracy require separate rollout approval.
 
@@ -215,6 +228,8 @@ Credential rotation edge cases: a token the SDK cannot send as an `Authorization
 **Model presets** ([model-presets.ts](src/services/ai/model-presets.ts), stage B2; same ids and fields as HyperCalendarBot): `MODEL_PRESETS` (`deepseek41-flash`, `glm53-flash-low`, `glm53-low`, `haiku`) = per-provider model ids (`models`), measured `effort`/`temperature`/`maxOutputTokens`, list price (`priceUsdPerMTok` with `asOf` date and the `via` provider it is valid for; `null` = unknown, never 0), candidate `roles`, and `qualification` (`null` until a run passed `QUALIFICATION_GATE`: ≥95% own-role and 100% on the labelled history). `isQualifiedFor(preset, role)` is the only gate role routing may use. `EXCLUDED_MODEL_PATTERNS` (gpt-oss and Groq's qwen3.8-27b) are enforced in text, role, and OCR chains: a matching slot is skipped and logged, including HF/OpenRouter model overrides. A chain with no allowed provider throws the normal aggregate error; it never returns an empty success. Claude leads configured text and role chains. Provider health may move it behind another priority provider; HF always remains the final reserve.
 
 **Role routing** (stage B3, [role-routing.ts](src/services/ai/role-routing.ts); same env names as HyperCalendarBot; inert by default): `AI_ROUTING=legacy|roles` (default `legacy`, anything else stops startup). In `roles` mode an agent round runs on the chain of its role — `executor` for ordinary tool rounds, `repair` from the stall guard's nudge/handoff on (the forced final answer included), `planner` is parsed and resolvable but ESB has no planner round yet — taken from `AI_EXECUTOR_CHAIN` / `AI_REPAIR_CHAIN` / `AI_PLANNER_CHAIN`: comma-separated `provider` (that provider's own smart model; fast model for the planner) or `provider:preset` (a [model-presets.ts](src/services/ai/model-presets.ts) preset routed over that provider, with its effort/temperature/ceiling; `reasoning_effort` only on OpenRouter). `AI_ROUTING_USER_IDS` (≤100 comma-separated positive Telegram ids) turns it into a canary: only those users. A preset loads only when `isQualifiedFor(preset, role)`; an unqualified, keyless or excluded entry is skipped with a logged error, and a role chain with nothing loadable runs the legacy smart chain. Only the smart chain takes a role (validators, prefill, merchant, OCR never do). Rollback = `AI_ROUTING=legacy` (every caller, no deploy). `AgentContext.telegramUserId` is the canary key. Deadline, breaker, usage rows and the stall-guard handoff are the same machinery as for the legacy chain.
+
+**Native Claude cache and accounting** (#203, migration 058): the agent marks only the static rules and tool index as the system cache prefix; date/user/group text follows it. Default 5-minute automatic caching reuses history only for explicitly marked agent tool loops. One-shot OCR/receipt/validator/history payloads cache available stable system/tools only; requests with no such prefix have no cache breakpoint. Keep the original native system/tool prefix and ordered assistant content, including empty thinking/signatures, unchanged: discovered tool schemas are appended with the documented `inline-tools-2026-09-15` tool additions. Opaque content lives in WeakMaps for the current run; it never enters logs, persisted history or other-provider JSON. Each native attempt records `fresh_input_tokens`, `cache_write_tokens`, `cached_tokens` and the selected credential's SHA-256 prefix (`credential_id`, not the key). Total prompt input is the sum of the three native categories. Missing fields and historical account attribution stay NULL. Output counts are cumulative, so terminal usage replaces initial usage; a failed stream's last observed output is a lower bound. JSON usage reports add `claudeAccounts` once native rows exist. Local request-contract rejects are operation attempts, not proof of a billed HTTP call. See [the implementation plan](docs/plans/2026-11-19-native-claude-cache.md).
 
 **Prompt prefix and hybrid tool catalog** (#203, [system-prompt.ts](src/services/ai/system-prompt.ts), [tool-exposure.ts](src/services/ai/tool-exposure.ts); same env names as HyperCalendarBot): the request prefix is byte-stable so provider prefix caches (z.ai implicit cache, Claude `cache_control`) can hit. The system prompt is ONE system message — `buildStaticSystemPrompt()` (the rules, identical for every user and moment) first, then the mode-static tool index, then `buildDynamicSystemPrompt()` (CURRENT DATE/MONTH, @username, full name, forum notice, custom group instructions) last. NEVER put a date, name, id or per-group text in the static block (`system-prompt.test.ts` pins that, the ≥95% common prefix across two users/dates and the tool order). `AI_TOOL_SCHEMA_MODE=full|hybrid|lazy` (default `full`, anything else stops startup): `full` sends every schema each round; `hybrid` sends the 8-tool core (`HYBRID_CORE_TOOLS`, the tools prod traffic uses) + `discover_tools` and lists the other tools in a compact `## TOOL INDEX` of the system prompt; `lazy` sends only `calculate` + `discover_tools`. `discover_tools({tools:[…]})` loads schemas for the NEXT round and runs nothing; a call to a known but unloaded tool is rejected with `TOOL_SCHEMA_NOT_EXPOSED` (never run on guessed arguments) and loads it. A discover call is not a data tool call: it does not count toward `totalToolCalls`, so the no-tools validator still runs. `AI_TOOL_SCHEMA_USER_IDS` limits a non-`full` mode to those Telegram user ids (canary, up to 100). Adding a tool to `tools.ts` needs a `TOOL_INDEX_LINES` entry (`tool-exposure.test.ts` fails otherwise). Never default-on without the owner's go; rollback is `AI_TOOL_SCHEMA_MODE=full`.
 
@@ -320,11 +335,11 @@ Telegram Mini App for expense input with receipt scanning. Located in `miniapp/`
 6. OMR has three decimal places. Use `getCurrencyPrecision`/`formatAmount` for original
    amounts; keep receipt sums, original-currency reports and Sheets row matching precise.
    A fixed half-cent match can delete an adjacent OMR row. Preserve the established
-   EUR normalization contract. Native GEL/OMR/THB/MYR/KHR/TRY reports use original
-   amounts plus converted foreign EUR subtotals, via `usesOriginalCurrencyAmounts`;
-   do not reconstruct these amounts from rounded EUR cents (even 1 KHR can become
-   zero EUR). Older currencies retain their existing reporting semantics. MYR, KHR
-   and TRY have two fractional digits; KHR cash habits must not erase fractions.
+   EUR normalization contract for storage. Reports in every display currency use
+   original amounts in that currency plus converted foreign EUR subtotals through
+   `sumExpensesInCurrency`. Never reconstruct native amounts from rounded EUR cents:
+   this changes RSD totals and can turn a small KHR expense into zero. MYR, KHR and
+   TRY have two fractional digits; KHR cash habits must not erase fractions.
 
 ### Google Sheets Structure
 
@@ -599,7 +614,7 @@ ssh root@odroidn2 'su - www-data -c "pm2 list"'
 
 AI-статистика по провайдерам (read-only, дёшево): `ssh root@odroidn2 'su - www-data -c "cd /var/www/ExpenseSyncBot && bun scripts/report-ai-usage.ts --days 7"'` (`DATABASE_PATH` берётся из окружения, иначе `./data/expenses.db`; на проде БД лежит в `/var/www/ExpenseSyncBot/data/expenses.db`).
 
-**Никаких тяжёлых проверок на odroid.** У odroidn2 ~1 GB свободной RAM, а 2 GB swap уже заняты: 2026-10-12 агент запустил там бенчмарк ONNX-эмбеддингов (модель 118 MB) — нехватка памяти и перезагрузка сервера с прод-ботом. Не загружай модели, не гоняй бенчмарки и браузерные проверки на odroid — тяжёлую работу гоняй на сервере владельца (`server-run`, § Heavy work runs on the server). Любая проверка на самом устройстве — только в окне, согласованном с владельцем.
+**Никаких тяжёлых проверок на odroid.** У odroidn2 ~1 GB свободной RAM, а 2 GB swap уже заняты: 2026-10-12 агент запустил там бенчмарк ONNX-эмбеддингов (модель 118 MB) — нехватка памяти и перезагрузка сервера с прод-ботом. Не загружай модели, не гоняй бенчмарки и браузерные проверки на odroid — тяжёлые проверки запускай только в CI или RunPod (§ Heavy verification: CI or RunPod only). Любая проверка на самом устройстве — только в окне, согласованном с владельцем.
 
 ### AI chat logs
 
@@ -693,11 +708,11 @@ AI-статистика по провайдерам (read-only, дёшево): `
 - **Changing tests to match code is a red flag**: always analyze WHY.
 - **Every commit must have tests**: no committing code without corresponding test coverage. Tests are NOT a "separate task" — they are part of the same unit of work as the code they cover. Never defer tests to a follow-up.
 - **Regression tests for every bugfix**: reproduce the exact bug scenario in a test BEFORE fixing.
-- **Maintain ~80% test coverage**: run `bun run test:coverage` regularly (on the server — § Heavy work runs on the server). New files must have corresponding test files.
+- **Maintain ~80% test coverage**: run `bun run test:coverage` regularly (in established CI or RunPod — § Heavy verification: CI or RunPod only). New files must have corresponding test files.
 - **Commit atomically and often**: after each logical unit of work (feature, bugfix, refactor), commit immediately. Don't accumulate 30+ changed files.
 - **`mock.module()` is safe** — each test file runs in its own process via `scripts/test-runner.ts`. Use `mock.module()` freely for mocking dependencies. Use `spyOn` when you need to assert call counts or arguments on a real implementation.
 - **Database in tests uses `:memory:`** — `initDatabase()` detects `NODE_ENV=test` and uses in-memory SQLite instead of file-based `./data/expenses.db`. This prevents `SQLITE_BUSY_RECOVERY` errors when 14 parallel test processes compete for the same database file. Never change this to file-based in tests.
-- **Always run tests via `bun run test`** (isolated runner, on the server — § Heavy work runs on the server), not `bun test` directly — the latter runs all files in one process and mock.module leaks between files. Use `bun test <file>` only for running a single file.
+- **Always run tests via `bun run test`** (isolated runner, in established CI or RunPod — § Heavy verification: CI or RunPod only), not `bun test` directly — the latter runs all files in one process and mock.module leaks between files. Use `bun test <file>` only for running a single file.
 - **Coverage**: run `bun run test:coverage` — uses single-process `bun test --coverage` (coverage requires single process). Isolated runner does not collect coverage.
 - **Test logging discipline**: every test that exercises code with logging MUST mock the logger:
   - Error-path tests: mock logger AND assert expected error/warn calls (`expect(logMock.error).toHaveBeenCalled()`)
@@ -773,9 +788,9 @@ const logger = createLogger('my-module');
 ## Git Hooks (Lefthook)
 
 `lefthook.yml` configures pre-commit and pre-push hooks:
-- **pre-commit**: typecheck + biome lint on staged files
-- **pre-push**: full test suite — on the server where `server-run` is installed (the shared
-  workstation; § Heavy work runs on the server), locally elsewhere
+- **pre-commit**: typecheck through managed RunPod + biome lint on staged files
+- **pre-push**: full isolated test suite through managed RunPod; a missing runner blocks the push
+- Both hooks preserve the global git-hook dispatcher. Heavy checks have no manual server or local fallback.
 
 Install hooks after clone: `node_modules/.bin/lefthook install --force`
 

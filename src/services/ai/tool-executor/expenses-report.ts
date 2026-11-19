@@ -6,6 +6,7 @@
 import {
   BASE_CURRENCY,
   type CurrencyCode,
+  getCurrencyPrecision,
   isSupportedCurrency,
   SUPPORTED_CURRENCIES,
 } from '../../../config/constants';
@@ -15,7 +16,7 @@ import { createLogger } from '../../../utils/logger.ts';
 import { normalizeArrayParam, resolvePeriodDates } from '../../../utils/period';
 import { formatReceiptCommentForTelegram } from '../../../utils/receipt-display';
 import { formatAmount } from '../../currency/converter';
-import { sumExpensesInCurrency, usesOriginalCurrencyAmounts } from '../../currency/totals';
+import { sumExpensesInCurrency } from '../../currency/totals';
 import {
   computeExpenseStats,
   type ExpenseStats,
@@ -24,7 +25,7 @@ import {
   formatStatsTrend,
   type TrendEntry,
 } from '../stats';
-import type { AgentContext, ToolResult } from '../types';
+import type { AgentContext, FinancialSourceFact, ToolResult } from '../types';
 import { filterByCategories } from './category-filter';
 
 const logger = createLogger('tool-executor');
@@ -77,7 +78,7 @@ export async function executeGetExpenses(
   for (const period of periods) {
     const { startDate, endDate } = resolvePeriodDates(period);
     const expenses = filterByCategories(
-      database.expenses.findByDateRange(ctx.groupId, startDate, endDate),
+      database.expenses.findByDateRange(ctx.groupId, startDate, endDate, -1),
       categories,
     );
 
@@ -88,7 +89,7 @@ export async function executeGetExpenses(
   const allExpenses = periodData.flatMap((p) => p.expenses);
 
   if (summaryOnly) {
-    return buildSummaryOutput(periodData, allExpenses, displayCurrency, isBatch);
+    return buildSummaryOutput(periodData, allExpenses, displayCurrency, isBatch, categories);
   }
 
   return buildDetailOutput(
@@ -99,6 +100,7 @@ export async function executeGetExpenses(
     isBatch,
     page,
     pageSize,
+    categories,
   );
 }
 
@@ -116,11 +118,73 @@ function aggregateByCategory(expenses: Expense[]): Record<string, CategoryTotals
   return totals;
 }
 
+/** Numeric authority comes from computed fields, never category names or comments. */
+function sourceFact(
+  value: number,
+  currency: CurrencyCode,
+  role: FinancialSourceFact['role'],
+  periods: readonly string[],
+  row: string | undefined,
+  categories: readonly string[],
+  record?: { id: number; date: string },
+): FinancialSourceFact {
+  return {
+    value: value.toFixed(getCurrencyPrecision(currency)),
+    currency,
+    role,
+    categories,
+    periods,
+    ...(row === undefined ? {} : { row }),
+    ...(record ? { recordId: record.id, recordDate: record.date } : {}),
+  };
+}
+
+function statsFacts(
+  stats: ExpenseStats,
+  currency: CurrencyCode,
+  periods: readonly string[],
+  categories: readonly string[],
+  totalRole: 'total' | 'copy' = 'total',
+): FinancialSourceFact[] {
+  const rows = formatStats(stats, currency).split('\n');
+  const amounts = [
+    ['total', stats.total],
+    ['avg', stats.avg],
+    ['median', stats.median],
+    ['min', stats.min?.amount],
+    ['max', stats.max?.amount],
+  ] as const;
+  return amounts.flatMap(([label, amount]) =>
+    amount === undefined
+      ? []
+      : [
+          sourceFact(
+            amount,
+            currency,
+            label === 'total' ? totalRole : 'copy',
+            periods,
+            rows.find((row) => row.startsWith(`${label}:`)),
+            categories,
+          ),
+        ],
+  );
+}
+
+function periodMonths(periodData: PeriodData[]): string[] {
+  return [
+    ...new Set(
+      periodData.flatMap((period) => [period.startDate.slice(0, 7), period.endDate.slice(0, 7)]),
+    ),
+  ];
+}
+
 /** One period of the summary: header, total, per-category lines (largest first) and stats. */
 function renderPeriodSummary(
   pd: PeriodData,
   displayCurrency: CurrencyCode,
   isBatch: boolean,
+  facts: FinancialSourceFact[],
+  categories: readonly string[],
 ): { lines: string[]; stats: ExpenseStats } {
   const lines: string[] = [];
   if (isBatch) lines.push(`=== ${pd.label} ===`);
@@ -133,7 +197,10 @@ function renderPeriodSummary(
 
   const totals = aggregateByCategory(pd.expenses);
   const totalDisplay = sumExpensesInCurrency(pd.expenses, displayCurrency);
-  lines.push(`Total: ${formatAmount(totalDisplay, displayCurrency, true)}`, '');
+  const totalRow = `Total: ${formatAmount(totalDisplay, displayCurrency, true)}`;
+  lines.push(totalRow, '');
+  const periods = periodMonths([pd]);
+  facts.push(sourceFact(totalDisplay, displayCurrency, 'total', periods, totalRow, categories));
 
   const sorted = Object.entries(totals)
     .map(([category, data]) => ({
@@ -141,21 +208,20 @@ function renderPeriodSummary(
       data,
       displayTotal: sumExpensesInCurrency(data.expenses, displayCurrency),
     }))
-    .sort((a, b) =>
-      usesOriginalCurrencyAmounts(displayCurrency)
-        ? b.displayTotal - a.displayTotal
-        : b.data.eur_total - a.data.eur_total,
-    );
+    .sort((a, b) => b.displayTotal - a.displayTotal);
   for (const { category: cat, data, displayTotal } of sorted) {
     const amountParts = Object.entries(data.amounts)
       .map(([c, a]) => formatAmount(a, c as CurrencyCode, true))
       .join(', ');
-    lines.push(
-      `${cat}: ${formatAmount(displayTotal, displayCurrency, true)} (${data.count} ops) [${amountParts}]`,
-    );
+    const row = `${cat}: ${formatAmount(displayTotal, displayCurrency, true)} (${data.count} ops) [${amountParts}]`;
+    lines.push(row);
+    facts.push(sourceFact(displayTotal, displayCurrency, 'spent', periods, row, [cat]));
+    for (const [currency, amount] of Object.entries(data.amounts))
+      facts.push(sourceFact(amount, currency as CurrencyCode, 'copy', periods, row, [cat]));
   }
 
   const stats = computeExpenseStats(pd.expenses, displayCurrency);
+  facts.push(...statsFacts(stats, displayCurrency, periods, categories));
   lines.push('', `=== Stats${isBatch ? ` (${pd.label})` : ''} ===`);
   lines.push(formatStats(stats, displayCurrency));
   lines.push('');
@@ -200,9 +266,12 @@ function renderBatchOverall(
   perPeriodStats: ExpenseStats[],
   allExpenses: Expense[],
   displayCurrency: CurrencyCode,
+  facts: FinancialSourceFact[],
+  categories: readonly string[],
 ): string[] {
   const overallStats = computeExpenseStats(allExpenses, displayCurrency);
   const overallDisplay = sumExpensesInCurrency(allExpenses, displayCurrency);
+  facts.push(...statsFacts(overallStats, displayCurrency, periodMonths(periodData), categories));
   return [
     '=== Overall ===',
     `Total: ${formatAmount(overallDisplay, displayCurrency, true)}`,
@@ -217,25 +286,36 @@ function buildSummaryOutput(
   allExpenses: Expense[],
   displayCurrency: CurrencyCode,
   isBatch: boolean,
+  categories: readonly string[],
 ): ToolResult {
   const lines: string[] = [];
   const perPeriodStats: ExpenseStats[] = [];
+  const facts: FinancialSourceFact[] = [];
 
   for (const pd of periodData) {
-    const section = renderPeriodSummary(pd, displayCurrency, isBatch);
+    const section = renderPeriodSummary(pd, displayCurrency, isBatch, facts, categories);
     lines.push(...section.lines);
     perPeriodStats.push(section.stats);
   }
 
   if (isBatch && allExpenses.length > 0) {
-    lines.push(...renderBatchOverall(periodData, perPeriodStats, allExpenses, displayCurrency));
+    lines.push(
+      ...renderBatchOverall(
+        periodData,
+        perPeriodStats,
+        allExpenses,
+        displayCurrency,
+        facts,
+        categories,
+      ),
+    );
   }
 
   const output = lines.join('\n');
   logger.info(
     `[TOOL] get_expenses summary output (${allExpenses.length} expenses, ${periodData.length} periods)`,
   );
-  return { success: true, output };
+  return { success: true, output, financialFacts: facts };
 }
 
 function buildDetailOutput(
@@ -246,6 +326,7 @@ function buildDetailOutput(
   isBatch: boolean,
   page: number,
   pageSize: number,
+  categories: readonly string[],
 ): ToolResult {
   // Sort all expenses by date desc
   allExpenses.sort((a, b) => b.date.localeCompare(a.date));
@@ -287,6 +368,22 @@ function buildDetailOutput(
 
   // Stats for ALL expenses (not just page)
   const allStats = computeExpenseStats(allExpenses, displayCurrency);
+  const periods = periodMonths(periodData);
+  const facts: FinancialSourceFact[] = [
+    sourceFact(totalDisplay, displayCurrency, 'total', periods, lines[2], categories),
+    ...statsFacts(allStats, displayCurrency, periods, categories),
+  ];
+  if (displayCurrency !== defaultCurrency)
+    facts.push(
+      sourceFact(
+        sumExpensesInCurrency(allExpenses, defaultCurrency),
+        defaultCurrency,
+        'total',
+        periods,
+        lines[2],
+        categories,
+      ),
+    );
   lines.push('=== Stats (all) ===');
   lines.push(formatStats(allStats, displayCurrency));
   lines.push('');
@@ -294,6 +391,7 @@ function buildDetailOutput(
   // Stats for current page
   if (totalPages > 1) {
     const pageStats = computeExpenseStats(pageItems, displayCurrency);
+    facts.push(...statsFacts(pageStats, displayCurrency, periods, categories, 'copy'));
     lines.push('=== Stats (this page only, not the total) ===');
     lines.push(formatStats(pageStats, displayCurrency));
     lines.push('');
@@ -301,14 +399,16 @@ function buildDetailOutput(
 
   for (const e of pageItems) {
     const displayComment = formatReceiptCommentForTelegram(e.comment).trim() || '(no comment)';
-    lines.push(
-      `[id:${e.id}] ${e.date} | ${e.category} | ${formatAmount(e.amount, e.currency, true)} (EUR ${formatAmount(e.eur_amount, BASE_CURRENCY, true)}) | ${displayComment}`,
-    );
+    const row = `[id:${e.id}] ${e.date} | ${e.category} | ${formatAmount(e.amount, e.currency, true)} (EUR ${formatAmount(e.eur_amount, BASE_CURRENCY, true)}) | ${displayComment}`;
+    lines.push(row);
+    const scope = [e.date.slice(0, 7)];
+    facts.push(sourceFact(e.amount, e.currency, 'record', scope, row, [e.category], e));
+    facts.push(sourceFact(e.eur_amount, BASE_CURRENCY, 'record', scope, row, [e.category], e));
   }
 
   const output = lines.join('\n');
   logger.info(
     `[TOOL] get_expenses detail output (page ${page}/${totalPages}, ${allExpenses.length} total)`,
   );
-  return { success: true, output };
+  return { success: true, output, financialFacts: facts };
 }

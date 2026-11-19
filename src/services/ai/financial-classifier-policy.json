@@ -1,0 +1,9 @@
+{
+  "schemaVersion": 2,
+  "executionTraceSchemaVersion": 2,
+  "model": "typesafe-ai/jev-1.14.0",
+  "rejectAtOrAbove": 0.48,
+  "calibration": "passed",
+  "datasetSha256": "feecce3e8bdd00f6b52dc98a6d8a6f9fcb258b9aa804c9c62f76955dfb06da2e",
+  "classifierSha256": "d9fe45ee92972d12a729a8bafb35f6048f1abd49f5c897d2da173ee5f4457a4b"
+}

@@ -520,6 +520,21 @@ describe('computeBudgetProgress (pure function)', () => {
     expect(progress.is_warning).toBe(false);
   });
 
+  test('rounds the OMR decimal half-percent into the warning threshold', () => {
+    const progress = computeBudgetProgress(
+      { category: 'Food', limit_amount: 0.2, currency: 'OMR' },
+      0.179,
+    );
+    expect(progress).toMatchObject({
+      percentage: 90,
+      is_warning: true,
+      is_exceeded: false,
+      spent_amount: 0.179,
+      limit_amount: 0.2,
+      currency: 'OMR',
+    });
+  });
+
   test('returns 0% when limit_amount is 0', () => {
     const zeroBudget = { category: 'Zero', limit_amount: 0, currency: 'EUR' };
     const progress = computeBudgetProgress(zeroBudget, 100);
