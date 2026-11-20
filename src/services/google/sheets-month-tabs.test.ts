@@ -1,6 +1,7 @@
 /** Tests for sheets.ts month budget tabs — existence, creation, read/upsert, cloning */
 import { beforeEach, describe, expect, type mock, test } from 'bun:test';
 import {
+  budgetGridResponse,
   logMock,
   mockSheets,
   mockSheetsCopyTo,
@@ -176,11 +177,14 @@ describe('createEmptyMonthTab', () => {
 
 describe('readMonthBudget', () => {
   test('parses category/limit/currency rows, dropping incomplete ones', async () => {
-    mockValuesGet.mockResolvedValueOnce({
-      data: {
-        values: [['Food', '500', 'EUR'], ['Rent', '800', 'EUR'], ['', '', ''], ['Bad']],
-      },
-    });
+    mockSpreadsheetsGet.mockResolvedValueOnce(
+      budgetGridResponse('Apr', [
+        ['Food', '500', 'EUR'],
+        ['Rent', '800', 'EUR'],
+        ['', '', ''],
+        ['Bad'],
+      ]),
+    );
     const rows = await readMonthBudget(TEST_CONN, TEST_SPREADSHEET, 'Apr');
     expect(rows).toEqual([
       { category: 'Food', limit: 500, currency: 'EUR' },
@@ -188,31 +192,71 @@ describe('readMonthBudget', () => {
     ]);
   });
 
-  test('defaults currency to EUR when missing', async () => {
-    mockValuesGet.mockResolvedValueOnce({
-      data: { values: [['Food', '250']] },
+  test.each([
+    false,
+    true,
+  ])('retains finite numeric category cells as displayed labels (strict: %s)', async (strict) => {
+    mockSpreadsheetsGet.mockResolvedValueOnce(
+      budgetGridResponse('Apr', [
+        [2025, 500.25, 'EUR'],
+        [13, 0, 'RSD'],
+      ]),
+    );
+
+    expect(await readMonthBudget(TEST_CONN, TEST_SPREADSHEET, 'Apr', { strict })).toEqual([
+      { category: '2025', limit: 500.25, currency: 'EUR' },
+      { category: '13', limit: 0, currency: 'RSD' },
+    ]);
+    expect(mockSpreadsheetsGet.mock.calls[0]?.[0]).toEqual({
+      spreadsheetId: TEST_SPREADSHEET,
+      ranges: ['Apr!A2:C'],
+      fields:
+        'sheets(properties(title),data(startRow,startColumn,rowData(values(effectiveValue,formattedValue))))',
     });
+    expect(logMock.error).not.toHaveBeenCalled();
+    expect(logMock.warn).not.toHaveBeenCalled();
+  });
+
+  test.each([
+    false,
+    true,
+  ])('normalizes supported currency code casing before validation (strict: %s)', async (strict) => {
+    mockSpreadsheetsGet.mockResolvedValueOnce(
+      budgetGridResponse('Apr', [
+        ['Food', 500.25, 'eur'],
+        ['Transport', 0, ' rSd '],
+      ]),
+    );
+
+    expect(await readMonthBudget(TEST_CONN, TEST_SPREADSHEET, 'Apr', { strict })).toEqual([
+      { category: 'Food', limit: 500.25, currency: 'EUR' },
+      { category: 'Transport', limit: 0, currency: 'RSD' },
+    ]);
+    expect(logMock.error).not.toHaveBeenCalled();
+    expect(logMock.warn).not.toHaveBeenCalled();
+  });
+
+  test('defaults currency to EUR when missing', async () => {
+    mockSpreadsheetsGet.mockResolvedValueOnce(budgetGridResponse('Apr', [['Food', '250']]));
     const rows = await readMonthBudget(TEST_CONN, TEST_SPREADSHEET, 'Apr');
     expect(rows).toEqual([{ category: 'Food', limit: 250, currency: 'EUR' }]);
   });
 
   test('filters rows with non-numeric limit', async () => {
-    mockValuesGet.mockResolvedValueOnce({
-      data: { values: [['Cat', 'abc', 'EUR']] },
-    });
+    mockSpreadsheetsGet.mockResolvedValueOnce(budgetGridResponse('Apr', [['Cat', 'abc', 'EUR']]));
     const rows = await readMonthBudget(TEST_CONN, TEST_SPREADSHEET, 'Apr');
     expect(rows).toEqual([]);
   });
 
   test('returns empty array on read error (defensive)', async () => {
-    mockValuesGet.mockRejectedValueOnce(new Error('nope'));
+    mockSpreadsheetsGet.mockRejectedValueOnce(new Error('nope'));
     const rows = await readMonthBudget(TEST_CONN, TEST_SPREADSHEET, 'Apr');
     expect(rows).toEqual([]);
     expect(logMock.error).toHaveBeenCalled();
   });
 
   test('returns empty array when sheet has no data', async () => {
-    mockValuesGet.mockResolvedValueOnce({ data: { values: [] } });
+    mockSpreadsheetsGet.mockResolvedValueOnce(budgetGridResponse('Apr', []));
     const rows = await readMonthBudget(TEST_CONN, TEST_SPREADSHEET, 'Apr');
     expect(rows).toEqual([]);
   });

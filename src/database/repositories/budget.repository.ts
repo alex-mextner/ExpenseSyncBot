@@ -1,5 +1,6 @@
 /** Budget repository — CRUD and progress tracking for per-category spending budgets */
 import type { Database } from 'bun:sqlite';
+import Big from 'big.js';
 import type { CurrencyCode } from '../../config/constants';
 import { findBestCategoryMatch } from '../../utils/fuzzy-search';
 import type { Budget, BudgetProgress, CreateBudgetData } from '../types';
@@ -13,7 +14,13 @@ export function computeBudgetProgress(
   spentAmount: number,
 ): BudgetProgress {
   const percentage =
-    budget.limit_amount > 0 ? Math.round((spentAmount / budget.limit_amount) * 100) : 0;
+    budget.limit_amount > 0
+      ? new Big(spentAmount)
+          .div(budget.limit_amount)
+          .times(100)
+          .round(0, Big.roundHalfUp)
+          .toNumber()
+      : 0;
   return {
     category: budget.category,
     limit_amount: budget.limit_amount,

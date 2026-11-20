@@ -1,8 +1,14 @@
 /**
  * Financial analytics types for smart advice system
  */
+import type { CurrencyCode } from '../../config/constants';
 
 // === Budget Burn Rate ===
+
+export type ForecastUnavailableReason =
+  | 'insufficient_activity'
+  | 'insufficient_history'
+  | 'irregular_history';
 
 export interface BudgetBurnRate {
   category: string;
@@ -14,6 +20,9 @@ export interface BudgetBurnRate {
   daily_burn_rate: number;
   projected_total: number;
   projected_overshoot: number;
+  /** Both current activity and a supported historical model are required for forecast claims. */
+  forecast_available: boolean;
+  forecast_unavailable_reason?: ForecastUnavailableReason;
   runway_days: number;
   status: 'on_track' | 'warning' | 'critical' | 'exceeded';
 }
@@ -69,6 +78,9 @@ export interface SpendingVelocity {
 // === Budget Utilization ===
 
 export interface BudgetUtilization {
+  /** All amounts use this currency and include only listed categories with positive limits. */
+  currency: CurrencyCode;
+  categories: string[];
   total_budget: number;
   total_spent: number;
   remaining: number;
@@ -114,7 +126,18 @@ export interface TechnicalAnalysis {
   correlations: import('./ta/types').CorrelationResult[];
 }
 
+/** Display-only amounts built from original currency rows; analytical fields remain EUR. */
+export interface AdviceDisplayAmounts {
+  currency: CurrencyCode;
+  month_total: number;
+  week_total: number;
+  anomalies: Pick<CategoryAnomaly, 'category' | 'current_month_total' | 'avg_3_month'>[];
+  velocity: Pick<SpendingVelocity, 'period_1_daily_avg' | 'period_2_daily_avg'>;
+}
+
 export interface FinancialSnapshot {
+  /** Absent only in legacy snapshots, whose trend/anomaly/velocity amounts are EUR. */
+  adviceDisplay?: AdviceDisplayAmounts;
   burnRates: BudgetBurnRate[];
   weekTrend: SpendingTrend;
   monthTrend: SpendingTrend;

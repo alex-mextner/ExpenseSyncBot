@@ -48,11 +48,17 @@ interface ExpenseColumns {
   currencyColumns: Array<{ index: number; currency: string }>;
 }
 
-/** Parse a cell as a strictly positive number; blank, non-numeric and <= 0 cells yield null. */
+/**
+ * Blank, non-numeric and <= 0 cells yield null; positive finite values are amounts.
+ * Non-finite numbers abort the read instead of silently hiding a malformed row.
+ */
 function parsePositiveNumber(cell: string | null | undefined): number | null {
   if (!cell || cell.trim() === '') return null;
   const parsed = parseFloat(cell);
-  return !Number.isNaN(parsed) && parsed > 0 ? parsed : null;
+  if (!Number.isFinite(parsed) && !Number.isNaN(parsed)) {
+    throw new Error('Non-finite amount or exchange rate in Expenses');
+  }
+  return parsed > 0 ? parsed : null;
 }
 
 /** Currency amount columns: any header that is not a fixed column but looks like "USD ($)". */
@@ -183,14 +189,17 @@ function parseExpenseRow(
   // No currency amount found — fall back to EUR(calc) as EUR amount
   // (happens when expense was in a currency without a column in the sheet)
   if (found.length === 0) {
-    const eurCalcVal = eurAmountStr ? parseFloat(eurAmountStr) : 0;
-    if (!eurCalcVal || eurCalcVal <= 0) return null; // truly empty row
+    const eurCalcVal = parsePositiveNumber(eurAmountStr);
+    if (eurCalcVal === null) return null; // truly empty row
     amounts['EUR'] = eurCalcVal;
   }
 
   const rate = cols.rateCol === -1 ? null : parsePositiveNumber(row[cols.rateCol]);
   const [firstCurr, firstAmt] = Object.entries(amounts)[0] ?? [];
   const eurAmount = resolveEurAmount(firstCurr, firstAmt, rate);
+  if (!Number.isFinite(eurAmount)) {
+    throw new Error('Non-finite converted expense amount in Expenses');
+  }
 
   // Warn if sheet EUR(calc) diverges significantly from recalculated value
   const sheetEur = divergentSheetEur(eurAmountStr, eurAmount);
@@ -208,6 +217,7 @@ function parseExpenseRow(
 export async function readExpensesFromSheet(
   conn: GoogleConn,
   spreadsheetId: string,
+  signal?: AbortSignal,
 ): Promise<{
   expenses: SheetRow[];
   errors: MultiCurrencyRowError[];
@@ -216,14 +226,17 @@ export async function readExpensesFromSheet(
   const auth = authClient(conn);
   const sheets = google.sheets({ version: 'v4', auth });
 
+  signal?.throwIfAborted();
+  const request = { spreadsheetId, range: `${SPREADSHEET_CONFIG.sheetName}!A:Z` };
   const response = await withSheetsRetry(
     () =>
-      sheets.spreadsheets.values.get({
-        spreadsheetId,
-        range: `${SPREADSHEET_CONFIG.sheetName}!A:Z`,
-      }),
+      signal
+        ? sheets.spreadsheets.values.get(request, { signal })
+        : sheets.spreadsheets.values.get(request),
     'readExpensesFromSheet',
+    signal ? { signal } : undefined,
   );
+  signal?.throwIfAborted();
 
   const rows = response.data.values || [];
 
