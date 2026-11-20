@@ -31,11 +31,12 @@ const mockGroups = {
 
 const mockAdviceLogs = {
   getRecentTopics: mock(() => [] as string[]),
+  hasTopicThisMonth: mock(() => false),
+  hasTopicSince: mock(() => false),
   create: mock((_data: Record<string, unknown>) => undefined),
 };
 
-// formatSnapshotForPrompt (real) touches several repos — return empty
-// collections so it can build a prompt string without crashing.
+// Keep external account/recurring dependencies offline in command-flow tests.
 const mockBankAccounts = { findByGroupId: mock(() => []) };
 const mockRecurringPatterns = { getActiveByGroupId: mock(() => []) };
 
@@ -57,10 +58,8 @@ mock.module('../../services/analytics/spending-analytics', () => ({
   },
 }));
 
-// formatSnapshotForPrompt / computeOverallSeverity touch repos transitively —
-// stub the whole formatters module so the test only exercises the advice flow.
+// Severity is independent of the command's delivery and retry contract.
 mock.module('../../services/analytics/formatters', () => ({
-  formatSnapshotForPrompt: mock(() => '## Snapshot\nneutral'),
   computeOverallSeverity: mock(() => 'good'),
 }));
 
@@ -97,8 +96,8 @@ class StubStatusWriter {
   append(delta: string): void {
     writerCalls.appended.push(delta);
   }
-  async finalize(finalText: string): Promise<void> {
-    writerCalls.finalized.push(finalText);
+  async finalize(finalText: string | (() => string)): Promise<void> {
+    writerCalls.finalized.push(typeof finalText === 'function' ? finalText() : finalText);
   }
   async finalizeError(errorSuffix: string): Promise<void> {
     writerCalls.finalizedErrors.push(errorSuffix);
@@ -112,9 +111,11 @@ mock.module('../../services/receipt/status-writer', () => ({
   StatusWriter: StubStatusWriter,
 }));
 
-// Advice validator — always approve so these tests focus on streaming safety, not validation.
+// Advice validator — preserve its source-selection vocabulary; mock only approval for delivery tests.
+const adviceValidation = await import('../../services/ai/advice-validator');
 mock.module('../../services/ai/advice-validator', () => ({
-  validateAdvice: mock(async () => ({ approved: true })),
+  ...adviceValidation,
+  validateAdvice: mock(() => ({ approved: true })),
 }));
 
 // Advice triggers — mockable per test. checkSmartTriggers is imported statically
@@ -133,8 +134,8 @@ mock.module('../../services/analytics/advice-triggers', () => ({
   checkWeeklyAdvice: mock(() => null),
 }));
 
-// ── telegram-sender (used on finalize-error fallback) ───────────────────
-const mockSendMessage = mock(async () => null);
+// ── telegram-sender (automatic delivery and manual edit fallback) ───────
+const mockSendMessage = mock(async () => ({ message_id: 1 }));
 mock.module('../../services/bank/telegram-sender', () => ({
   sendMessage: mockSendMessage,
   // error-reporter.ts (pulled in transitively via the agent) does `import { sendDirect }`, so this
@@ -222,12 +223,12 @@ describe('handleAdviceCommand — stream abort safety', () => {
     expect(opts.temperature).toBe(0.6);
   });
 
-  test('propagates text deltas to the status writer and finalizes the cleaned advice', async () => {
+  test('holds text deltas until validation and finalizes the cleaned advice', async () => {
     successfulStream(['Ситуация', ' нормальная']);
 
     await handleAdviceCommand(fakeCtx(), fakeGroup());
 
-    expect(writerCalls.appended).toEqual(['Ситуация', ' нормальная']);
+    expect(writerCalls.appended).toEqual([]);
     expect(writerCalls.finalized).toHaveLength(1);
     expect(writerCalls.finalized[0]).toContain('Финансовый обзор');
     expect(writerCalls.finalized[0]).toContain('Ситуация нормальная');
@@ -252,7 +253,7 @@ describe('handleAdviceCommand — stream abort safety', () => {
     expect(logMock.warn).toHaveBeenCalled();
   });
 
-  test('shows error after both attempts fail', async () => {
+  test('retains source data after both generation attempts fail', async () => {
     // Both attempts fail
     mockAiStreamRound.mockImplementationOnce(async (_opts, callbacks) => {
       callbacks?.onTextDelta?.('Critical situati');
@@ -265,11 +266,14 @@ describe('handleAdviceCommand — stream abort safety', () => {
     await handleAdviceCommand(fakeCtx(), fakeGroup());
 
     expect(mockAiStreamRound).toHaveBeenCalledTimes(2);
-    // First writer was closed (deleted), second writer shows error
+    // Retry stays bounded; the final message contains the known source, never a partial draft.
     expect(writerCalls.closed).toBe(1);
-    expect(writerCalls.finalized).toHaveLength(0);
-    expect(writerCalls.finalizedErrors).toHaveLength(1);
-    expect(writerCalls.finalizedErrors[0]).toContain('Генерация прервана');
+    expect(writerCalls.appended).toEqual([]);
+    expect(writerCalls.finalized).toHaveLength(1);
+    expect(writerCalls.finalized[0]).toContain('Все расходы за текущий месяц: 0.00 EUR.');
+    expect(writerCalls.finalized[0]).not.toContain('Critical situati');
+    expect(writerCalls.finalizedErrors).toHaveLength(0);
+    expect(mockAdviceLogs.create).toHaveBeenCalledTimes(1);
     expect(logMock.error).toHaveBeenCalled();
   });
 });
@@ -290,7 +294,7 @@ describe('handleAdviceCommand — validation and logging', () => {
     logMock.warn.mockReset();
     logMock.info.mockReset();
     // Default: validator approves
-    (validatorModule.validateAdvice as ReturnType<typeof mock>).mockImplementation(async () => ({
+    (validatorModule.validateAdvice as ReturnType<typeof mock>).mockImplementation(() => ({
       approved: true,
     }));
   });
@@ -311,30 +315,35 @@ describe('handleAdviceCommand — validation and logging', () => {
     expect(logArg.advice_text).toContain('Совет');
   });
 
-  test('does NOT record advice when validator rejects', async () => {
+  test('records only the delivered source fallback when validator rejects', async () => {
     successfulStream(['hallucinated text']);
-    (validatorModule.validateAdvice as ReturnType<typeof mock>).mockImplementation(async () => ({
+    (validatorModule.validateAdvice as ReturnType<typeof mock>).mockImplementation(() => ({
       approved: false,
       reason: 'generic filler',
     }));
 
     await handleAdviceCommand(fakeCtx(), fakeGroup());
 
-    expect(mockAdviceLogs.create).not.toHaveBeenCalled();
-    // Writer is closed without finalize (streamed placeholder is deleted)
-    expect(writerCalls.finalized).toHaveLength(0);
-    expect(writerCalls.closed).toBeGreaterThanOrEqual(1);
+    expect(mockAdviceLogs.create).toHaveBeenCalledTimes(1);
+    const saved = mockAdviceLogs.create.mock.calls[0]?.[0];
+    expect(saved?.['advice_text']).toContain('Все расходы за текущий месяц: 0.00 EUR.');
+    expect(saved?.['advice_text']).not.toContain('hallucinated text');
+    expect(writerCalls.appended).toEqual([]);
+    expect(writerCalls.finalized).toHaveLength(1);
+    expect(writerCalls.finalized[0]).toContain('Все расходы за текущий месяц: 0.00 EUR.');
+    expect(writerCalls.finalized[0]).not.toContain('hallucinated text');
+    expect(writerCalls.closed).toBe(0);
     expect(logMock.warn).toHaveBeenCalled();
   });
 
-  test('empty advice text (<10 chars after sanitize) short-circuits', async () => {
+  test('empty advice text produces a recorded source fallback', async () => {
     successfulStream(['', '']); // empty stream
 
     await handleAdviceCommand(fakeCtx(), fakeGroup());
 
-    // No finalize, no advice log entry
-    expect(writerCalls.finalized).toHaveLength(0);
-    expect(mockAdviceLogs.create).not.toHaveBeenCalled();
+    expect(writerCalls.finalized).toHaveLength(1);
+    expect(writerCalls.finalized[0]).toContain('Все расходы за текущий месяц: 0.00 EUR.');
+    expect(mockAdviceLogs.create).toHaveBeenCalledTimes(1);
   });
 
   test('strips <think>...</think> blocks from the final message', async () => {
@@ -396,15 +405,23 @@ describe('handleAdviceCommand — validation and logging', () => {
   // reachable in practice when StubStatusWriter.finalize rejects — left for a future
   // refactor that injects StatusWriter as a dependency.)
 
-  test('snapshot fetched exactly once per command call', async () => {
+  test('fetches a snapshot for generation and rechecks freshness before delivery', async () => {
     successfulStream(['ok']);
     const spa = await import('../../services/analytics/spending-analytics');
-    (spa.spendingAnalytics.getFinancialSnapshot as ReturnType<typeof mock>).mockClear();
+    (spa.spendingAnalytics.getFinancialSnapshot as ReturnType<typeof mock>)
+      .mockClear()
+      .mockImplementationOnce(() => buildNeutralSnapshot())
+      .mockImplementationOnce(() => {
+        expect(mockAiStreamRound).toHaveBeenCalledTimes(1);
+        expect(writerCalls.finalized).toHaveLength(0);
+        return buildNeutralSnapshot();
+      });
 
     await handleAdviceCommand(fakeCtx(), fakeGroup());
 
-    expect(spa.spendingAnalytics.getFinancialSnapshot).toHaveBeenCalledTimes(1);
+    expect(spa.spendingAnalytics.getFinancialSnapshot).toHaveBeenCalledTimes(2);
     expect(spa.spendingAnalytics.getFinancialSnapshot).toHaveBeenCalledWith(1);
+    expect(writerCalls.finalized).toHaveLength(1);
   });
 
   test('logs "[ADVICE] Generating deep advice" on start', async () => {
@@ -488,22 +505,32 @@ describe('maybeSmartAdvice', () => {
     (envModule.env as unknown as Record<string, unknown>)['AUTO_ADVICE_ENABLED'] = false;
   });
 
-  test('other trigger + AUTO_ADVICE_ENABLED=false: logs suppressed, no message, persists cooldown', async () => {
+  test('other trigger + AUTO_ADVICE_ENABLED=false: logs shadow outcome without delivery cooldown', async () => {
+    const { env } = await import('../../config/env');
+    env.AUTO_ADVICE_ENABLED = false;
     checkSmartTriggersMock.mockReturnValueOnce(velocityTrigger);
 
     await maybeSmartAdvice(1);
 
     expect(mockSendMessage).not.toHaveBeenCalled();
     expect(mockAiStreamRound).not.toHaveBeenCalled();
-    // Cooldown recorded so same tier doesn't re-fire within 4h
-    expect(recordAdviceSentMock).toHaveBeenCalledWith(1, 'quick');
-    // advice_log written so monthly dedup works
-    expect(mockAdviceLogs.create).toHaveBeenCalledTimes(1);
-    const arg = mockAdviceLogs.create.mock.calls[0]?.[0] as Record<string, unknown>;
-    expect(arg['advice_text']).toBe('[auto-advice suppressed]');
-    // Full context logged for offline analysis
+    // A shadow outcome does not consume the allowance or cooldown for actual delivery.
+    expect(recordAdviceSentMock).not.toHaveBeenCalled();
+    // A suppressed context is durable without claiming delivery of the original topic.
+    expect(mockAdviceLogs.create).toHaveBeenCalledTimes(2);
+    const entries = mockAdviceLogs.create.mock.calls.map(([entry]) => entry);
+    expect(entries.some((entry) => String(entry['topic']).startsWith('attempted:quick:'))).toBe(
+      true,
+    );
+    const outcome = entries.find(
+      (entry) => entry['advice_text'] === '[auto-advice suppressed: disabled]',
+    );
+    expect(outcome?.['topic']).toStartWith('suppressed:velocity_spike:');
+    expect(outcome?.['trigger_data']).toBe(
+      JSON.stringify({ status: 'suppressed', reason: 'disabled' }),
+    );
     const suppressedLog = logMock.info.mock.calls.find((c) =>
-      JSON.stringify(c).includes('Auto-advice suppressed'),
+      JSON.stringify(c).includes('Automatic advice suppressed'),
     );
     expect(suppressedLog).toBeDefined();
     expect(logMock.error).not.toHaveBeenCalled();

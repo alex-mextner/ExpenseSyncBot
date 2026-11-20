@@ -8,7 +8,9 @@ import { computeBudgetProgress } from '../../database/repositories/budget.reposi
 import type { Budget } from '../../database/types';
 import { spendingAnalytics } from '../../services/analytics/spending-analytics';
 import type { CategoryTaAnalysis } from '../../services/analytics/ta/analyzer';
+import { type BudgetExpense, buildBudgetTotals } from '../../services/currency/budget-totals';
 import { convertCurrency, formatAmount } from '../../services/currency/converter';
+import { sumExpensesInCurrency } from '../../services/currency/totals';
 import { escapeHtml, packHtmlBlocks } from '../../utils/html';
 import { formatMonthYearRu } from '../../utils/ru-date';
 
@@ -27,6 +29,7 @@ interface CategoryRow {
 interface CurrencyTotal {
   spent: number;
   limit: number;
+  percentage: number;
 }
 
 function percent(spent: number, limit: number): number {
@@ -34,6 +37,7 @@ function percent(spent: number, limit: number): number {
 }
 
 function marker(row: CategoryRow): string {
+  if (row.budget.limit_amount <= 0) return '⚪';
   if (row.isExceeded) return '🔴';
   return row.isWarning ? '🟡' : '🟢';
 }
@@ -63,17 +67,19 @@ function wrapPre(lines: string[]): string {
   return `<pre>${lines.map(escapeHtml).join('\n')}</pre>`;
 }
 
-function loadRows(groupId: number, budgets: Budget[], now: Date): CategoryRow[] {
-  const totals = database.expenses.getCategoryTotals(
+function loadRows(
+  groupId: number,
+  budgets: Budget[],
+  now: Date,
+): { rows: CategoryRow[]; expenses: BudgetExpense[] } {
+  const totals = database.expenses.getCategoryCurrencyTotals(
     groupId,
     format(startOfMonth(now), 'yyyy-MM-dd'),
     format(endOfMonth(now), 'yyyy-MM-dd'),
   );
-  const spentEur = new Map(totals.map((row) => [row.category, row.total]));
   const rows = budgets.map((budget) => {
-    const spent = convertCurrency(
-      spentEur.get(budget.category) ?? 0,
-      BASE_CURRENCY,
+    const spent = sumExpensesInCurrency(
+      totals.filter((row) => row.category === budget.category),
       budget.currency,
     );
     const progress = computeBudgetProgress(budget, spent);
@@ -81,53 +87,81 @@ function loadRows(groupId: number, budgets: Budget[], now: Date): CategoryRow[] 
       budget,
       spent,
       percentage: progress.percentage,
-      isExceeded: progress.is_exceeded,
-      isWarning: progress.is_warning,
+      isExceeded: budget.limit_amount > 0 && progress.is_exceeded,
+      isWarning: budget.limit_amount > 0 && progress.is_warning,
     };
   });
-  return rows.sort(
+  rows.sort(
     (a, b) => b.percentage - a.percentage || a.budget.category.localeCompare(b.budget.category),
   );
+  return { rows, expenses: totals };
 }
 
-function sumByCurrency(rows: CategoryRow[]): Map<CurrencyCode, CurrencyTotal> {
+function sumByCurrency(
+  rows: CategoryRow[],
+  expenses: readonly BudgetExpense[],
+): Map<CurrencyCode, CurrencyTotal> {
   const totals = new Map<CurrencyCode, CurrencyTotal>();
-  for (const { budget, spent } of rows) {
-    const total = totals.get(budget.currency) ?? { spent: 0, limit: 0 };
-    total.spent += spent;
-    total.limit += budget.limit_amount;
-    totals.set(budget.currency, total);
+  for (const currency of new Set(rows.map((row) => row.budget.currency))) {
+    const budgets = rows.filter((row) => row.budget.currency === currency).map((row) => row.budget);
+    const result = buildBudgetTotals(expenses, budgets, currency);
+    totals.set(currency, {
+      spent: result.totalSpentDisplay,
+      limit: result.totalBudgetDisplay,
+      percentage: result.percentage,
+    });
   }
   return totals;
 }
 
-function totalsBlock(groupId: number, rows: CategoryRow[]): string {
-  const totals = sumByCurrency(rows);
-  const cells = [...totals].map(([currency, { spent, limit }]) => [
-    `Итого ${currency}`,
+function totalsBlock(
+  groupId: number,
+  rows: CategoryRow[],
+  expenses: readonly BudgetExpense[],
+): string {
+  const activeRows = rows.filter((row) => row.budget.limit_amount > 0);
+  const totals = sumByCurrency(activeRows, expenses);
+  const cells = [...totals].map(([currency, { spent, limit, percentage }]) => [
+    `Итого активные ${currency}`,
     formatAmount(spent, currency),
     '/',
     formatAmount(limit, currency),
-    `${percent(spent, limit)}%`,
+    `${percentage}%`,
   ]);
   if (totals.size > 1) {
     const display = database.groups.findById(groupId)?.default_currency ?? BASE_CURRENCY;
-    const all = [...totals].reduce(
-      (sum, [currency, t]) => ({
-        spent: sum.spent + convertCurrency(t.spent, currency, display),
-        limit: sum.limit + convertCurrency(t.limit, currency, display),
-      }),
-      { spent: 0, limit: 0 },
+    const all = buildBudgetTotals(
+      expenses,
+      rows.map((row) => row.budget),
+      display,
     );
     cells.push([
-      `Всего ≈ ${display}`,
-      formatAmount(all.spent, display),
+      `Всего активные ≈ ${display}`,
+      formatAmount(all.totalSpentDisplay, display),
       '/',
-      formatAmount(all.limit, display),
-      `${percent(all.spent, all.limit)}%`,
+      formatAmount(all.totalBudgetDisplay, display),
+      `${all.percentage}%`,
     ]);
   }
-  return wrapPre(alignColumns(cells, ['left', 'right', 'left', 'right', 'right']));
+  const activeBlock =
+    cells.length > 0
+      ? wrapPre(alignColumns(cells, ['left', 'right', 'left', 'right', 'right']))
+      : 'Активные бюджеты не установлены.';
+  const disabledCategories = new Set(
+    rows.filter((row) => row.budget.limit_amount <= 0).map((row) => row.budget.category),
+  );
+  if (disabledCategories.size === 0) return activeBlock;
+  const display = database.groups.findById(groupId)?.default_currency ?? BASE_CURRENCY;
+  const listedCategories = new Set(rows.map((row) => row.budget.category));
+  const disabledSpent = sumExpensesInCurrency(
+    expenses.filter((expense) => disabledCategories.has(expense.category)),
+    display,
+  );
+  const listedSpent = sumExpensesInCurrency(
+    expenses.filter((expense) => listedCategories.has(expense.category)),
+    display,
+  );
+  return `${activeBlock}\nРасходы в отключённых категориях: ${formatAmount(disabledSpent, display, true)}\nВсего записано по указанным категориям: ${formatAmount(listedSpent, display, true)}`;
 }
 
 /** Table rows packed into <pre> blocks that each stay well under the Telegram limit. */
@@ -137,7 +171,7 @@ function tableBlocks(rows: CategoryRow[]): string[] {
     formatAmount(row.spent, row.budget.currency),
     '/',
     formatAmount(row.budget.limit_amount, row.budget.currency),
-    `${row.percentage}%`,
+    row.budget.limit_amount > 0 ? `${row.percentage}%` : 'выкл.',
   ]);
   // Marker emoji + space prefix are identical in width for every row, so pad names only.
   const lines = alignColumns(cells, ['left', 'right', 'left', 'right', 'right']);
@@ -202,9 +236,14 @@ export function formatBudgetProgress(
     return { messages: [`${title}\n\nБюджеты не установлены.`], hasBudgets: false };
   }
 
-  const rows = loadRows(groupId, budgets, now);
-  const legend = '<i>🟢 в рамках · 🟡 от 90% · 🔴 превышен</i>';
-  const blocks = [`${title}\n${legend}`, totalsBlock(groupId, rows), ...tableBlocks(rows)];
+  const { rows, expenses } = loadRows(groupId, budgets, now);
+  const disabledLegend = budgets.some((budget) => budget.limit_amount <= 0) ? ' · ⚪ отключён' : '';
+  const legend = `<i>🟢 в рамках · 🟡 от 90% · 🔴 превышен${disabledLegend}</i>`;
+  const blocks = [
+    `${title}\n${legend}`,
+    totalsBlock(groupId, rows, expenses),
+    ...tableBlocks(rows),
+  ];
   const forecast = forecastBlock(groupId, rows);
   if (forecast) blocks.push(forecast);
   return { messages: packHtmlBlocks(blocks), hasBudgets: true };
