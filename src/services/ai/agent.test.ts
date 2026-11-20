@@ -24,6 +24,8 @@ import { nativeRequest } from './claude-native-request';
 import { buildStaticSystemPrompt } from './system-prompt';
 import type { AgentContext } from './types';
 
+const expenseReport = 'Period: 2026-10-01 to 2026-10-31\nTotal for all 1 expenses: 100.00 EUR';
+
 describe('ExpenseBotAgent', () => {
   let agent: ExpenseBotAgent;
   let mockBot: ReturnType<typeof makeMockBot>;
@@ -112,7 +114,7 @@ describe('ExpenseBotAgent', () => {
       mockStreamReturn(['Hello', ' world']);
 
       const result = await agent.run(
-        'What are my expenses?',
+        'Please greet me.',
         [],
         mockBot as unknown as import('gramio').Bot,
       );
@@ -129,7 +131,7 @@ describe('ExpenseBotAgent', () => {
     it('calls aiStreamRound exactly once for no-tool response', async () => {
       mockStreamReturn(['Answer.']);
 
-      await agent.run('How much did I spend?', [], mockBot as unknown as import('gramio').Bot);
+      await agent.run('Please say hello now.', [], mockBot as unknown as import('gramio').Bot);
       expect(mockAiStreamRound).toHaveBeenCalledTimes(1);
     });
 
@@ -143,8 +145,9 @@ describe('ExpenseBotAgent', () => {
     });
 
     it('skips validation entirely when the initial answer already called tools', async () => {
+      mockExecuteTool.mockResolvedValueOnce({ success: true, output: expenseReport });
       mockToolCallRound('get_expenses'); // initial round 1: calls a tool
-      mockStreamReturn(['grounded answer']); // initial round 2: final text
+      mockStreamReturn([expenseReport]); // initial round 2: final text
 
       const result = await agent.run(
         'How much did I spend?',
@@ -154,7 +157,7 @@ describe('ExpenseBotAgent', () => {
       expect(mockExecuteTool).toHaveBeenCalledTimes(1);
       // Tool-grounded → the validation pass is never entered.
       expect(mockValidateResponse).not.toHaveBeenCalled();
-      expect(result).toBe('grounded answer');
+      expect(result).toBe(expenseReport);
     });
 
     it('caps at exactly one re-run (validates once) and surfaces the retry on a reject', async () => {
@@ -171,7 +174,7 @@ describe('ExpenseBotAgent', () => {
       mockValidateResponse.mockResolvedValue({ approved: false, reason: 'no tools used' });
 
       const result = await agent.run(
-        'How much did I spend?',
+        'Please say hello now.',
         [],
         mockBot as unknown as import('gramio').Bot,
       );
@@ -189,9 +192,10 @@ describe('ExpenseBotAgent', () => {
     });
 
     it('trusts a retry that calls tools (no second validation of grounded data)', async () => {
+      mockExecuteTool.mockResolvedValueOnce({ success: true, output: expenseReport });
       mockStreamReturn(['initial bad answer']); // initial: no tools → rejected
       mockToolCallRound('get_expenses'); // retry round 1: calls a tool
-      mockStreamReturn(['grounded answer']); // retry round 2: final text after the tool
+      mockStreamReturn([expenseReport]); // retry round 2: final text after the tool
       mockValidateResponse.mockResolvedValueOnce({ approved: false, reason: 'no tools' });
 
       const result = await agent.run(
@@ -202,7 +206,7 @@ describe('ExpenseBotAgent', () => {
       expect(mockExecuteTool).toHaveBeenCalledTimes(1);
       // Only the initial answer was validated; the tool-grounded retry is trusted.
       expect(mockValidateResponse).toHaveBeenCalledTimes(1);
-      expect(result).toBe('grounded answer');
+      expect(result).toBe(expenseReport);
     });
 
     it('returns empty (caller treats as silent) when the capped retry produced no text', async () => {

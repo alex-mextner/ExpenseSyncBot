@@ -2,9 +2,14 @@
 
 import { afterEach, beforeEach, describe, expect, it, mock } from 'bun:test';
 import type { TelegramMessage } from '@gramio/types';
+import Big from 'big.js';
 import type { CurrencyCode } from '../../config/constants';
-import type { ReceiptItem } from '../../database/types';
+import type { Expense, ReceiptItem } from '../../database/types';
 import { mockDatabase } from '../../test-utils/mocks/database';
+import { createMockLogger } from '../../test-utils/mocks/logger';
+
+const logMock = createMockLogger();
+mock.module('../../utils/logger.ts', () => ({ createLogger: () => logMock, logger: logMock }));
 
 // ── Mock functions ───────────────────────────────────────────────────────────
 
@@ -14,6 +19,7 @@ const googleConn = mock(() => ({}));
 
 const convertToEUR = mock(() => 1.72);
 const convertCurrency = mock(() => 0);
+const convertCurrencyBig = mock(() => new Big(convertCurrency()));
 const formatAmount = mock((amount: number, currency: string) => `${amount} ${currency}`);
 const getExchangeRate = mock(() => 1);
 
@@ -46,7 +52,9 @@ const mockExpenseCreate = mock(() => ({
   created_at: '2024-01-01',
   synced: 0,
 }));
-const mockExpenseSumByCategory = mock(() => 0);
+const mockExpenseCurrencyTotals = mock(
+  (): Pick<Expense, 'category' | 'amount' | 'currency' | 'eur_amount'>[] => [],
+);
 const mockReceiptItemsFind = mock(() => [] as ReceiptItem[]);
 const mockReceiptItemsDelete = mock(() => {});
 const mockGroupsFindById = mock(() => makeGroup());
@@ -92,7 +100,7 @@ const db = {
   ...mockDatabase({
     expenses: {
       create: mockExpenseCreate,
-      sumByCategory: mockExpenseSumByCategory,
+      getCategoryCurrencyTotals: mockExpenseCurrencyTotals,
     },
     receiptItems: {
       findConfirmedByPhotoQueueId: mockReceiptItemsFind,
@@ -101,6 +109,7 @@ const db = {
     groups: {
       findById: mockGroupsFindById,
     },
+    groupSpreadsheets: { getByYear: mock(() => 'sheet-123') },
     expenseItems: {
       create: mockExpenseItemsCreate,
     },
@@ -125,6 +134,7 @@ mock.module('../../services/google/sheets', () => ({
 mock.module('../../services/currency/converter', () => ({
   convertToEUR,
   convertCurrency,
+  convertCurrencyBig,
   formatAmount,
   getExchangeRate,
 }));
@@ -139,7 +149,8 @@ mock.module('../../services/bank/telegram-sender', () => ({
 mock.module('../../database', () => ({ database: db }));
 mock.module('./budget-sync', () => ({ silentSyncBudgets: mock(() => Promise.resolve(0)) }));
 
-import { saveExpenseBatch, saveReceiptExpenses } from './expense-saver';
+// Evaluate the saver only after binding the logger and external dependencies above.
+const { saveExpenseBatch, saveReceiptExpenses } = await import('./expense-saver');
 
 // ── Test data ────────────────────────────────────────────────────────────────
 
@@ -189,12 +200,15 @@ function makeReceiptItem(overrides: Partial<ReceiptItem> = {}): ReceiptItem {
 // ── Lifecycle ────────────────────────────────────────────────────────────────
 
 beforeEach(() => {
+  logMock.error.mockClear();
+  logMock.warn.mockClear();
   sentMessages.length = 0;
 
   appendExpenseRow.mockReset().mockResolvedValue(undefined);
   appendExpenseRows.mockReset().mockResolvedValue(undefined);
   convertToEUR.mockReset().mockReturnValue(1.72);
   convertCurrency.mockReset().mockReturnValue(0);
+  convertCurrencyBig.mockClear();
   formatAmount
     .mockReset()
     .mockImplementation((amount: number, currency: string) => `${amount.toFixed(2)} ${currency}`);
@@ -223,7 +237,7 @@ beforeEach(() => {
     created_at: '2024-01-01',
     synced: 0,
   });
-  mockExpenseSumByCategory.mockReset().mockReturnValue(0);
+  mockExpenseCurrencyTotals.mockReset().mockReturnValue([]);
   mockReceiptItemsFind.mockReset().mockReturnValue([]);
   mockReceiptItemsDelete.mockReset();
   mockGroupsFindById.mockReset().mockReturnValue(makeGroup());
@@ -288,8 +302,9 @@ describe('saveReceiptExpenses', () => {
     });
 
     // Spent EUR so far exceeds budget
-    mockExpenseSumByCategory.mockReturnValue(15);
-    convertCurrency.mockReturnValue(15);
+    mockExpenseCurrencyTotals.mockReturnValue([
+      { category: 'Продукты', amount: 15, currency: 'EUR', eur_amount: 15 },
+    ]);
 
     await saveReceiptExpenses(TEST_PHOTO_QUEUE_ID, TEST_GROUP_ID, TEST_USER_ID);
 
@@ -314,8 +329,9 @@ describe('saveReceiptExpenses', () => {
     });
 
     // 92 EUR spent out of 100 limit → 92% → warning
-    mockExpenseSumByCategory.mockReturnValue(92);
-    convertCurrency.mockReturnValue(92);
+    mockExpenseCurrencyTotals.mockReturnValue([
+      { category: 'Продукты', amount: 92, currency: 'EUR', eur_amount: 92 },
+    ]);
 
     await saveReceiptExpenses(TEST_PHOTO_QUEUE_ID, TEST_GROUP_ID, TEST_USER_ID);
 
@@ -335,8 +351,9 @@ describe('saveReceiptExpenses', () => {
     });
 
     // 50 EUR spent out of 100 → 50% → no warning
-    mockExpenseSumByCategory.mockReturnValue(50);
-    convertCurrency.mockReturnValue(50);
+    mockExpenseCurrencyTotals.mockReturnValue([
+      { category: 'Продукты', amount: 50, currency: 'EUR', eur_amount: 50 },
+    ]);
 
     await saveReceiptExpenses(TEST_PHOTO_QUEUE_ID, TEST_GROUP_ID, TEST_USER_ID);
 
@@ -524,8 +541,10 @@ describe('saveExpenseBatch', () => {
         month: '2024-01',
       };
     });
-    mockExpenseSumByCategory.mockReturnValue(150);
-    convertCurrency.mockReturnValue(150);
+    mockExpenseCurrencyTotals.mockReturnValue([
+      { category: 'Продукты', amount: 150, currency: 'EUR', eur_amount: 150 },
+      { category: 'Транспорт', amount: 150, currency: 'EUR', eur_amount: 150 },
+    ]);
 
     await saveExpenseBatch(TEST_USER_ID, TEST_GROUP_ID, [10, 11]);
 
@@ -563,4 +582,35 @@ describe('saveExpenseBatch', () => {
     // (getBudgetForMonth is called once per unique category)
     expect(mockBudgetsGetForMonth).toHaveBeenCalledTimes(2);
   });
+});
+
+it('keeps the receipt completion after its saved expenses encounter a budget read failure', async () => {
+  const failure = new Error('synthetic budget read failure');
+  mockReceiptItemsFind.mockReturnValue([makeReceiptItem()]);
+  mockBudgetsGetForMonth.mockReturnValue({
+    id: 1,
+    category: 'Продукты',
+    limit_amount: 3000,
+    currency: 'RSD',
+    month: '2026-03',
+  });
+  mockExpenseCurrencyTotals.mockImplementation(() => {
+    throw failure;
+  });
+
+  await expect(
+    saveReceiptExpenses(TEST_PHOTO_QUEUE_ID, TEST_GROUP_ID, TEST_USER_ID),
+  ).resolves.toBeUndefined();
+
+  expect(appendExpenseRows).toHaveBeenCalledTimes(1);
+  expect(mockExpenseCreate).toHaveBeenCalledTimes(1);
+  expect(mockReceiptItemsDelete).toHaveBeenCalledTimes(1);
+  expect(sentMessages).toHaveLength(1);
+  expect(sentMessages[0]?.text).toContain('Чек обработан');
+  expect(logMock.error).toHaveBeenCalledTimes(1);
+  expect(logMock.error).toHaveBeenCalledWith(
+    { err: failure },
+    '[BUDGET] Failed to check or send post-save warning; expenses are saved',
+  );
+  expect(logMock.warn).not.toHaveBeenCalled();
 });
