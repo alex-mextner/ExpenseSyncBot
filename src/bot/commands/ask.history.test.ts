@@ -1,4 +1,5 @@
 import { beforeEach, describe, expect, mock, test } from 'bun:test';
+import type { AgentRunOutcome } from '../../database/repositories/agent-trajectory.repository';
 import type { ChatMessage, Group, User } from '../../database/types';
 import { AgentError } from '../../errors';
 import { createMockLogger } from '../../test-utils/mocks/logger';
@@ -60,7 +61,12 @@ mock.module('../../database', () => ({
       getRecentMessagesBefore: getRecentBeforeMock,
       pruneOldMessagesIfNeeded: pruneMock,
     },
-    adviceLogs: { create: mock(), getRecentTopics: mock(() => []) },
+    adviceLogs: {
+      create: mock(),
+      getRecentTopics: mock(() => []),
+      hasTopicThisMonth: mock(() => false),
+      hasTopicSince: mock(() => false),
+    },
   },
 }));
 
@@ -70,6 +76,10 @@ const agentRunMock = mock(async (_question: string, history: ChatMessage[]): Pro
   return 'ok';
 });
 class FakeAgent {
+  getRunOutcome(): AgentRunOutcome {
+    return 'answered';
+  }
+
   run(question: string, history: ChatMessage[]): Promise<string> {
     return agentRunMock(question, history);
   }
@@ -79,7 +89,11 @@ mock.module('../../services/ai/agent', () => ({
   UNCLASSIFIED_FAILURE_MESSAGE: '❌ Ошибка при обработке вопроса. Попробуй еще раз.',
 }));
 mock.module('../../services/analytics/spending-analytics', () => ({
-  spendingAnalytics: { getFinancialSnapshot: mock(() => ({})) },
+  spendingAnalytics: {
+    getFinancialSnapshot: mock(() => ({
+      anomalies: [{ category: 'Food', current_month_total: 120, avg_3_month: 40 }],
+    })),
+  },
 }));
 const checkSmartTriggersMock = mock(
   () => null as import('../../services/analytics/types').TriggerResult | null,
@@ -91,7 +105,6 @@ mock.module('../../services/analytics/advice-triggers', () => ({
 }));
 mock.module('../../services/analytics/formatters', () => ({
   computeOverallSeverity: mock(() => 'good'),
-  formatSnapshotForPrompt: mock(() => ''),
 }));
 const aiStreamRoundMock = mock(async () => ({
   text: 'Useful smart advice for this test',
@@ -104,8 +117,10 @@ mock.module('../../services/ai/streaming', () => ({
   aiStreamRound: aiStreamRoundMock,
   stripThinkingTags: (text: string) => text,
 }));
+const { ADVICE_ACTIONS } = await import('../../services/ai/advice-validator');
 mock.module('../../services/ai/advice-validator', () => ({
-  validateAdvice: mock(async () => ({ approved: true })),
+  ADVICE_ACTIONS,
+  validateAdvice: mock(() => ({ approved: true })),
 }));
 class FakeStatusWriter {
   append(_delta: string): void {}
@@ -247,7 +262,7 @@ describe('handleAskQuestion — recent history scoping', () => {
       type: 'anomaly',
       tier: 'quick',
       topic: 'test-advice',
-      data: {},
+      data: { category: 'Food' },
     });
 
     let releaseAdvice!: () => void;
