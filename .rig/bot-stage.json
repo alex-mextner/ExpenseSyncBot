@@ -1,0 +1,37 @@
+{
+  "architecture": "amd64",
+  "build_workflow": ".github/workflows/rig-stage-build.yml",
+  "cpus": 0.5,
+  "default_branch": "main",
+  "defaults": {
+    "BOT_USERNAME": "ExpenseSyncStageBot",
+    "DATABASE_PATH": "/app/data/stage.db",
+    "HOME": "/tmp",
+    "NODE_ENV": "production",
+    "RIG_STAGE_LIMITED": "true",
+    "XDG_CACHE_HOME": "/tmp/cache"
+  },
+  "env_allowlist": [
+    "BOT_TOKEN"
+  ],
+  "id": "expense",
+  "image": "ghcr.io/alex-mextner/expensesyncbot-stage",
+  "memory_mb": 384,
+  "network_hosts": [
+    "api.telegram.org",
+    "open.er-api.com"
+  ],
+  "pids": 128,
+  "qa": true,
+  "redis": false,
+  "repository": "alex-mextner/ExpenseSyncBot",
+  "required_env": [
+    "BOT_TOKEN"
+  ],
+  "required_workflows": [
+    ".github/workflows/rig-stage-build.yml"
+  ],
+  "telegram_username": "ExpenseSyncStageBot",
+  "trusted_build_blob": "906f531b274a36949a735e32119f99455a6d1975",
+  "ttl_seconds": 1800
+}

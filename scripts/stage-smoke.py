@@ -16,7 +16,7 @@ supplies only the case list (data), which this file therefore validates strictly
 Guards, because a smoke run that talks to production would message real users:
   * the target username comes from the stage env file, must differ from every prod username (the
     prod env's BOT_USERNAME/INLINE_BOT_USERNAME plus --deny), and must look like a stage bot
-    (contains "stage"/"stg");
+    (contains "stage"/"stg"/"test");
   * the stage token's bot id must differ from the prod token's bot id, and Telegram's getMe for the
     stage token must answer with that very username;
   * an empty case list is an error, never a pass; --min-cases and --require-case let the trusted
@@ -49,9 +49,11 @@ import time
 import urllib.request
 from pathlib import Path
 
+from stage_qa_common import emit, run_logged
+
 REFUSED = 64
 UNAVAILABLE = 69
-STAGE_NAME = re.compile(r"stage|stg", re.IGNORECASE)
+STAGE_NAME = re.compile(r"stage|stg|test", re.IGNORECASE)
 USERNAME = re.compile(r"^[A-Za-z][A-Za-z0-9_]{4,31}$")
 
 
@@ -179,7 +181,7 @@ def guard_target(stage_env, prod_env, deny):
         raise Refused(f"refusing to smoke-test @{username}: it is a production bot")
     if not STAGE_NAME.search(username):
         raise Refused(
-            f"@{username} does not look like a stage bot (its username must contain 'stage' or 'stg')"
+            f"@{username} does not look like a stage bot (its username must contain 'stage', 'stg' or 'test')"
         )
     if prod_env.get("BOT_TOKEN") and bot_id(token) == bot_id(prod_env["BOT_TOKEN"]):
         raise Refused("the stage token is the production token")
@@ -386,7 +388,7 @@ REPLY_PREVIEW_CHARS = 200
 def print_replies(name, replies):
     for index, (text, _) in enumerate(replies, 1):
         shown = " ".join((text or "").split())[:REPLY_PREVIEW_CHARS]
-        print(f"SMOKE REPLY {name} #{index}: {shown}")
+        emit(f"SMOKE REPLY {name} #{index}: {shown}")
 
 
 async def run_cases(cases, transport, scale):
@@ -407,7 +409,7 @@ async def run_cases(cases, transport, scale):
             result["source"] = str(case["source"])
         results.append(result)
         status = "PASS" if not problems else "FAIL"
-        print(
+        emit(
             f"SMOKE {status} {case['name']} replies={len(replies)} first={result['first_reply_s']}s"
             + (f" source={result['source']}" if "source" in result else "")
             + "".join(f" problem={p}" for p in problems)
@@ -448,7 +450,7 @@ def guard_command(args, get_me):
         "cases": cases,
         "base_cases": base,
     }
-    print("STAGE_GUARD " + json.dumps(payload, separators=(",", ":"), ensure_ascii=True))
+    emit("STAGE_GUARD " + json.dumps(payload, separators=(",", ":"), ensure_ascii=True))
     return 0
 
 
@@ -460,7 +462,7 @@ def check_run_target(username, peer, deny):
         raise Refused(f"refusing to smoke-test @{username}: it is a production bot")
     if not STAGE_NAME.search(username):
         raise Refused(
-            f"@{username} does not look like a stage bot (its username must contain 'stage' or 'stg')"
+            f"@{username} does not look like a stage bot (its username must contain 'stage', 'stg' or 'test')"
         )
     if not peer.isdigit():
         raise Refused("--peer must be the numeric bot id")
@@ -485,13 +487,13 @@ def run_command(args, transport_factory):
     try:
         results = asyncio.run(go())
     except (ConnectionError, OSError) as error:
-        print(f"STAGE_SMOKE_UNAVAILABLE {type(error).__name__}: {error}", file=sys.stderr)
+        emit(f"STAGE_SMOKE_UNAVAILABLE {type(error).__name__}: {error}", file=sys.stderr)
         return UNAVAILABLE
     passed = all(r["ok"] for r in results)
     if args.receipt:
         write_receipt(args.receipt, args.sha, args.username, results, passed)
     word = "PASSED" if passed else "FAILED"
-    print(
+    emit(
         f"STAGE_SMOKE_{word} sha={args.sha} bot=@{args.username} cases={len(results)} failed={sum(not r['ok'] for r in results)}"
     )
     return 0 if passed else 1
@@ -531,9 +533,9 @@ def main(argv=None, transport_factory=None, get_me=telegram_get_me):
             return guard_command(args, get_me)
         return run_command(args, transport_factory)
     except (Refused, OSError, ValueError, KeyError) as error:
-        print(f"STAGE_SMOKE_REFUSED {error}", file=sys.stderr)
+        emit(f"STAGE_SMOKE_REFUSED {error}", file=sys.stderr)
         return REFUSED
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    sys.exit(run_logged("stage-smoke", main, sys.argv[1:]))

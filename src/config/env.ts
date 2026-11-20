@@ -155,23 +155,38 @@ function claudeTransport(): 'native' | 'openai' {
   return value;
 }
 
+/** A deliberately limited stage never needs production provider credentials. */
+function limitedStageEnabled(): boolean {
+  if (process.env['RIG_STAGE_LIMITED'] !== 'true') return false;
+  const username = process.env['BOT_USERNAME'] ?? '';
+  if (
+    !/^[a-z][a-z0-9_]{4,31}$/i.test(username) ||
+    !/bot$/i.test(username) ||
+    !/stage|stg|test/i.test(username)
+  ) {
+    throw new Error('RIG_STAGE_LIMITED requires a dedicated stage bot username');
+  }
+  return true;
+}
+
 function validateEnv(): EnvConfig {
+  const requiredExternal = !limitedStageEnabled();
   return {
     BOT_TOKEN: getEnvVariable('BOT_TOKEN'),
     BOT_USERNAME: getEnvVariable('BOT_USERNAME', false) || 'ExpenseSyncBot',
-    GOOGLE_CLIENT_ID: getEnvVariable('GOOGLE_CLIENT_ID'),
-    GOOGLE_CLIENT_SECRET: getEnvVariable('GOOGLE_CLIENT_SECRET'),
-    GOOGLE_REDIRECT_URI: getEnvVariable('GOOGLE_REDIRECT_URI'),
+    GOOGLE_CLIENT_ID: getEnvVariable('GOOGLE_CLIENT_ID', requiredExternal),
+    GOOGLE_CLIENT_SECRET: getEnvVariable('GOOGLE_CLIENT_SECRET', requiredExternal),
+    GOOGLE_REDIRECT_URI: getEnvVariable('GOOGLE_REDIRECT_URI', requiredExternal),
     GOOGLE_LEGACY_CLIENT_ID: getEnvVariable('GOOGLE_LEGACY_CLIENT_ID', false),
     GOOGLE_LEGACY_CLIENT_SECRET: getEnvVariable('GOOGLE_LEGACY_CLIENT_SECRET', false),
     OAUTH_SERVER_PORT: parseInt(getEnvVariable('OAUTH_SERVER_PORT', false) || '3000', 10),
     DATABASE_PATH: getEnvVariable('DATABASE_PATH', false) || './data/expenses.db',
     ENCRYPTION_KEY: getEnvVariable('ENCRYPTION_KEY', false),
 
-    ANTHROPIC_API_KEY: getEnvVariable('ANTHROPIC_API_KEY'),
-    AI_BASE_URL: getEnvVariable('AI_BASE_URL'),
-    AI_MODEL: getEnvVariable('AI_MODEL'),
-    AI_FAST_MODEL: getEnvVariable('AI_FAST_MODEL'),
+    ANTHROPIC_API_KEY: getEnvVariable('ANTHROPIC_API_KEY', requiredExternal),
+    AI_BASE_URL: getEnvVariable('AI_BASE_URL', requiredExternal),
+    AI_MODEL: getEnvVariable('AI_MODEL', requiredExternal),
+    AI_FAST_MODEL: getEnvVariable('AI_FAST_MODEL', requiredExternal),
 
     AI_SMART_CHAIN: parseChain('AI_SMART_CHAIN', DEFAULT_SMART_CHAIN),
     AI_FAST_CHAIN: parseChain('AI_FAST_CHAIN', DEFAULT_FAST_CHAIN),
@@ -185,11 +200,11 @@ function validateEnv(): EnvConfig {
     // Sonnet, not Haiku: on degraded receipt photos Haiku returned a wrong yet sum-verified receipt.
     CLAUDE_VISION_MODEL: getEnvVariable('CLAUDE_VISION_MODEL', false) || 'claude-sonnet-5-5',
 
-    HF_TOKEN: getEnvVariable('HF_TOKEN'),
-    HF_BASE_URL: getEnvVariable('HF_BASE_URL'),
-    HF_MODEL: getEnvVariable('HF_MODEL'),
-    HF_FAST_MODEL: getEnvVariable('HF_FAST_MODEL'),
-    HF_VISION_MODEL: getEnvVariable('HF_VISION_MODEL'),
+    HF_TOKEN: getEnvVariable('HF_TOKEN', requiredExternal),
+    HF_BASE_URL: getEnvVariable('HF_BASE_URL', requiredExternal),
+    HF_MODEL: getEnvVariable('HF_MODEL', requiredExternal),
+    HF_FAST_MODEL: getEnvVariable('HF_FAST_MODEL', requiredExternal),
+    HF_VISION_MODEL: getEnvVariable('HF_VISION_MODEL', requiredExternal),
 
     AI_ROUTING: parseRoutingMode(process.env['AI_ROUTING']),
     AI_ROUTING_USER_IDS: parseRoutingUserIds(process.env['AI_ROUTING_USER_IDS']),

@@ -188,7 +188,7 @@ function createFixture(configOverrides: Record<string, unknown> = {}): Fixture {
     ...configOverrides,
   };
   const configPath = join(home, '.config/esb-stage-qa/browser.json');
-  const env = { PATH: process.env['PATH'] ?? '', HOME: home };
+  const env = { PATH: process.env['PATH'] ?? '', HOME: home, TMPDIR: root };
   const fixture: Fixture = {
     root,
     home,
@@ -504,6 +504,14 @@ describe('provisioning', () => {
     await notProvisioned(f, 'missing required key username');
     writeFileSync(f.configPath, '{nope');
     await notProvisioned(f, 'is not valid JSON');
+  });
+
+  test('an explicitly denied test-bot identity never reaches the engine', async () => {
+    const f = createFixture({
+      username: 'TestSuperReportBot',
+      deny_usernames: ['TestSuperReportBot'],
+    });
+    await notProvisioned(f, 'username is in deny_usernames');
   });
 
   test('a username that is not a stage bot or is the production bot', async () => {

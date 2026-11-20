@@ -1,8 +1,10 @@
 #!/usr/bin/env bash
-# `gh ship` delegator of ExpenseSyncBot: the shared ship owns review, local CI and merge; before it
-# merges, Stage QA must be green for the exact PR head (DEPLOY.md "Stage QA"). Deployment follows the
-# merge (deploy.yml), nothing of the QA sits inside it.
+# Shared ship owns review, CI and merge; the trusted controller proves deployment.
 set -euo pipefail
+ship_log="$(umask 077; mktemp "/tmp/rig-bot-ship-$(date -u +%Y%m%dT%H%M%SZ)-XXXXXX.log")"
+exec > >(tee -a "$ship_log") 2> >(tee -a "$ship_log" >&2)
+printf 'Ship log: %s\n' "$ship_log" >&2
+trap 'ship_rc=$?; printf "Ship finished exit=%s log=%s\n" "$ship_rc" "$ship_log" >&2; exit "$ship_rc"' EXIT
 common="$(git rev-parse --path-format=absolute --git-common-dir)"
 [[ "$common" == */.git ]] || {
   echo 'Canonical repository location required' >&2
@@ -11,8 +13,8 @@ common="$(git rev-parse --path-format=absolute --git-common-dir)"
 canonical="${common%/.git}"
 root="${AGENT_TOOLS_ROOT:-}"
 env_file="${XDG_CONFIG_HOME:-$HOME/.config}/agent-tools/env"
-# The per-user agent-tools env file lives in the invoking user's config directory (path decided at run time,
-# not in this repository), so there is nothing for shellcheck to follow (SC1090).
+# The per-user agent-tools env file only lives in the invoking user's config directory (path decided at
+# run time, not in this repository), so there is nothing for shellcheck to follow (SC1090).
 # shellcheck source=/dev/null
 if [[ -f "$env_file" && ! -L "$env_file" ]]; then . "$env_file"; fi
 root="${root:-${AGENT_TOOLS_ROOT:-}}"
@@ -21,34 +23,39 @@ root="${root:-${AGENT_TOOLS_ROOT:-}}"
   exit 127
 }
 shared="$root/ci/ship/ship.sh"
+delegate_only() { "$shared" "$@"; exit "$?"; }
 pr="${1:-}"
-[[ "$pr" =~ ^[0-9]+$ ]] || exec "$shared" "$@"
+[[ "$pr" =~ ^[0-9]+$ ]] || delegate_only "$@"
 for argument in "$@"; do
-  [[ "$argument" != --dry-run ]] || exec "$shared" "$@"
+  [[ "$argument" != --dry-run ]] || delegate_only "$@"
 done
 name="$(gh repo view --json nameWithOwner --jq .nameWithOwner)"
 previous=""
 for argument in "$@"; do
   if [[ "$previous" == --repo && "$argument" != "$name" ]]; then
-    echo 'Repository override differs from the local repository' >&2
+    echo 'Repository override differs from local deployment repository' >&2
     exit 2
   fi
   if [[ "$argument" == --repo=* && "${argument#--repo=}" != "$name" ]]; then
-    echo 'Repository override differs from the local repository' >&2
+    echo 'Repository override differs from local deployment repository' >&2
     exit 2
   fi
   previous="$argument"
 done
-# The gate that runs is origin/main's copy, never the PR checkout's: a PR could otherwise edit its own
-# gate. Until the script exists on main (bootstrap) there is nothing to run, and the notice says so.
-git -C "$canonical" fetch -q origin main 2>/dev/null || true
-gate="$(mktemp)"
-gate_rc=0
-if git -C "$canonical" show origin/main:scripts/stage-qa-gate.py >"$gate" 2>/dev/null; then
-  (cd "$(git rev-parse --show-toplevel)" && python3 -B "$gate" --repo "$name" --pr "$pr") || gate_rc=$?
-else
-  echo 'stage-qa gate: scripts/stage-qa-gate.py is not on origin/main yet (bootstrap); Stage QA is NOT enforced for this ship.' >&2
-fi
-rm -f "$gate"
-((gate_rc == 0)) || exit "$gate_rc"
-exec "$shared" "$@"
+# The installed Rig CLI and its private operator registry live outside the PR checkout.
+# It reads the root-owned functional QA receipt and rechecks the current PR head.
+# Missing provisioning, a moved head or a failed QA run stops shipping.
+rig bot-stage gate --repository "$name" --pr "$pr"
+after_merge() {
+  "$shared" "$@"
+  cd "$canonical"
+  sha="$(gh pr view "$pr" --repo "$name" --json mergeCommit --jq '.mergeCommit.oid // empty')"
+  [[ "$sha" =~ ^[a-f0-9]{40}$ ]] || {
+    echo 'Merged PR has no full SHA' >&2
+    return 1
+  }
+  # The installed controller binds the current-main CI run and authenticated host
+  # receipt to this merge. A failed or pending deployment cannot count as shipped.
+  rig bot-stage production-gate --repository "$name" --sha "$sha"
+}
+after_merge "$@"

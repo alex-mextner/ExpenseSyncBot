@@ -1,37 +1,21 @@
-// Pins the fixes for the two CodeQL Self-Gate findings that failed every PR (ExpenseSyncBot #227):
-// the gate (.github/workflows/codeql.yml) suppresses a finding only via a `codeql[<rule>]` marker in
-// the contiguous comment block above the flagged line, so the marker and its reason must stay put,
-// and the test temp dir must come from mkdtemp, not a predictable name under the OS temp dir.
+// Pins CodeQL remediation: PR checkout stays on hosted CI and receipt test files use random temp directories.
 import { describe, expect, test } from 'bun:test';
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 
 const ROOT = join(import.meta.dir, '../..');
 const read = (path: string): string => readFileSync(join(ROOT, path), 'utf8');
 
-describe('stage-bot.yml untrusted-checkout suppression', () => {
-  const lines = read('.github/workflows/stage-bot.yml').split('\n');
-  const stepIndex = lines.findIndex((line) => line.trim() === '- name: Deploy or stop stage bot');
-
-  test('the deploy step exists', () => {
-    expect(stepIndex).toBeGreaterThan(0);
+describe('the stage checkout no longer needs an untrusted host-checkout suppression', () => {
+  test('the inline persistent-host deployment workflow is absent', () => {
+    expect(existsSync(join(ROOT, '.github/workflows/stage-bot.yml'))).toBe(false);
   });
 
-  test('a contiguous comment block above the step carries the rule marker and a stated reason', () => {
-    const block: string[] = [];
-    for (let i = stepIndex - 1; i >= 0 && /^\s*#/.test(lines[i] ?? ''); i--) {
-      block.unshift(lines[i] ?? '');
-    }
-    const text = block.join('\n');
-    expect(text).toContain('codeql[actions/untrusted-checkout/medium]');
-    expect(text).toContain('Justified:');
-  });
-
-  test('the suppression reason holds: the script fetches and resets to the pinned head sha only', () => {
-    const script = lines.slice(stepIndex).join('\n');
-    expect(script).toContain('git fetch origin "$HEAD_SHA"');
-    expect(script).toContain('git worktree add --detach "$WORKTREE" "$HEAD_SHA"');
-    expect(script).toContain('git reset --hard "$HEAD_SHA"');
+  test('the hosted artifact workflow does not suppress unsafe checkout findings', () => {
+    const source = read('.github/workflows/rig-stage-build.yml');
+    expect(source).not.toContain('codeql[actions/untrusted-checkout/medium]');
+    expect(source).not.toContain('self-hosted');
+    expect(source).toContain('persist-credentials: false');
   });
 });
 
