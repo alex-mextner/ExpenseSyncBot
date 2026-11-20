@@ -7,12 +7,8 @@ import { database } from '../../database';
 import { computeBudgetProgress } from '../../database/repositories/budget.repository';
 import type { Group, PendingExpense } from '../../database/types';
 import { sendMessage } from '../../services/bank/telegram-sender';
-import {
-  convertCurrency,
-  convertToEUR,
-  formatAmount,
-  getExchangeRate,
-} from '../../services/currency/converter';
+import { convertToEUR, formatAmount, getExchangeRate } from '../../services/currency/converter';
+import { sumExpensesInCurrency } from '../../services/currency/totals';
 import { getExpenseRecorder, type RecordReceiptItem } from '../../services/expense-recorder';
 import { appendExpenseRows, type ExpenseRowData, googleConn } from '../../services/google/sheets';
 import { createLogger } from '../../utils/logger.ts';
@@ -90,23 +86,12 @@ function commitExpensesToDb(groupId: number, userId: number, expenses: ExpenseWr
 // ── Public API ──────────────────────────────────────────────────────────────
 
 /**
- * Save a single expense to Google Sheets + local DB.
- * Used by callback handler for one-off expense confirmations.
- */
-export async function saveExpenseToSheet(
-  userId: number,
-  groupId: number,
-  pendingExpenseId: number,
-): Promise<void> {
-  return saveExpenseBatch(userId, groupId, [pendingExpenseId]);
-}
-
-/**
  * Save batch of expenses atomically:
  * 1. Sync budgets once
  * 2. Write all rows to Google Sheets
  * 3. If all succeed → commit to local DB in one transaction
- * 4. If any fails → throw, nothing committed to DB
+ * 4. If the sheet write fails → throw, nothing committed to DB
+ * 5. Budget checks after the commit are advisory; their failure cannot undo the save
  */
 export async function saveExpenseBatch(
   userId: number,
@@ -176,11 +161,13 @@ async function collectBudgetAlert(
   const monthStart = format(startOfMonth(now), 'yyyy-MM-dd');
   const monthEnd = format(endOfMonth(now), 'yyyy-MM-dd');
   const budget = database.budgets.getBudgetForMonth(groupId, category, currentMonth);
-  if (!budget) return null;
+  if (!budget || budget.limit_amount <= 0) return null;
 
-  const spentEur = database.expenses.sumByCategory(groupId, category, monthStart, monthEnd);
+  const categoryTotals = database.expenses
+    .getCategoryCurrencyTotals(groupId, monthStart, monthEnd)
+    .filter((total) => total.category === category);
   const budgetCurrency = budget.currency as CurrencyCode;
-  const spentInCurrency = convertCurrency(spentEur, 'EUR', budgetCurrency);
+  const spentInCurrency = sumExpensesInCurrency(categoryTotals, budgetCurrency);
   const progress = computeBudgetProgress(budget, spentInCurrency);
   if (!progress.is_exceeded && !progress.is_warning) return null;
 
@@ -221,33 +208,39 @@ async function checkBudgetLimits(
   categories: string[],
   currentDate: string,
 ): Promise<void> {
-  const alerts: BudgetAlertLine[] = [];
-  for (const category of [...new Set(categories)]) {
-    const alert = await collectBudgetAlert(groupId, category, currentDate);
-    if (alert) alerts.push(alert);
-  }
-  if (alerts.length === 0) return;
-
-  const exceeded = alerts.filter((alert) => alert.severity === 'exceeded');
-  const warnings = alerts.filter((alert) => alert.severity === 'warning');
-  const sections: string[] = [];
-  if (exceeded.length > 0) {
-    sections.push(`🔴 <b>ПРЕВЫШЕН БЮДЖЕТ!</b>\n${exceeded.map((alert) => alert.line).join('\n')}`);
-  }
-  if (warnings.length > 0) {
-    sections.push(
-      `⚠️ <b>Приближение к лимиту бюджета</b>\n${warnings.map((alert) => alert.line).join('\n')}`,
-    );
-  }
-
+  // Both callers have already committed; a failed advisory must not invite a duplicate save.
   try {
+    const alerts: BudgetAlertLine[] = [];
+    for (const category of [...new Set(categories)]) {
+      const alert = await collectBudgetAlert(groupId, category, currentDate);
+      if (alert) alerts.push(alert);
+    }
+    if (alerts.length === 0) return;
+
+    const exceeded = alerts.filter((alert) => alert.severity === 'exceeded');
+    const warnings = alerts.filter((alert) => alert.severity === 'warning');
+    const sections: string[] = [];
+    if (exceeded.length > 0) {
+      sections.push(
+        `🔴 <b>ПРЕВЫШЕН БЮДЖЕТ!</b>\n${exceeded.map((alert) => alert.line).join('\n')}`,
+      );
+    }
+    if (warnings.length > 0) {
+      sections.push(
+        `⚠️ <b>Приближение к лимиту бюджета</b>\n${warnings.map((alert) => alert.line).join('\n')}`,
+      );
+    }
+
     await sendMessage(sections.join('\n\n'));
     logger.info(
       { categories: alerts.map((alert) => alert.category) },
       `[BUDGET] Sent one aggregated alert for ${alerts.length} categor${alerts.length === 1 ? 'y' : 'ies'}`,
     );
   } catch (error) {
-    logger.error({ err: error }, '[BUDGET] Failed to send aggregated warning');
+    logger.error(
+      { err: error },
+      '[BUDGET] Failed to check or send post-save warning; expenses are saved',
+    );
   }
 }
 

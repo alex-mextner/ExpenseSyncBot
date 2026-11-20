@@ -1,5 +1,6 @@
 /** Expense repository — CRUD and query operations for expense records */
 import type { Database } from 'bun:sqlite';
+import Big from 'big.js';
 import type {
   CategoryTotal,
   DailyTotal,
@@ -260,6 +261,48 @@ export class ExpenseRepository {
     `);
 
     return query.all(groupId, startDate, endDate);
+  }
+
+  /** Original and normalized amounts grouped without any detail-page limit. */
+  getCategoryCurrencyTotals(
+    groupId: number,
+    startDate: string,
+    endDate: string,
+  ): Pick<Expense, 'category' | 'currency' | 'amount' | 'eur_amount'>[] {
+    const rows = this.db
+      .query<
+        Pick<Expense, 'category' | 'currency' | 'amount' | 'eur_amount'>,
+        [number, string, string]
+      >(
+        'SELECT category, currency, amount, eur_amount FROM expenses WHERE group_id = ? AND date >= ? AND date <= ? ORDER BY category, currency',
+      )
+      .all(groupId, startDate, endDate);
+    const totals = new Map<
+      string,
+      { category: string; currency: Expense['currency']; amount: Big; eurAmount: Big }
+    >();
+    // SQLite SUM uses binary floating point; preserve the stored row decimals before conversion.
+    for (const row of rows) {
+      const key = JSON.stringify([row.category, row.currency]);
+      const total = totals.get(key);
+      if (total) {
+        total.amount = total.amount.plus(row.amount);
+        total.eurAmount = total.eurAmount.plus(row.eur_amount);
+      } else {
+        totals.set(key, {
+          category: row.category,
+          currency: row.currency,
+          amount: new Big(row.amount),
+          eurAmount: new Big(row.eur_amount),
+        });
+      }
+    }
+    return [...totals.values()].map((total) => ({
+      category: total.category,
+      currency: total.currency,
+      amount: total.amount.toNumber(),
+      eur_amount: total.eurAmount.toNumber(),
+    }));
   }
 
   /**

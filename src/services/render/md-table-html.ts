@@ -1,7 +1,7 @@
 /**
  * Generates styled HTML page from a markdown table for screenshot rendering
  */
-import { marked } from 'marked';
+import { escapeTableHtml, prepareTableInput } from './table-input';
 
 interface TableData {
   title: string;
@@ -9,22 +9,25 @@ interface TableData {
   caption?: string | undefined;
 }
 
-function escapeHtml(str: string): string {
-  return str
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;');
-}
-
-/** Generate full HTML page for the table.
- * Markdown is rendered by marked (GFM): inline formatting, table structure, HTML escaping. */
+/** Render only the supported table cells whose visible strings are used by validation. */
 export function buildMdTableHtml(data: TableData): string {
-  // markdown comes from the AI agent, rendered by Playwright server-side — not a user-facing browser
-  const tableHtml = marked.parse(data.markdown, { gfm: true, async: false }) as string;
-
+  const prepared = prepareTableInput(data);
+  if (!prepared) throw new Error('Unsupported table structure or formatting');
+  const renderRow = (cells: readonly { html: string }[], tag: 'th' | 'td') =>
+    `<tr>${cells
+      .map((cell, index) => {
+        const align = prepared.align[index];
+        const attribute = align ? ` style="text-align:${align}"` : '';
+        return `<${tag}${attribute}>${cell.html}</${tag}>`;
+      })
+      .join('')}</tr>`;
+  const tableHtml = `<table><thead>${renderRow(prepared.headers, 'th')}</thead><tbody>${prepared.rows
+    .map((row) => renderRow(row, 'td'))
+    .join('')}</tbody></table>`;
   const caption =
-    data.caption != null ? `<div class="caption">${escapeHtml(data.caption)}</div>` : '';
+    prepared.caption != null
+      ? `<div class="caption">${escapeTableHtml(prepared.caption)}</div>`
+      : '';
 
   return `<!DOCTYPE html>
 <html>
@@ -94,7 +97,7 @@ export function buildMdTableHtml(data: TableData): string {
 </head>
 <body>
 <div id="root">
-  <div class="title">${escapeHtml(data.title)}</div>
+  <div class="title">${escapeTableHtml(prepared.title)}</div>
   <div class="table-wrap">${tableHtml}</div>
   ${caption}
   <div class="footer">ExpenseSyncBot</div>

@@ -40,10 +40,10 @@ describe('buildMdTableHtml', () => {
     expect(html).not.toContain('class="caption"');
   });
 
-  test('passes through raw HTML in cell values (server-side PNG render, no XSS risk)', () => {
-    // marked allows HTML passthrough — safe because rendering happens in Playwright, not a user browser
-    const html = buildMdTableHtml({ title: 'T', markdown: '| A |\n|---|\n| <b>bold</b> |' });
-    expect(html).toContain('<b>bold</b>');
+  test('refuses raw HTML cell formatting outside the supported Markdown contract', () => {
+    expect(() =>
+      buildMdTableHtml({ title: 'T', markdown: '| A |\n|---|\n| <b>bold</b> |' }),
+    ).toThrow('Unsupported table structure or formatting');
   });
 
   test('renders **bold** markdown in cells', () => {
