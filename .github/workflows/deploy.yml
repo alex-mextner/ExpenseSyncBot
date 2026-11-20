@@ -248,7 +248,7 @@ jobs:
             echo "✅ Deployment completed successfully!"
 
       - name: Notify deploy success
-        if: success()
+        if: success() && vars.RIG_BOT_MIGRATION_QUIET != 'true'
         env:
           BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
           ADMIN_CHAT_ID: ${{ secrets.BOT_ADMIN_CHAT_ID }}
@@ -275,6 +275,7 @@ jobs:
           BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
           ADMIN_CHAT_ID: ${{ secrets.BOT_ADMIN_CHAT_ID }}
           COMMIT_SHA: ${{ github.sha }}
+          RIG_BOT_MIGRATION_QUIET: ${{ vars.RIG_BOT_MIGRATION_QUIET }}
         run: |
           export PATH="/var/www/.bun/bin:$PATH"
           bash /var/www/ExpenseSyncBot/scripts/stage-follow-main.sh
@@ -282,7 +283,7 @@ jobs:
   notify-failure:
     name: Notify on failure
     needs: [check, deploy]
-    if: always() && (needs.check.result == 'failure' || needs.deploy.result == 'failure' || needs.deploy.result == 'cancelled')
+    if: always() && vars.RIG_BOT_MIGRATION_QUIET != 'true' && (needs.check.result == 'failure' || needs.deploy.result == 'failure' || needs.deploy.result == 'cancelled')
     runs-on: ubuntu-latest
     steps:
       - name: Send failure notification

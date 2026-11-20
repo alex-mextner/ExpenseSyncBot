@@ -3,7 +3,15 @@
 // curl that records Telegram warnings instead of sending them.
 import { describe, expect, test } from 'bun:test';
 import { spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -58,7 +66,13 @@ function followMain(
     afterRestart,
     restartExit = 0,
     saveExit = 0,
-  }: { afterRestart?: Pm2Process[]; restartExit?: number; saveExit?: number } = {},
+    migrationQuiet = false,
+  }: {
+    afterRestart?: Pm2Process[];
+    restartExit?: number;
+    saveExit?: number;
+    migrationQuiet?: boolean;
+  } = {},
 ) {
   const dir = mkdtempSync(join(tmpdir(), 'stage-follow-main-'));
   const bin = join(dir, 'bin');
@@ -81,6 +95,7 @@ function followMain(
       BOT_TOKEN: 'test-token',
       ADMIN_CHAT_ID: '42',
       COMMIT_SHA: 'abcdef1234567890',
+      RIG_BOT_MIGRATION_QUIET: String(migrationQuiet),
       // Set by the self-hosted runner on every step; at job end it SIGKILLs any process
       // still carrying this value ("Terminate orphan process").
       RUNNER_TRACKING_ID: 'github_test-job',
@@ -92,7 +107,14 @@ function followMain(
     existsSync(join(fix, file))
       ? readFileSync(join(fix, file), 'utf8').split('\n').filter(Boolean)
       : [];
-  return {
+  const logPath = (result.stdout + result.stderr).match(
+    /log=(\/tmp\/stage-follow-main-[^\s]+)/,
+  )?.[1];
+  const privateLog = logPath ? (statSync(logPath).mode & 0o777) === 0o600 : false;
+  const logContent = logPath ? readFileSync(logPath, 'utf8') : '';
+  const observed = {
+    privateLog,
+    logContent,
     status: result.status,
     stdout: result.stdout,
     restarted: lines('calls').some((call) => call.startsWith('restart expensesyncbot-stage')),
@@ -101,6 +123,9 @@ function followMain(
     telegram: lines('telegram').map((line): string => JSON.parse(line)),
     pm2Tracked: lines('tracked'),
   };
+  if (logPath) rmSync(logPath);
+  rmSync(dir, { recursive: true });
+  return observed;
 }
 
 describe('stage-follow-main.sh', () => {
@@ -173,6 +198,15 @@ describe('stage-follow-main.sh', () => {
     const r = followMain([prod, stageOnMain], { restartExit: 1 });
     expect(r.status).toBe(1);
     expect(r.telegram[0]).toContain('pm2 restart failed');
+  });
+
+  test('migration quiet mode preserves a failed restart verdict and local diagnostics', () => {
+    const r = followMain([prod, stageOnMain], { restartExit: 1, migrationQuiet: true });
+    expect(r.status).toBe(1);
+    expect(r.telegram).toEqual([]);
+    expect(r.stdout).toContain('pm2 restart failed');
+    expect(r.privateLog).toBe(true);
+    expect(r.logContent).toContain('stage=complete exit=1');
   });
 
   test('unreadable process list: warns instead of silently skipping', () => {

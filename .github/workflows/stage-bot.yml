@@ -83,6 +83,7 @@ jobs:
         shell: bash {0}
         env:
           ADMIN_CHAT_ID: ${{ secrets.BOT_ADMIN_CHAT_ID }}
+          RIG_BOT_MIGRATION_QUIET: ${{ vars.RIG_BOT_MIGRATION_QUIET }}
           REPO: ${{ github.repository }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
           PR_TITLE: ${{ github.event.pull_request.title }}
@@ -94,6 +95,18 @@ jobs:
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: |
             set -e
+            # Keep diagnostics private and automatic throughout this temporary transition.
+            STAGE_RUN_LOG="$(mktemp /tmp/stage-bot-enrollment-$(date -u +%Y%m%dT%H%M%SZ)-XXXXXX.log)" || exit 1
+            STAGE_RUN_STARTED=$SECONDS
+            exec > >(tee -a "$STAGE_RUN_LOG") 2> >(tee -a "$STAGE_RUN_LOG" >&2)
+            printf '%s stage=start log=%s\n' "$(date -u +%FT%TZ)" "$STAGE_RUN_LOG"
+            finish_stage_log() {
+              local rc=$?
+              trap - EXIT
+              printf '%s stage=complete exit=%s elapsed=%ss log=%s\n' "$(date -u +%FT%TZ)" "$rc" "$((SECONDS - STAGE_RUN_STARTED))" "$STAGE_RUN_LOG"
+              exit "$rc"
+            }
+            trap finish_stage_log EXIT
             export PATH="/var/www/.bun/bin:$PATH"
 
             BRANCH="$HEAD_REF"
@@ -193,6 +206,10 @@ jobs:
             # the stage bot's own token (read from .env.stage). Mirrors the
             # "Notify deploy success" step in deploy.yml.
             send_startup_notification() {
+              if [ "${RIG_BOT_MIGRATION_QUIET:-false}" = true ]; then
+                echo "Stage deployment announcement suppressed for the reviewed migration"
+                return 0
+              fi
               local cwd="$1"
               local mode="$2"  # "pr" or "main"
 
@@ -274,7 +291,7 @@ jobs:
             $PM2 list
 
       - name: Comment on PR with stage bot link
-        if: github.event.action != 'closed'
+        if: github.event.action != 'closed' && vars.RIG_BOT_MIGRATION_QUIET != 'true'
         uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b # v7.1.0
         env:
           # Via env, not template expansion: branch names may contain backticks/${} that would inject JS.
@@ -309,7 +326,7 @@ jobs:
             }
 
       - name: Comment PR closed
-        if: github.event.action == 'closed'
+        if: github.event.action == 'closed' && vars.RIG_BOT_MIGRATION_QUIET != 'true'
         uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b # v7.1.0
         with:
           script: |

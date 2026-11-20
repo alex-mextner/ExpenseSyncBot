@@ -13,7 +13,10 @@ half's `STAGE_BROWSER_LOCKED` line is the lock-order handshake).
 """
 
 import argparse
+from datetime import datetime, timezone
 import json
+import logging
+from logging.handlers import RotatingFileHandler
 import math
 import os
 import re
@@ -22,6 +25,9 @@ import stat
 import subprocess
 import sys
 import threading
+import tempfile
+import time
+from pathlib import Path
 from typing import NamedTuple
 
 SHA_PATTERN = re.compile(r"[0-9a-f]{40}")
@@ -44,7 +50,9 @@ _log_lock = threading.Lock()
 
 
 def log(message):
+    message = safe_log_text(message)
     with _log_lock:
+        _operation_logger.info(message)
         try:
             sys.stderr.write(message + "\n")
             sys.stderr.flush()
@@ -355,3 +363,102 @@ def case_problem(case, required_forbid):
     if problem is None and any(pattern not in case["forbid"] for pattern in required_forbid):
         return f"case {name}: forbid must contain the error patterns the trusted side requires"
     return problem
+
+
+# Both standalone browser-side entry points keep stdout as their protocol.
+_operation_logger = logging.getLogger("esb-stage-qa-operation")
+_operation_logger.setLevel(logging.INFO)
+_operation_logger.propagate = False
+_LOG_NAME = re.compile(r"stage-(?:qa-browser|smoke)-[0-9]{8}T[0-9]{6}Z-([0-9]+)-[A-Za-z0-9_-]+\.log(?:\.1)?\Z")
+_LOG_SECRET = re.compile(r"\b(?:[0-9]{5,15}:[A-Za-z0-9_-]{20,100}|(?:gh[pousr]_|github_pat_|sk-)[A-Za-z0-9_-]{12,})\b")
+
+
+def safe_log_text(value):
+    text = _LOG_SECRET.sub("[redacted]", str(value))
+    text = re.sub(r"(?i)\b(authorization|cookie|password|api_key|token)\s*[:=]\s*[^\s,;]+", r"\1=[redacted]", text)
+    return text if len(text) <= 8192 else text[:8192] + " [record truncated]"
+
+
+def emit(message, *, file=None):
+    message = safe_log_text(message)
+    print(message, file=file)
+    _operation_logger.info(message)
+
+
+class PrivateLogHandler(RotatingFileHandler):
+    def _open(self):
+        descriptor = os.open(self.baseFilename, os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW, 0o600)
+        return os.fdopen(descriptor, "a", encoding="utf-8")
+
+
+def _log_directory():
+    temporary = Path(tempfile.gettempdir()).resolve()
+    if temporary != Path("/tmp") and Path("/tmp") not in temporary.parents:
+        temporary = Path("/tmp")
+    directory = temporary / f"esb-stage-qa-logs-{os.getuid()}"
+    directory.mkdir(mode=0o700, exist_ok=True)
+    info = directory.stat()
+    if directory.is_symlink() or info.st_uid != os.getuid() or info.st_mode & 0o077:
+        raise ValueError("QA log directory must be private and operator-owned")
+    return directory
+
+
+def _process_finished(pid):
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return True
+    except PermissionError:
+        return False
+    return False
+
+
+def _prune_logs(directory, operation):
+    candidates = []
+    for path in directory.glob(operation + "-*.log*"):
+        match = _LOG_NAME.fullmatch(path.name)
+        if not match or path.is_symlink():
+            continue
+        try:
+            info = path.stat()
+        except FileNotFoundError:
+            continue
+        if stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid() and info.st_nlink == 1:
+            candidates.append((info.st_mtime_ns, path, int(match[1])))
+    for _stamp, path, pid in sorted(candidates, reverse=True)[64:]:
+        if _process_finished(pid):
+            path.unlink(missing_ok=True)
+
+
+def _start_operation_log(operation):
+    directory = _log_directory()
+    _prune_logs(directory, operation)
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    descriptor, name = tempfile.mkstemp(prefix=f"{operation}-{stamp}-{os.getpid()}-", suffix=".log", dir=directory)
+    os.close(descriptor)
+    handler = PrivateLogHandler(name, maxBytes=128 * 1024, backupCount=1)
+    handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(message)s"))
+    _operation_logger.addHandler(handler)
+    log(f"{operation} started; log={name}")
+    return name, handler
+
+
+def run_logged(operation, callback, argv):
+    name, handler = _start_operation_log(operation)
+    started, code = time.monotonic(), 1
+    try:
+        code = int(callback(argv) or 0)
+        return code
+    except SystemExit as error:
+        code = error.code if isinstance(error.code, int) else 1
+        raise
+    except KeyboardInterrupt:
+        code = 130
+        return code
+    except Exception as error:
+        log(f"{operation} failed; error_type={type(error).__name__}")
+        return code
+    finally:
+        log(f"{operation} completed; exit={code} elapsed={time.monotonic() - started:.3f}s log={name}")
+        _operation_logger.removeHandler(handler)
+        handler.close()

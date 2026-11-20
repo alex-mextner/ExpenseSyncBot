@@ -13,6 +13,7 @@ import {
   existsSync,
   mkdirSync,
   readFileSync,
+  statSync,
   writeFileSync,
 } from 'node:fs';
 import { join } from 'node:path';
@@ -51,6 +52,7 @@ os.execv(sys.executable, [sys.executable, os.path.join(lib, "stage-qa-browser.py
 
 /** What the stand-in qa-cli does besides answering: not logged in, a cold browser that times out the first sends, a send that fails. */
 interface Options {
+  username?: string;
   notLoggedIn?: boolean;
   coldStartFailures?: number;
   sendError?: string;
@@ -140,6 +142,7 @@ interface Prepared {
 
 /** The tree of stand-ins (report script, ssh, qa-cli) and the configs of both halves, nothing started yet. */
 function prepare(answers: Record<string, string[]>, options: Options = {}): Prepared {
+  const username = options.username ?? STAGE_USERNAME;
   temp = tempRoot('stage-qa-engine-');
   const root = temp.dir;
   const home = join(root, 'home');
@@ -169,7 +172,7 @@ function prepare(answers: Record<string, string[]>, options: Options = {}): Prep
       online: true,
       started_at: 1,
       restarts: 0,
-      username: STAGE_USERNAME,
+      username,
       peer: PEER,
       cases,
       cases_error: null,
@@ -190,7 +193,7 @@ function prepare(answers: Record<string, string[]>, options: Options = {}): Prep
   writeFileSync(
     browserConfig,
     JSON.stringify({
-      username: STAGE_USERNAME,
+      username,
       qa_bin: join(home, 'qa'),
       state_dir: join(home, 'state'),
       lock_file: join(home, 'qa.lock'),
@@ -208,7 +211,12 @@ function prepare(answers: Record<string, string[]>, options: Options = {}): Prep
     }),
   );
   chmodSync(driverConfig, 0o644);
-  const env = { PATH: `${bin}:${process.env['PATH'] ?? ''}`, HOME: home, BROWSER_LIB: lib };
+  const env = {
+    PATH: `${bin}:${process.env['PATH'] ?? ''}`,
+    HOME: home,
+    TMPDIR: root,
+    BROWSER_LIB: lib,
+  };
   return { root, home, bin, lib, driverConfig, env, collect: (done) => collect(root, home, done) };
 }
 
@@ -253,6 +261,21 @@ describe('the driver and the browser half with the real engine', () => {
     expect(done.receipt?.cases.map((c) => c.name)).toEqual(realCases().map((c) => c.name));
   });
 
+  test('browser and engine log privately while preserving the result protocol', () => {
+    const done = run(ANSWERS);
+    expect(done.status).toBe(0);
+    expect(done.stdout).toBe(`STAGE_QA_RESULT status=passed sha=${SHA} cases=7 failed=0\n`);
+    const paths = [...done.stderr.matchAll(/(?:stage-qa-browser|stage-smoke) started; log=(\S+)/g)]
+      .map((match) => match[1])
+      .filter((path): path is string => Boolean(path));
+    expect(new Set(paths).size).toBe(2);
+    for (const path of new Set(paths)) {
+      expect(path.startsWith('/tmp/')).toBe(true);
+      expect(statSync(path).mode & 0o777).toBe(0o600);
+      expect(readFileSync(path, 'utf8')).toMatch(/completed; exit=0 elapsed=/);
+    }
+  });
+
   test('talks only to the stage bot: every qa call carries its numeric id and username', () => {
     const done = run(ANSWERS);
     expect(done.qaCalls.length).toBeGreaterThan(0);
@@ -260,6 +283,18 @@ describe('the driver and the browser half with the real engine', () => {
       expect(call.slice(0, 2)).toEqual(['telegram', 'chat']);
       expect(call[call.indexOf('--peer') + 1]).toBe(PEER);
       expect(call[call.indexOf('--username') + 1]).toBe(STAGE_USERNAME);
+    }
+  });
+
+  test('a configured test-bot identity stays bound to its numeric peer through the real engine', () => {
+    const username = 'TestSuperReportBot';
+    const done = run(ANSWERS, { username });
+    expect(done.status).toBe(0);
+    expect(done.receipt?.passed).toBe(true);
+    expect(done.qaCalls.length).toBeGreaterThan(0);
+    for (const call of done.qaCalls) {
+      expect(call[call.indexOf('--peer') + 1]).toBe(PEER);
+      expect(call[call.indexOf('--username') + 1]).toBe(username);
     }
   });
 
