@@ -4,7 +4,7 @@
 // pm2 and curl are stand-ins that record their calls. The point under test is WHICH code
 // the stage bot runs: exactly the commit the (guarded) event was about, never a later push,
 // and that it runs under the host deploy lock shared with every other deploy on the odroid.
-import { describe, expect, setDefaultTimeout, test } from 'bun:test';
+import { afterEach, describe, expect, setDefaultTimeout, test } from 'bun:test';
 import { spawn, spawnSync } from 'node:child_process';
 import {
   copyFileSync,
@@ -12,6 +12,8 @@ import {
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  rmSync,
+  statSync,
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -20,6 +22,14 @@ import { data, Evaluator, Lexer, Parser } from '@actions/expressions';
 
 // Each scenario spawns bash + python and holds real time; bun's 5 s default is too tight on a busy box.
 setDefaultTimeout(60_000);
+const fixtureRoots = new Set<string>();
+const executionLogs = new Set<string>();
+afterEach(() => {
+  for (const path of executionLogs) rmSync(path, { force: true });
+  for (const path of fixtureRoots) rmSync(path, { recursive: true, force: true });
+  executionLogs.clear();
+  fixtureRoots.clear();
+});
 
 const WORKFLOW = join(import.meta.dir, '../../.github/workflows/stage-bot.yml');
 const LOCK_LIB = join(import.meta.dir, '../../scripts/odroid-deploy-lock.sh');
@@ -82,7 +92,7 @@ function dictionary(entries: Record<string, data.ExpressionData>): data.Dictiona
 
 type PullRequestAction = 'opened' | 'synchronize' | 'closed';
 
-function eventContext(action: PullRequestAction): data.Dictionary {
+function eventContext(action: PullRequestAction, migrationQuiet = false): data.Dictionary {
   const head = dictionary({
     sha: new data.StringData(HEAD_SHA),
     ref: new data.StringData(BRANCH),
@@ -102,6 +112,7 @@ function eventContext(action: PullRequestAction): data.Dictionary {
   return dictionary({
     github,
     secrets: dictionary({ BOT_ADMIN_CHAT_ID: new data.StringData('7') }),
+    vars: dictionary({ RIG_BOT_MIGRATION_QUIET: new data.StringData(String(migrationQuiet)) }),
   });
 }
 
@@ -125,7 +136,11 @@ function evaluateEnv(env: Record<string, string>, context: data.Dictionary) {
     Object.entries(env).map(([key, value]) => {
       const expr = value.match(/^\$\{\{\s*(.+?)\s*\}\}$/)?.[1];
       if (!expr) return [key, value];
-      const parsed = new Parser(new Lexer(expr).lex().tokens, ['github', 'secrets'], []).parse();
+      const parsed = new Parser(
+        new Lexer(expr).lex().tokens,
+        ['github', 'secrets', 'vars'],
+        [],
+      ).parse();
       return [key, new Evaluator(parsed, context).evaluate().coerceString()];
     }),
   );
@@ -133,6 +148,7 @@ function evaluateEnv(env: Record<string, string>, context: data.Dictionary) {
 
 interface DeployOptions {
   worktreeExists: boolean;
+  migrationQuiet?: boolean;
   action?: PullRequestAction;
   stageStatus?: string;
   /** Ship scripts/odroid-deploy-lock.sh in the main checkout (default true). */
@@ -143,12 +159,14 @@ interface DeployOptions {
 
 async function runDeploy({
   worktreeExists,
+  migrationQuiet = false,
   action = worktreeExists ? 'synchronize' : 'opened',
   stageStatus = 'online',
   lockLib = true,
   lockHeldByOther = false,
 }: DeployOptions) {
   const root = mkdtempSync(join(tmpdir(), 'stage-bot-deploy-'));
+  fixtureRoots.add(root);
   const www = join(root, 'var/www');
   const bunBin = join(www, '.bun/bin');
   const stubs = join(root, 'stubs');
@@ -178,7 +196,7 @@ async function runDeploy({
     writeFileSync(script, step.run.replaceAll('/var/www', www));
     const result = spawnSync('bash', [script], {
       env: {
-        ...evaluateEnv(step.env, eventContext(action)),
+        ...evaluateEnv(step.env, eventContext(action, migrationQuiet)),
         PATH: `${stubs}:${process.env['PATH']}`,
         CALLS: calls,
         // Set by the self-hosted runner on every step; at job end it SIGKILLs any process
@@ -195,7 +213,12 @@ async function runDeploy({
     const lines = (file: string) =>
       existsSync(file) ? readFileSync(file, 'utf8').split('\n').filter(Boolean) : [];
     const log = lines(calls);
+    const executionLog = (result.stdout + result.stderr).match(
+      /log=(\/tmp\/stage-bot-enrollment-[^\s]+)/,
+    )?.[1];
+    if (executionLog) executionLogs.add(executionLog);
     return {
+      privateLog: executionLog ? (statSync(executionLog).mode & 0o777) === 0o600 : false,
       status: result.status,
       stdout: result.stdout,
       stderr: result.stderr,
@@ -347,4 +370,13 @@ describe('stage-bot deploy step', () => {
       }
     });
   });
+});
+
+test('migration quiet mode still starts the exact stage while suppressing its announcement', async () => {
+  const r = await runDeploy({ worktreeExists: false, migrationQuiet: true });
+  expect(r.status).toBe(0);
+  expect(r.pm2.some((call) => call.startsWith('pm2 start'))).toBe(true);
+  expect(r.log.some((call) => call.startsWith('curl '))).toBe(false);
+  expect(r.privateLog).toBe(true);
+  expect(r.stdout).toContain('stage=complete exit=0');
 });

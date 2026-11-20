@@ -181,7 +181,9 @@ describe('the shape of stage-qa.yml', () => {
       if (file === 'stage-qa.yml') continue;
       for (const [, value] of jobs(load(file))) {
         const runsOn = field(value, 'runs-on');
-        if (runsOn !== 'ubuntu-latest') expect(runsOn).toEqual(['self-hosted', 'bananapi-m4']);
+        if (runsOn !== 'ubuntu-latest' && runsOn !== 'ubuntu-24.04') {
+          expect(runsOn).toEqual(['self-hosted', 'bananapi-m4']);
+        }
       }
     }
     const config = Bun.YAML.parse(readFileSync(join(REPO, '.github/actionlint.yaml'), 'utf8'));

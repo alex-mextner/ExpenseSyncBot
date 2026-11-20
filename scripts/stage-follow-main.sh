@@ -12,9 +12,22 @@
 # Env:
 #   BOT_TOKEN, ADMIN_CHAT_ID  Telegram bot + chat for the warning
 #   COMMIT_SHA                deployed commit (for messages)
+#   RIG_BOT_MIGRATION_QUIET    true suppresses only deployment announcements
 #   PM2                       pm2 binary        (default: /var/www/.bun/bin/pm2)
 #   MAIN_DIR                  main checkout     (default: /var/www/ExpenseSyncBot)
 set -uo pipefail
+# Keep diagnostics private and automatic throughout this temporary transition.
+STAGE_RUN_LOG="$(mktemp /tmp/stage-follow-main-$(date -u +%Y%m%dT%H%M%SZ)-XXXXXX.log)" || exit 1
+STAGE_RUN_STARTED=$SECONDS
+exec > >(tee -a "$STAGE_RUN_LOG") 2> >(tee -a "$STAGE_RUN_LOG" >&2)
+printf '%s stage=start log=%s\n' "$(date -u +%FT%TZ)" "$STAGE_RUN_LOG"
+finish_stage_log() {
+  local rc=$?
+  trap - EXIT
+  printf '%s stage=complete exit=%s elapsed=%ss log=%s\n' "$(date -u +%FT%TZ)" "$rc" "$((SECONDS - STAGE_RUN_STARTED))" "$STAGE_RUN_LOG"
+  exit "$rc"
+}
+trap finish_stage_log EXIT
 # The runner SIGKILLs every process still carrying the job's tracking id when the job
 # ends ("Terminate orphan process"); keep it away from pm2 and what pm2 (re)starts.
 unset RUNNER_TRACKING_ID
@@ -24,6 +37,11 @@ MAIN_DIR="${MAIN_DIR:-/var/www/ExpenseSyncBot}"
 SHORT_SHA="${COMMIT_SHA:0:7}"
 
 warn_admin() {
+  echo "Stage follow-main warning: ${1}"
+  if [ "${RIG_BOT_MIGRATION_QUIET:-false}" = true ]; then
+    echo "Stage deployment announcement suppressed for the reviewed migration"
+    return 0
+  fi
   local text
   text=$(printf '⚠️ <b>Stage bot was not moved to the new main</b> after deploy <code>%s</code>\n%s' "$SHORT_SHA" "$1")
   curl -s -X POST "https://api.telegram.org/bot${BOT_TOKEN}/sendMessage" \

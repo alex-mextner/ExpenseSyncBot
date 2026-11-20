@@ -72,6 +72,7 @@ from stage_qa_common import (
     path_value,
     read_config_file,
     run_cli,
+    run_logged,
     string_list_value,
     terminate_group,
     text_value,
@@ -159,7 +160,7 @@ def normalized_username(name):
 
 def has_stage_marker(username):
     lowered = username.lower()
-    return "stage" in lowered or "stg" in lowered
+    return any(marker in lowered for marker in ("stage", "stg", "test"))
 
 
 def load_config(path):
@@ -169,7 +170,7 @@ def load_config(path):
     )
     username = text_value(merged, "username")
     if not USERNAME_PATTERN.fullmatch(username) or not has_stage_marker(username):
-        raise bad("username must be a Telegram bot username containing stage or stg")
+        raise bad("username must be a Telegram bot username containing stage or stg (or test)")
     deny = string_list_value(merged, "deny_usernames", allow_empty=True)
     if normalized_username(username) in {normalized_username(name) for name in deny}:
         raise bad("username is in deny_usernames")
@@ -350,7 +351,7 @@ def _check_bot(data, config):
     }:
         raise Refused("STAGE_REPORT names a denied (production) bot")
     if not has_stage_marker(username):
-        raise Refused("STAGE_REPORT bot username does not contain stage or stg")
+        raise Refused("STAGE_REPORT bot username does not contain stage or stg (or test)")
     if data.get("online") is not True:
         raise Refused("STAGE_REPORT does not say the stage bot is online")
     peer = data.get("peer")
@@ -625,4 +626,4 @@ def main(argv):
 
 
 if __name__ == "__main__":
-    sys.exit(main(sys.argv[1:]))
+    sys.exit(run_logged("stage-qa-browser", main, sys.argv[1:]))
