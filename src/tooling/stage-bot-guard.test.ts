@@ -1,124 +1,106 @@
-// Evaluates the `if:` guard of the stage-bot job (.github/workflows/stage-bot.yml) with
-// GitHub's own expression engine against pull_request event payloads: the job runs PR code
-// on the production home server, so which PRs reach it is a security property.
+// Stage artifacts are untrusted data; the installed Rig controller owns deployment.
 import { describe, expect, test } from 'bun:test';
+import { createHash } from 'node:crypto';
+import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { data, Evaluator, Lexer, Parser } from '@actions/expressions';
-import { truthy } from '@actions/expressions/result';
 
-const WORKFLOW = join(import.meta.dir, '../../.github/workflows/stage-bot.yml');
-const REPO = 'alex-mextner/ExpenseSyncBot';
-
-interface Account {
-  login: string;
-  type: 'User' | 'Bot';
+interface Step {
+  uses?: string;
+  run?: string;
+  with?: Record<string, unknown>;
 }
-
-const human: Account = { login: 'alex-mextner', type: 'User' };
-const outsider: Account = { login: 'someone', type: 'User' };
-const dependabot: Account = { login: 'dependabot[bot]', type: 'Bot' };
-const renovate: Account = { login: 'renovate[bot]', type: 'Bot' };
-const githubActions: Account = { login: 'github-actions[bot]', type: 'Bot' };
-
-interface PullRequestEvent {
-  action: 'opened' | 'reopened' | 'synchronize' | 'closed';
-  headRepo: string;
-  author: Account;
-  sender: Account;
+interface Job {
+  'runs-on': string;
+  needs?: string;
+  steps: Step[];
 }
-
-/** `value[key]` when `value` is an object that has `key`, otherwise undefined. */
-function field(value: unknown, key: string): unknown {
-  return value !== null && typeof value === 'object' && key in value
-    ? Reflect.get(value, key)
-    : undefined;
+interface Workflow {
+  on: Record<string, unknown>;
+  permissions: Record<string, string>;
+  jobs: Record<string, Job>;
 }
+const root = join(import.meta.dir, '../..');
+const workflowPath = '.github/workflows/rig-stage-build.yml';
+const source = readFileSync(join(root, workflowPath), 'utf8');
+const workflow = Bun.YAML.parse(source) as Workflow;
+const manifest = JSON.parse(readFileSync(join(root, '.rig/bot-stage.json'), 'utf8'));
+const steps = Object.values(workflow.jobs).flatMap((job) => job.steps);
+const expression = (value: string) => `\${{ ${value} }}`;
+const headExpression = expression('github.event.pull_request.head.sha');
 
-async function stageBotCondition(): Promise<string> {
-  const workflow: unknown = Bun.YAML.parse(await Bun.file(WORKFLOW).text());
-  const condition = field(field(field(workflow, 'jobs'), 'stage-bot'), 'if');
-  if (typeof condition !== 'string') throw new Error('stage-bot job has no if: condition');
-  return condition;
-}
-
-function account(a: Account): data.Dictionary {
-  const d = new data.Dictionary();
-  d.add('login', new data.StringData(a.login));
-  d.add('type', new data.StringData(a.type));
-  return d;
-}
-
-/** The `github` context of a pull_request run, reduced to the fields the guard may read. */
-function githubContext(event: PullRequestEvent): data.Dictionary {
-  const repo = new data.Dictionary();
-  repo.add('full_name', new data.StringData(event.headRepo));
-  const head = new data.Dictionary();
-  head.add('repo', repo);
-  const pullRequest = new data.Dictionary();
-  pullRequest.add('head', head);
-  pullRequest.add('user', account(event.author));
-  const payload = new data.Dictionary();
-  payload.add('action', new data.StringData(event.action));
-  payload.add('sender', account(event.sender));
-  payload.add('pull_request', pullRequest);
-  const github = new data.Dictionary();
-  github.add('repository', new data.StringData(REPO));
-  github.add('event_name', new data.StringData('pull_request'));
-  github.add('actor', new data.StringData(event.sender.login));
-  github.add('event', payload);
-  const context = new data.Dictionary();
-  context.add('github', github);
-  return context;
-}
-
-async function stageBotRuns(event: PullRequestEvent): Promise<boolean> {
-  const lexed = new Lexer(await stageBotCondition()).lex();
-  const expression = new Parser(lexed.tokens, ['github'], []).parse();
-  return truthy(new Evaluator(expression, githubContext(event)).evaluate());
-}
-
-describe('stage-bot job guard', () => {
-  test.each([
-    ['opened', human],
-    ['reopened', human],
-    ['synchronize', human],
-    ['closed', human],
-    // closing runs no PR code (teardown + restart from main), whoever closes it
-    ['closed', githubActions],
-  ] as const)('runs for a human same-repo PR: %s', async (action, sender) => {
-    expect(await stageBotRuns({ action, headRepo: REPO, author: human, sender })).toBe(true);
+describe('shared Rig stage artifact boundary', () => {
+  test('PR code only runs on hosted runners with read-only repository access', () => {
+    expect(Object.keys(workflow.on)).toEqual(['pull_request']);
+    expect(workflow.permissions).toEqual({ contents: 'read' });
+    for (const job of Object.values(workflow.jobs)) {
+      expect(job['runs-on']).toMatch(/^ubuntu-(latest|24\.04(?:-arm)?)$/);
+    }
+    expect(source).not.toMatch(
+      /secrets\.|self-hosted|pull_request_target|statuses: write|packages: write/,
+    );
   });
 
-  test.each([
-    ['opened', dependabot, dependabot],
-    ['synchronize', dependabot, dependabot],
-    ['reopened', dependabot, human],
-    ['closed', dependabot, human],
-    ['opened', renovate, renovate],
-    ['opened', githubActions, githubActions],
-  ] as const)('skips a bot-opened PR: %s', async (action, author, sender) => {
-    expect(await stageBotRuns({ action, headRepo: REPO, author, sender })).toBe(false);
+  test('the artifact build depends on successful application checks', () => {
+    expect(workflow.jobs['build']?.needs).toBe('checks');
+    const commands = workflow.jobs['checks']?.steps.map((step) => step.run).filter(Boolean);
+    for (const check of ['bun run type-check', 'bun run lint', 'bun run test'])
+      expect(commands).toContain(check);
+    expect(commands).toContain('bun install --frozen-lockfile');
   });
 
-  test('skips a bot push onto a human PR branch', async () => {
-    expect(
-      await stageBotRuns({
-        action: 'synchronize',
-        headRepo: REPO,
-        author: human,
-        sender: renovate,
-      }),
-    ).toBe(false);
+  test('every checkout is the exact PR revision without persisted credentials', () => {
+    const checkouts = steps.filter((step) => step.uses?.startsWith('actions/checkout@'));
+    expect(checkouts).toHaveLength(2);
+    for (const checkout of checkouts) {
+      expect(checkout.with?.['ref']).toBe(headExpression);
+      expect(checkout.with?.['persist-credentials']).toBe(false);
+    }
   });
 
-  test.each(['opened', 'synchronize', 'closed'] as const)('skips a fork PR: %s', async (action) => {
-    expect(
-      await stageBotRuns({
-        action,
-        headRepo: 'someone/ExpenseSyncBot',
-        author: outsider,
-        sender: outsider,
-      }),
-    ).toBe(false);
+  test('all actions are pinned to complete immutable revisions', () => {
+    for (const step of steps) {
+      if (step.uses) expect(step.uses).toMatch(/^[\w./-]+@[a-f0-9]{40}$/);
+    }
+  });
+
+  test('the image is loaded locally for an artifact and never published by PR code', () => {
+    const build = steps.find((step) => step.uses?.startsWith('docker/build-push-action@'));
+    expect(build?.with?.['push']).toBe(false);
+    expect(build?.with?.['load']).toBe(true);
+    expect(build?.with?.['platforms']).toBe('linux/amd64');
+    expect(build?.with?.['tags']).toBe(`${manifest.image}:${headExpression}`);
+    expect(build?.with?.['labels']).toBe(`org.opencontainers.image.revision=${headExpression}`);
+    const artifact = steps.find((step) => step.uses?.startsWith('actions/upload-artifact@'));
+    expect(artifact?.with?.['name']).toBe(`stage-${headExpression}`);
+    expect(artifact?.with?.['path']).toBe('stage-artifact/image.tar.gz');
+    expect(artifact?.with?.['if-no-files-found']).toBe('error');
+  });
+
+  test('the operator manifest pins the exact reviewed build workflow bytes', () => {
+    const blob = createHash('sha1')
+      .update(`blob ${Buffer.byteLength(source)}\0`)
+      .update(source)
+      .digest('hex');
+    expect(manifest.trusted_build_blob).toBe(blob);
+    expect(manifest.required_workflows).toEqual([workflowPath]);
+    expect(manifest.build_workflow).toBe(workflowPath);
+  });
+
+  test('legacy workflows cannot assign PR code to a persistent host runner', () => {
+    for (const name of ['stage-bot.yml', 'stage-qa.yml']) {
+      expect(existsSync(join(root, '.github/workflows', name))).toBe(false);
+    }
+  });
+
+  test('stage requests only its dedicated bot token and bounded temporary resources', () => {
+    expect(manifest.env_allowlist).toEqual(['BOT_TOKEN']);
+    expect(manifest.required_env).toEqual(['BOT_TOKEN']);
+    expect(manifest.defaults.RIG_STAGE_LIMITED).toBe('true');
+    expect(manifest.telegram_username).toMatch(/(?:stage|stg|test).*bot$/i);
+    expect(manifest.memory_mb).toBeLessThanOrEqual(512);
+    expect(manifest.cpus).toBeLessThanOrEqual(1);
+    expect(manifest.pids).toBeLessThanOrEqual(256);
+    expect(manifest.ttl_seconds).toBeLessThanOrEqual(3600);
+    expect(manifest.defaults.DATABASE_PATH).toBe('/app/data/stage.db');
   });
 });

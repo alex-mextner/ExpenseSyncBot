@@ -61,9 +61,9 @@ stale checkouts do not pile up on the server.
 
 ### Deployment
 
-**Auto-deploy via GitHub Actions** on every push to `main`. The pipeline runs typecheck → lint → tests → deploy on the self-hosted runner on the home server (`bananapi-esb` on bananapi-m4) → PM2 reload. If tests fail, deploy is blocked.
+**Production uses the installed Rig controller.** GitHub-hosted `deploy.yml` runs typecheck, lint and tests on pushes to `main`. The controller admits the exact current `main` SHA only after that complete workflow succeeds; the root-owned receiver repeats admission under its deployment lock before activating the fixed PM2 processes. Repository workflows have no deployment runner or production credentials.
 
-**NEVER manually `git pull` and restart on the server.** Use `git push` and let CI handle it. Manual deploys bypass test gates and can conflict with the CI pipeline.
+**NEVER manually `git pull` and restart on the server.** Use the normal reviewed ship flow and require `rig bot-stage production-gate --repository alex-mextner/ExpenseSyncBot --sha <merge-sha>` to prove the admitted release and live health. Manual deploys bypass these checks and can conflict with the controller.
 
 ```bash
 # Monitor deploy status
@@ -75,9 +75,9 @@ gh run view <run-id> --log-failed
 /var/www/.bun/bin/pm2 logs expensesyncbot
 ```
 
-**Stage is one shared slot** (`stage-bot.yml`): every same-repo human PR event (open, push, reopen) redeploys it with that PR's head commit. Bot-authored PRs never touch stage; on a human PR, bot-triggered events other than `closed` are skipped: after a Renovate/Dependabot push, stage keeps your previous commit until the next human event, which then deploys the current head, bot commits included. Closing or merging *any* eligible PR — by a human or a bot — switches stage back to `main` without checking who owns it; a prod deploy restarts stage on the new `main` only when stage already ran `main`. Runs are serialized only per PR, so the last deploy to *finish* owns stage — opening, pushing or closing a PR takes stage from whoever was QA-ing. Push a branch without a PR when you don't want stage. Stacked PRs (base = another PR branch) deploy their head, which carries the whole stack — use that to QA two changes together.
+**Stage uses the shared Rig runtime.** The generated `rig-stage-build.yml` runs checks and builds the exact PR image on hosted runners. The operator-installed controller verifies the reviewed workflow blob and successful CI, then sends the image to one bounded, expiring container slot on an existing server. No PR job receives a persistent deployment runner, production environment, host mount or SSH key. See [isolated staging](docs/stage-isolation.md).
 
-**Stage QA gates `gh ship`.** After `Stage Bot` deploys a PR head, `Stage QA` (`workflow_run`) drives `@ExpenseSyncStageBot` with real Telegram messages through qa-cli and posts the commit status `stage-qa`; `gh ship` (`.claude/scripts/pr-ship.sh`) refuses unless it is green for the exact head. The job runs on the home server's own `stage-qa` runner (`bananapi-esb-qa`) and the browser (Telegram Web) runs on the server 65.21.40.51 over a forced-command ssh key, because the home server has no memory to spare for Chromium. Because stage is one shared slot, another PR taking it voids a run in progress: re-run the `Stage Bot` workflow of your PR. The PR's own cases live in `scripts/stage-smoke-cases.json` (floor: 5 cases and fixed names; direct-chat answers only). Design, trust boundary, install and operations: DEPLOY.md "Stage QA (per pull request)".
+**Stage QA gates `gh ship`.** The root-owned Rig receiver uses the existing forced-command browser and seven dedicated `@ExpenseSyncStageBot` chat scenarios. The installed `rig bot-stage gate --repository OWNER/REPO --pr NUMBER` requires its real successful private receipt for the current PR head and rechecks that head. A GitHub status alone, a PR-local gate or missing provisioning cannot pass the gate. Limited stage receives only its own bot token; production AI/OAuth keys are never used.
 
 ### Database
 
@@ -577,11 +577,11 @@ Required in `.env` (see [.env.example](.env.example)):
 
 - **Server:** home server bananapi-m4 (Banana Pi BPI-M4, Armbian/Debian 13, aarch64, 2 GB RAM, microSD only), user `www-data`; declared in the monorepo `machines/bananapi-m4`. SSH: `root@bananapi-m4` (Tailscale; LAN 192.168.0.42). Until 2026-11-20 production ran on the odroid `odroidn2` (DEPLOY.md, "Move of 2026-11-20 to the Banana Pi"); `odroid` in script and lock names is historic.
 - **Ingress:** Cloudflare Tunnel `bananapi-m4` (cloudflared on the Banana) → origin Caddy for `finbot.mextner.com`, `finbot-app.mextner.com`, `finbot-stage.mextner.com`, `finbot-stage-app.mextner.com`.
-- **Process Manager:** PM2 (`expensesyncbot`, `bank-sync`, `expensesyncbot-stage`), `TZ=UTC`
+- **Process Manager:** PM2 (`expensesyncbot`, `bank-sync`), `TZ=UTC`. PR stages use the separate bounded Rig container runtime.
 - **Reverse Proxy:** Caddy on the Banana, plain HTTP origin; config is the repo `Caddyfile` (symlinked to `/etc/caddy/Caddyfile`)
-- **Auto-deploy:** GitHub Actions on push to main; `deploy` job runs on the self-hosted runner `bananapi-esb` (label `bananapi-m4`). Never bypass with manual deploys.
+- **Auto-deploy:** hosted GitHub checks produce successful exact-revision CI; the installed Rig production controller and fixed root receiver own activation. Never bypass with manual deploys.
 - **Logs:** PM2 logs at `/var/www/ExpenseSyncBot/logs/`. A deploy never deletes logs: it saves the outgoing release's logs (`logs/release-*`), a failed release's redacted evidence (`logs/failed-*`, path in the failure alert) and only `scripts/run-log-retention.sh` deletes, by size and free space.
-- **Deploy lock and verdict:** every deploy on the home server, this repo's and HyperCalendarBot's, holds `/run/lock/odroid-deploy.lock` (`scripts/odroid-deploy-lock.sh`, byte-identical in both repos); after `pm2 reload` the job waits for a health verdict (`scripts/deploy-health.py`: slow start ≠ failure, dead/crash-looping = failed job, no auto-rollback).
+- **Deploy lock and verdict:** the root receiver serializes admissions with `/var/lib/rig/bot-production/deploy.lock`, preserves dirty tracked work and private data, and verifies both fixed PM2 processes with the existing health/evidence helpers. Failed activation can restore only the recorded previous source revision, then must prove recovery health; a verified rollback remains a failed deployment. Schema changes require a separately reviewed transition.
 - Details, thresholds and how to read the evidence: [DEPLOY.md "Deploy reliability"](DEPLOY.md#deploy-reliability).
 
 See [DEPLOY.md](DEPLOY.md) for complete deployment guide.

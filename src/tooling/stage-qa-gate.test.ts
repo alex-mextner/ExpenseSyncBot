@@ -1,13 +1,8 @@
-// scripts/stage-qa-gate.py is what `gh ship` asks before it merges: Stage QA must be green for the exact PR
-// head AND the status must be bound to a successful run of the trusted `Stage QA` workflow_run (a commit
-// status alone can be posted by anyone with write access). This file pins the status and run rules and the
-// delegator .claude/scripts/pr-ship.sh; stage-qa-gate-binding.test.ts pins how the tested head and the
-// verdict are bound to the run through the runner's job logs. The real gate runs against a stand-in `gh`
-// (src/test-utils/stage-qa-gate-fixtures.ts); the real pr-ship.sh runs with a stand-in shared ship to prove
-// the gate runs first, from origin/main's copy, and stops the ship.
+// Legacy status/log parser regressions remain alongside the active installed Rig receipt gate.
+// The ship wrapper must stop when that external gate fails or is unavailable.
 import { afterEach, describe, expect, setDefaultTimeout, test } from 'bun:test';
 import { spawnSync } from 'node:child_process';
-import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdirSync, readFileSync, unlinkSync } from 'node:fs';
 import { join } from 'node:path';
 import { REPO, type TempRoot, tempRoot, writeExecutable } from '../test-utils/stage-qa-fixtures';
 import {
@@ -36,13 +31,17 @@ import {
 setDefaultTimeout(60_000);
 
 const PR_SHIP = join(REPO, '.claude/scripts/pr-ship.sh');
+const MERGED = 'c'.repeat(40);
 
 // Only the ship tests below keep a temp root of their own; the gate tests use the session's.
 let temp: TempRoot | null = null;
+const ownedShipLogs = new Set<string>();
 
 afterEach(() => {
   temp?.cleanup();
   temp = null;
+  for (const path of ownedShipLogs) if (existsSync(path)) unlinkSync(path);
+  ownedShipLogs.clear();
 });
 
 const session = gateSession();
@@ -257,29 +256,10 @@ describe('.claude/scripts/pr-ship.sh', () => {
   interface Ship {
     repo: string;
     log: string;
-    setGate: (code: number) => void;
+    setGate: (code: number, productionCode?: number) => void;
     run: (...args: string[]) => { status: number | null; stderr: string };
     calls: () => string[];
-    tmpEntries: () => string[];
-    commitFileOnMain: (path: string, body: string) => void;
-    dropOriginMain: () => void;
-  }
-
-  function git(cwd: string, ...args: string[]): void {
-    const done = spawnSync(
-      'git',
-      [
-        '-c',
-        'user.name=t',
-        '-c',
-        'user.email=t@example.invalid',
-        '-c',
-        'commit.gpgsign=false',
-        ...args,
-      ],
-      { cwd, encoding: 'utf8' },
-    );
-    if (done.status !== 0) throw new Error(`git ${args.join(' ')}: ${done.stderr}`);
+    removeGate: () => void;
   }
 
   function createShip(): Ship {
@@ -298,57 +278,58 @@ describe('.claude/scripts/pr-ship.sh', () => {
     );
     writeExecutable(
       join(root, 'bin/gh'),
-      `#!/usr/bin/env bash\nif [[ "$1 $2" == "repo view" ]]; then echo ${SLUG}; exit 0; fi\nexit 1\n`,
+      `#!/usr/bin/env bash\nif [[ "$1 $2" == "repo view" ]]; then echo ${SLUG}; exit 0; fi\nif [[ "$1 $2" == "pr view" ]]; then echo ${MERGED}; exit 0; fi\nexit 1\n`,
     );
     const ship: Ship = {
       repo,
       log,
-      // The gate that ships is origin/main's copy: commit it and point refs/remotes/origin/main at it.
-      commitFileOnMain: (path, body) => {
-        writeExecutable(join(repo, path), body);
-        git(repo, 'add', path);
-        git(repo, 'commit', '-qm', 'gate');
-        git(repo, 'update-ref', 'refs/remotes/origin/main', 'HEAD');
-      },
-      // Records cwd and args so the test can assert where and how the gate ran.
-      setGate: (code) =>
-        ship.commitFileOnMain(
-          'scripts/stage-qa-gate.py',
-          `import os, sys\nopen("${log}", "a").write("gate cwd=" + os.getcwd() + " " + " ".join(sys.argv[1:]) + "\\n")\n` +
-            `sys.stderr.write("gate says no\\n") if ${code} else None\nsys.exit(${code})\n`,
+      // The installed Rig CLI owns the receipt gate outside the PR checkout.
+      setGate: (code, productionCode = 0) =>
+        writeExecutable(
+          join(root, 'bin/rig'),
+          `#!/usr/bin/env python3\nimport os, sys\nopen("${log}", "a").write("gate cwd=" + os.getcwd() + " " + " ".join(sys.argv[1:]) + "\\n")\n` +
+            `code = ${productionCode} if sys.argv[2] == "production-gate" else ${code}\nsys.stderr.write("gate says no\\n") if code else None\nsys.exit(code)\n`,
         ),
       run: (...args) => {
         const done = spawnSync('bash', [join(repo, '.claude/scripts/pr-ship.sh'), ...args], {
           cwd: repo,
           encoding: 'utf8',
           env: {
-            PATH: `${join(root, 'bin')}:${process.env['PATH'] ?? ''}`,
+            PATH: `${join(root, 'bin')}:/usr/bin:/bin`,
             HOME: root,
             XDG_CONFIG_HOME: join(root, 'cfg'),
             TMPDIR: join(root, 'tmp'),
             AGENT_TOOLS_ROOT: join(root, 'tools'),
           },
         });
+        for (const match of done.stderr.matchAll(/Ship log: (\/tmp\/rig-bot-ship-[^\s]+\.log)/g)) {
+          if (match[1]) ownedShipLogs.add(match[1]);
+        }
         return { status: done.status, stderr: done.stderr };
       },
-      tmpEntries: () => readdirSync(join(root, 'tmp')),
       calls: () => (existsSync(log) ? readFileSync(log, 'utf8').split('\n').filter(Boolean) : []),
-      dropOriginMain: () => {
-        git(repo, 'update-ref', '-d', 'refs/remotes/origin/main');
-      },
+      removeGate: () => unlinkSync(join(root, 'bin/rig')),
     };
     ship.setGate(0);
     return ship;
   }
 
-  test('runs the gate first, in the checkout root with the repository and PR, then the shared ship with the same arguments', () => {
+  test('runs the functional gate, shared ship and exact merged production proof in order', () => {
     const ship = createShip();
     ship.run('7', '--squash');
     const calls = ship.calls();
-    expect(calls.length).toBe(2);
+    expect(calls.length).toBe(3);
     expect(calls[0]?.startsWith('gate cwd=')).toBe(true);
-    expect(calls[0]).toContain(`--repo ${SLUG} --pr 7`);
+    expect(calls[0]).toContain(`bot-stage gate --repository ${SLUG} --pr 7`);
     expect(calls[1]).toBe('ship 7 --squash');
+    expect(calls[2]).toContain(`bot-stage production-gate --repository ${SLUG} --sha ${MERGED}`);
+  });
+
+  test('an unverified production release cannot count as successful shipping', () => {
+    const ship = createShip();
+    ship.setGate(0, 11);
+    expect(ship.run('7').status).toBe(11);
+    expect(ship.calls()[1]).toBe('ship 7');
   });
 
   test('a failing gate stops the ship and shows the gate message', () => {
@@ -374,7 +355,7 @@ describe('.claude/scripts/pr-ship.sh', () => {
     expect(ship.calls()).toEqual(['ship 7 --dry-run']);
   });
 
-  test('a PR that edits its own gate cannot wave itself through: origin/main decides', () => {
+  test('a PR that edits its own gate cannot wave itself through: installed Rig decides', () => {
     const ship = createShip();
     ship.setGate(1);
     writeExecutable(join(ship.repo, 'scripts/stage-qa-gate.py'), 'import sys\nsys.exit(0)\n');
@@ -384,13 +365,13 @@ describe('.claude/scripts/pr-ship.sh', () => {
     expect(ship.calls().filter((c) => c.startsWith('ship'))).toEqual([]);
   });
 
-  test('while origin/main has no gate yet it says Stage QA is not enforced, then ships', () => {
+  test('a missing installed Rig binary cannot create a bootstrap pass', () => {
     const ship = createShip();
-    ship.dropOriginMain();
+    ship.removeGate();
     const done = ship.run('7');
-    expect(done.stderr).toContain('stage-qa-gate.py is not on origin/main');
-    expect(done.stderr).toContain('NOT enforced');
-    expect(ship.calls()).toEqual(['ship 7']);
+    expect(done.status).toBe(127);
+    expect(done.stderr).toContain('rig: command not found');
+    expect(ship.calls()).toEqual([]);
   });
 
   test('a repository override that is not this repository is refused before the gate', () => {
@@ -407,13 +388,5 @@ describe('.claude/scripts/pr-ship.sh', () => {
     ship.setGate(1);
     expect(ship.run('--help').status).toBe(0);
     expect(ship.calls()).toEqual(['ship --help']);
-  });
-
-  test('leaves no temporary gate copy behind', () => {
-    const ship = createShip();
-    ship.run('7');
-    ship.setGate(1);
-    ship.run('7');
-    expect(ship.tmpEntries()).toEqual([]);
   });
 });

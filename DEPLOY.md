@@ -27,20 +27,14 @@ code comments and tests that call the production host or the QA's host-side half
 
 ## Architecture Overview
 
-```
-Telegram ◄── long polling ── bot (pm2: expensesyncbot, bank-sync, expensesyncbot-stage)
-                                 │ :3311 prod / :3312 stage
-                                 ▼
-                         Caddy on bananapi-m4 (plain HTTP :80, Caddyfile from this repo)
-                                 ▲
-                                 │ cloudflared (tunnel bananapi-m4 → http://localhost:80, Host preserved)
-                                 │
-Users ── HTTPS ──► Cloudflare (TLS)
-                   finbot.mextner.com, finbot-app.mextner.com,
-                   finbot-stage.mextner.com, finbot-stage-app.mextner.com
+Production runs the fixed PM2 applications `expensesyncbot` and `bank-sync` on the Banana Pi.
+Public HTTPS reaches Caddy through the existing Cloudflare Tunnel; the production app serves its
+health, OAuth and Mini App endpoints. PR staging uses a separate, bounded Rig container with no
+published host ports; legacy public stage hostnames are not part of that container interface.
 
-GitHub push to main ──► Actions: check (ubuntu-latest) ──► deploy (self-hosted runner bananapi-esb on bananapi-m4)
-```
+GitHub-hosted checks produce CI evidence. The installed Rig controller selects an exact successful
+current-main revision, and the root-owned receiver independently admits and activates it under the
+production deployment lock. [Isolated staging](docs/stage-isolation.md) describes the separate PR path.
 
 The bot itself only needs outbound internet (Telegram long polling, Google, AI APIs, banks).
 The tunnel is required for the OAuth callback, the Mini App and its `/api`.
@@ -48,7 +42,7 @@ If it is down, the bot keeps working; only the Mini App and `/connect` OAuth sto
 
 | Host | Access | Role |
 |---|---|---|
-| bananapi-m4 | `ssh root@bananapi-m4` (Tailscale; LAN 192.168.0.42) | bot, data, Caddy origin, GitHub runners |
+| bananapi-m4 | `ssh root@bananapi-m4` (Tailscale; LAN 192.168.0.42) | production bots, private data, Caddy origin, fixed root receiver |
 
 ---
 
@@ -293,6 +287,17 @@ must match `GOOGLE_REDIRECT_URI` / `MINIAPP_URL` in the prod and stage `.env`.
 
 ## GitHub Actions Setup
 
+Current repository jobs run on hosted runners. `deploy.yml` contains only the production `check`
+job; `rig-stage-build.yml` checks and builds PR images. Root deployment commands, production
+credentials and QA credentials are held outside repository workflows. Do not register a persistent
+repository runner for this application. Retire its old registrations only after authenticated
+production proof and genuine isolated stage QA have passed.
+
+### Historical persistent-runner setup
+
+The following records the retired runner arrangement for diagnosis. These are not installation or
+rollback instructions for the shared Rig system.
+
 `deploy.yml`, the stage job in `stage-bot.yml` and the `ping` job of `runner-watchdog.yml` run on the
 self-hosted runner `bananapi-esb` (labels `self-hosted, bananapi-m4`), installed in `/var/www/actions-runner`
 as a systemd service running as `www-data` (the shared `50-yield-to-services.conf` drop-in comes from the monorepo):
@@ -344,25 +349,34 @@ public repo after 60 days without repository activity; re-enable with
 
 ## Automated Deployment
 
-1. Push to `main`
-2. `check` job (ubuntu-latest): typecheck, lint, tests, Mini App build
-3. `deploy` job (`bananapi-esb` runner) in `/var/www/ExpenseSyncBot`:
-   - take the host deploy lock (after `git fetch`), then `git pull origin main`, `git submodule update --init`
-   - the host deploy lock (waits for any other deploy on the host, see [Deploy reliability](#deploy-reliability))
-   - `bun install` (root + ZenPlugins), Mini App build
-   - the running release's logs are saved, then the current logs are renamed aside (never deleted), `caddy reload`, pm2-logrotate config
-   - `pm2 reload ecosystem.config.cjs --update-env`, the set-aside logs are compressed
-   - health verdict (processes online, `/health` ok and stable); on failure the job fails and a failed-release bundle is saved
-   - log retention sweep
-4. Telegram notification to the admin chat (a failure alert names the evidence directory and the verdict)
-5. If the stage bot runs from the main checkout (no PR holds the stage slot), it is restarted on
-   the new commit; a stage bot running a PR worktree is left alone (`scripts/stage-follow-main.sh`)
+1. Use normal review and `gh ship`; the repository wrapper first requires the real stage receipt for the PR head.
+2. The hosted `check` job runs typecheck, lint and tests on the merged `main` revision.
+3. The installed controller requires the latest complete successful push run for that exact current `main` SHA.
+4. The root receiver repeats admission after acquiring its private deployment lock. It preserves dirty tracked work, verifies source lineage, and refuses an unreviewed schema transition.
+5. The fixed adapter fetches and checks out only the admitted SHA, performs frozen installs/builds, saves outgoing logs, and reloads the two fixed PM2 applications.
+6. Existing health/evidence helpers verify stable processes and the app endpoint. The receiver also binds the observed processes to the exact release marker. A failed activation records evidence and may restore only the recorded previous source revision; successful recovery is still reported as a failed deployment.
+7. The ship wrapper requires `rig bot-stage production-gate --repository alex-mextner/ExpenseSyncBot --sha <merge-sha>` to read authenticated live proof. A successful hosted check alone does not prove deployment.
 
-`.env` and `data/` are never touched by the deploy. Migrations run on bot startup.
+Production `.env`, databases and logs remain on the host. The adapter never copies that environment
+into a PR stage or restores a database during rollback. The old stage-follow-main and runner
+watchdog paths are retired; each PR stage has its own bounded lease and real QA receipt.
 
 ---
 
 ## Deploy reliability
+
+Current orchestration lives in Rig's `bot_stage_prod_*` modules. Its checkout, host, runtime and
+health tests cover source/CI identity, lock ownership, clean child environments, exact checkout,
+pre-reload build failure, outgoing and failed-release evidence, health stability, crash loops and
+bounded recovery. This repository retains the tests of its reusable health, evidence and log-retention
+helpers, its fixed PM2 application/log paths, and its hosted workflow contract. The retired inline
+Actions shell is no longer an execution surface. See Rig's `docs/bot-production.md` for maintenance
+pause/resume, installation and authenticated receipts.
+
+### Historical runner reliability notes
+
+The notes below explain the earlier runner implementation and the incident history behind the
+retained helper behavior. Its shared writable lock and runner installation are not used by Rig.
 
 One incident, 2026-10-24: a HyperCalendarBot deploy overlapped an ExpenseSyncBot deploy on the odroid (a 16-minute `docker load` next to this repository's install, build and pm2 reload), the box hit 33-62 % iowait, HyperCalendarBot's fixed health poll ran out and it rolled a healthy release back, and the rollback destroyed that release's logs. This repository's deploy ended at `pm2 reload` with no verification at all and kept nothing about the release it replaced. Everything below mirrors HyperCalendarBot's runbook section of the same name (`docs/reference/deploy-runbook.md` there); what differs is pm2 instead of docker, **no automatic rollback** (a failing verdict fails the job loudly with evidence; a blue/green swap is future work), and the runner being `www-data`: **nothing here needs sudo** and nothing is installed by hand; the hourly `esb-log-retention` timer comes from the monorepo.
 
@@ -383,7 +397,14 @@ One incident, 2026-10-24: a HyperCalendarBot deploy overlapped an ExpenseSyncBot
 
 ---
 
-## Stage QA (per pull request)
+## Stage QA through shared Rig
+
+The active stage path is documented in [isolated staging](docs/stage-isolation.md). Hosted CI builds the image; the trusted Rig controller deploys it with a stage-only token and the root receiver runs the existing dedicated-chat QA. Shipping requires its exact-PR receipt.
+
+### Legacy stage QA reference
+
+The following describes the retired self-hosted pipeline and its retained helper contracts. It is kept for diagnosis and migration history, not for installation or re-enabling a stage runner.
+
 
 Every same-repository PR gets a QA run that drives the stage bot, [@ExpenseSyncStageBot](https://t.me/ExpenseSyncStageBot), with real Telegram messages through qa-cli, and the result is the commit status `stage-qa` on the head SHA (ticket [#214](https://github.com/alex-mextner/ExpenseSyncBot/issues/214); HyperCalendarBot has the same check, [HCB #840](https://github.com/alex-mextner/HyperCalendarBot/issues/840), and shares the browser host, its Telegram session and its lock). `gh ship` (`.claude/scripts/pr-ship.sh`) refuses to merge unless `stage-qa` is green for the exact head; after the merge `deploy.yml` deploys as before. Nothing of the QA sits inside the production deploy. There is no Telethon session and no 2FA: the QA account is the Telegram Web login qa-cli holds on the browser host (`qa telegram status`). The `qa` job runs on the odroid (production host, where the stage slot is); the browser runs on the server 65.21.40.51 because the odroid has no memory to spare for it (see "Why the browser runs on the server").
 

@@ -84,3 +84,39 @@ lint_checks:
     exempt_extensions: [json]
   ci:
     rig_source: git+https://git.hyperide.ai/ultrabricks/rig-cli@a71eb0a52e206aa2ee6bf824acfb7b8285c50ac9
+
+# PR application bytes run only through the installed, bounded stage receiver.
+bot_stage:
+  enabled: true
+  checks:
+  - bun run type-check
+  - bun run lint
+  - bun run test
+  dockerfile: .rig/stage.Dockerfile
+  submodules: true
+  policy:
+    id: expense
+    repository: alex-mextner/ExpenseSyncBot
+    image: ghcr.io/alex-mextner/expensesyncbot-stage
+    telegram_username: ExpenseSyncStageBot
+    architecture: amd64
+    qa: true
+    env_allowlist:
+    - BOT_TOKEN
+    required_env:
+    - BOT_TOKEN
+    defaults:
+      NODE_ENV: production
+      BOT_USERNAME: ExpenseSyncStageBot
+      RIG_STAGE_LIMITED: 'true'
+      DATABASE_PATH: /app/data/stage.db
+      HOME: /tmp
+      XDG_CACHE_HOME: /tmp/cache
+    network_hosts:
+    - api.telegram.org
+    - open.er-api.com
+    memory_mb: 384
+    cpus: 0.5
+    pids: 128
+    ttl_seconds: 1800
+    redis: false

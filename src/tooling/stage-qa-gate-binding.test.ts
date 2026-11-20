@@ -592,42 +592,22 @@ describe('the log reader', () => {
   });
 });
 
-describe('the workflow the gate reads', () => {
-  // The log binding is only as good as the workflow it reads: pin what it relies on.
-  const text = readFileSync(join(REPO, '.github/workflows/stage-qa.yml'), 'utf8');
-  const qaJob = text.split('\n  qa:\n')[1]?.split('\n  # Hosted: the only job')[0] ?? '';
-  const reportJobText = text.split('\n  report:\n')[1] ?? '';
+describe('the active ship gate uses the shared root receipt authority', () => {
+  const ship = readFileSync(join(REPO, '.claude/scripts/pr-ship.sh'), 'utf8');
 
-  function stepsOf(job: string): string {
-    return job.split('\n    steps:\n')[1] ?? '';
-  }
-
-  function envNames(steps: string): string[] {
-    const env = steps.split('        env:\n')[1]?.split('        run:')[0] ?? '';
-    return [...env.matchAll(/^ {10}([A-Z_]+): /gm)].map((match) => match[1] ?? '');
-  }
-
-  test('the QA job has one step, uses no action, and its only input is the head SHA', () => {
-    const steps = stepsOf(qaJob);
-    expect([...steps.matchAll(/^ {6}- /gm)].length).toBe(1);
-    expect(qaJob).not.toMatch(/^\s*(- )?uses:/m);
-    expect(steps).toContain(`- name: ${QA_STEP}`);
-    expect(envNames(steps)).toEqual(['HEAD_SHA']);
-    expect(steps).toContain(`HEAD_SHA: \${{ github.event.workflow_run.head_sha }}`);
+  test('the installed Rig gate gets the exact repository and PR identity', () => {
+    expect(ship).toContain('rig bot-stage gate --repository "$name" --pr "$pr"');
   });
 
-  test('the report job has one step and declares each input of the verdict exactly once', () => {
-    const steps = stepsOf(reportJobText);
-    expect([...steps.matchAll(/^ {6}- /gm)].length).toBe(1);
-    expect(steps).toContain(`- name: ${REPORT_STEP}`);
-    const declared = envNames(steps);
-    for (const name of VERDICT_INPUTS) {
-      expect(declared.filter((candidate) => candidate === name).length).toBe(1);
-    }
+  test('a PR cannot choose a receiver path or provide its own gate implementation', () => {
+    expect(ship).not.toContain('stage-qa-gate.py');
+    expect(ship).not.toContain('--target');
+    expect(ship).not.toContain('--catalog');
   });
 
-  test('the jobs are named as the gate looks them up', () => {
-    expect(qaJob).toContain('name: Stage QA run');
-    expect(reportJobText).toContain('name: Post stage-qa');
+  test('the artifact workflow cannot issue a functional QA status', () => {
+    const workflow = readFileSync(join(REPO, '.github/workflows/rig-stage-build.yml'), 'utf8');
+    expect(workflow).not.toContain('statuses: write');
+    expect(workflow).not.toContain('stage-qa-driver.py');
   });
 });
