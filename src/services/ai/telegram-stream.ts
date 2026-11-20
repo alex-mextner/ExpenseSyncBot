@@ -180,6 +180,7 @@ export class TelegramStreamWriter {
   constructor(
     private bot: Bot,
     private chatId: number,
+    private readonly holdAnswer = false,
   ) {
     // Send placeholder; sendOrEdit will edit it in-place instead of creating a new message,
     // which prevents double-message race when the API call resolves after streaming begins.
@@ -262,7 +263,7 @@ export class TelegramStreamWriter {
   private async flushNow(): Promise<void> {
     try {
       // Display: work log (if any tool started) on top, then the streamed text with a typing mark
-      const text = processThinkTags(this.fullText);
+      const text = this.holdAnswer ? '' : processThinkTags(this.fullText);
       const log = this.workLogFor(text.length);
       const bodyLimit = log
         ? MAX_MESSAGE_LENGTH - WORK_LOG_GAP.length - log.length
@@ -270,7 +271,7 @@ export class TelegramStreamWriter {
       let body = this.truncateForTelegram(text, bodyLimit) || '⏳';
       // Append "..." to indicate the AI is still writing.
       // Skip if truncateForTelegram already added "..." (truncation) or if text is empty (placeholder).
-      if (this.fullText && !/\.{3}(<\/[a-z]+>)*$/i.test(body)) {
+      if (text && !/\.{3}(<\/[a-z]+>)*$/i.test(body)) {
         body += '...';
       }
 
@@ -339,7 +340,13 @@ export class TelegramStreamWriter {
    * blank answer, or the marker next to other text, is then a failed answer, not a choice.
    * Otherwise the user sees NO_ANSWER_MESSAGE, never a message made only of tool status lines.
    */
-  async finalize({ allowSilence = false }: { allowSilence?: boolean } = {}): Promise<void> {
+  async finalize({
+    allowSilence = false,
+    ensureDelivery = false,
+  }: {
+    allowSilence?: boolean;
+    ensureDelivery?: boolean;
+  } = {}): Promise<void> {
     this.stopTyping();
     this.toolLabel = null;
     // A streaming edit still in flight would land over the final message
@@ -358,6 +365,7 @@ export class TelegramStreamWriter {
     }
     // Save clean text for chat history before adding UI chrome
     this.historyText = response;
+    if (this.holdAnswer && !ensureDelivery) return;
 
     const answer = response.replace(/\n{3,}/g, '\n\n').trim();
     const log = this.workLogFor(answer.length);
@@ -373,7 +381,40 @@ export class TelegramStreamWriter {
     // No cut by HTML length: the chunk is already within the limit, and Telegram counts the
     // parsed text — escaping `&` as `&amp;` must not cost the answer its tail.
     const firstHtml = this.truncateForTelegram(first, Number.POSITIVE_INFINITY);
-    await this.sendOrEdit(log ? `${log}${WORK_LOG_GAP}${firstHtml}` : firstHtml);
+    const finalMessage = log ? `${log}${WORK_LOG_GAP}${firstHtml}` : firstHtml;
+    await this.sendOrEdit(finalMessage);
+    if (ensureDelivery && this.lastSentText !== finalMessage) {
+      // A held answer has never been visible. A terminal edit failure needs one fresh send;
+      // propagate its failure so callers cannot record an undelivered receipt as answered.
+      const previous = this.sentMessageId;
+      this.sentMessageId = null;
+      try {
+        await this.deliverHtml(finalMessage);
+        this.markSent(finalMessage);
+      } catch (err) {
+        await this.handleSendError(err, finalMessage);
+        if (this.lastSentText !== finalMessage) {
+          this.sentMessageId = previous;
+          throw err;
+        }
+      }
+      if (previous && previous !== this.sentMessageId) {
+        await this.bot.api
+          .deleteMessage({ chat_id: this.chatId, message_id: previous })
+          .catch(() => {});
+      }
+    }
+  }
+
+  /** Publish only after the caller has checked the complete candidate against tool evidence. */
+  async publish(): Promise<void> {
+    await this.finalize({ ensureDelivery: true });
+  }
+
+  /** A separate best-effort notice; acknowledged answer chunks stay untouched. */
+  async reportPartialDelivery(message: string): Promise<void> {
+    this.stopTyping();
+    await this.sendFailure({ chat_id: this.chatId, text: message });
   }
 
   /**
@@ -451,15 +492,19 @@ export class TelegramStreamWriter {
    * Send the answer parts that did not fit into the first message (see finalize()).
    */
   async sendRemainingChunks(): Promise<void> {
-    for (const chunk of this.remainingChunks) {
+    while (this.remainingChunks.length > 0) {
+      const chunk = this.remainingChunks[0];
+      if (chunk === undefined) return;
       try {
         await this.bot.api.sendMessage({
           chat_id: this.chatId,
           text: chunk,
           parse_mode: 'HTML',
         });
+        this.remainingChunks.shift();
       } catch (err) {
         logger.error({ err }, '[STREAM] Failed to send chunk');
+        throw err;
       }
     }
   }
