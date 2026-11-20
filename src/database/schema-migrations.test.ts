@@ -71,6 +71,78 @@ describe('fresh database', () => {
   });
 });
 
+describe('chat message provenance migration', () => {
+  test('resumes after the column was added but its migration ledger entry was not recorded', () => {
+    const db = freshDb();
+    try {
+      const groupId = Number(
+        db.query('INSERT INTO groups (telegram_group_id) VALUES (?)').run(-71060).lastInsertRowid,
+      );
+      const userId = Number(
+        db.query('INSERT INTO users (telegram_id) VALUES (?)').run(71060).lastInsertRowid,
+      );
+      db.query(
+        'INSERT INTO chat_messages (group_id, user_id, role, content, user_content) VALUES (?, ?, ?, ?, ?)',
+      ).run(groupId, userId, 'user', 'Sender: 100 RSD Coffee', '100 RSD Coffee');
+      const before = schemaObjects(db);
+      forgetMigration(db, '060_chat_message_user_content');
+
+      expect(() => runMigrations(db)).not.toThrow();
+
+      expect(schemaObjects(db)).toEqual(before);
+      expect(
+        db
+          .query<{ content: string; user_content: string }, []>(
+            'SELECT content, user_content FROM chat_messages',
+          )
+          .all(),
+      ).toEqual([{ content: 'Sender: 100 RSD Coffee', user_content: '100 RSD Coffee' }]);
+      expect(ledgerNames(db).filter((name) => name === '060_chat_message_user_content')).toEqual([
+        '060_chat_message_user_content',
+      ]);
+      runMigrations(db);
+      expect(schemaObjects(db)).toEqual(before);
+    } finally {
+      db.close();
+    }
+  });
+
+  test('an upgrade preserves legacy display text and leaves its raw authority unknown', () => {
+    const db = freshDb();
+    try {
+      // Recreate the exact pre-060 column/ledger state before applying the normal runner.
+      db.exec('ALTER TABLE chat_messages DROP COLUMN user_content');
+      forgetMigration(db, '060_chat_message_user_content');
+      const groupId = Number(
+        db.query('INSERT INTO groups (telegram_group_id) VALUES (?)').run(-2001).lastInsertRowid,
+      );
+      const userId = Number(
+        db.query('INSERT INTO users (telegram_id) VALUES (?)').run(42).lastInsertRowid,
+      );
+      const display = 'Team: Max 2000: кофе\n<чай & вода>';
+      const messageId = Number(
+        db
+          .query('INSERT INTO chat_messages (group_id, user_id, role, content) VALUES (?, ?, ?, ?)')
+          .run(groupId, userId, 'user', display).lastInsertRowid,
+      );
+
+      runMigrations(db);
+      const read = () =>
+        db
+          .query<{ content: string; user_content: string | null }, [number]>(
+            'SELECT content, user_content FROM chat_messages WHERE id = ?',
+          )
+          .get(messageId);
+      expect(read()).toEqual({ content: display, user_content: null });
+      expect(ledgerNames(db).at(-1)).toBe('060_chat_message_user_content');
+      runMigrations(db);
+      expect(read()).toEqual({ content: display, user_content: null });
+    } finally {
+      db.close();
+    }
+  });
+});
+
 describe('data-rewriting migrations', () => {
   let db: Database;
   let groupId: number;

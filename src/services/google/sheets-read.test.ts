@@ -228,3 +228,27 @@ describe('readExpensesFromSheet', () => {
     expect(result.eurMismatches).toEqual([]);
   });
 });
+
+for (const fixture of [
+  { name: 'currency amount', cells: ['0', 'Infinity', '0.9'] },
+  { name: 'EUR fallback', cells: ['Infinity', '', ''] },
+  { name: 'stored exchange rate', cells: ['0', '10', 'Infinity'] },
+  { name: 'overflowing conversion', cells: ['0', '1e308', '1e308'] },
+]) {
+  test(`rejects a non-finite ${fixture.name} before returning a partial expense snapshot`, async () => {
+    mockValuesGet.mockResolvedValueOnce({
+      data: {
+        values: [
+          ['Дата', 'Категория', 'Комментарий', 'EUR (calc)', 'USD ($)', 'Rate (→EUR)'],
+          ['2026-04-10', 'Food', 'valid earlier row', '9', '10', '0.9'],
+          ['2026-04-11', 'Coffee', 'invalid numeric row', ...fixture.cells],
+        ],
+      },
+    });
+
+    await expect(readExpensesFromSheet(TEST_CONN, TEST_SPREADSHEET)).rejects.toThrow(/Non-finite/);
+    expect(mockValuesGet).toHaveBeenCalledTimes(1);
+    expect(logMock.error).not.toHaveBeenCalled();
+    expect(logMock.warn).not.toHaveBeenCalled();
+  });
+}
