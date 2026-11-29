@@ -371,28 +371,31 @@ export async function handleBankEditCallback(
     return;
   }
 
-  const tx = database.bankTransactions.findById(txId, group.id);
-  if (!tx) {
-    await ctx.answerCallbackQuery({ text: 'Транзакция не найдена' });
-    return;
-  }
+  // Take write ownership before reading so sync cannot promote the row during the claim.
+  const tx = database
+    .getDb()
+    .transaction((): BankTransaction | null | false | 'edit' | 'user' => {
+      const current = database.bankTransactions.findById(txId, group.id);
+      if (!current) return null;
+      if (current.status !== 'pending') return false;
+      if (!ctx.from) return 'user';
 
-  if (!ctx.from) {
+      const pending = database.bankTransactions.findPendingByConnectionId(current.connection_id);
+      if (pending.some((other) => other.id !== txId && other.edit_in_progress === 1)) return 'edit';
+      database.bankTransactions.setEditInProgress(txId, true);
+      return current;
+    })
+    .immediate();
+
+  if (tx === 'user') {
     await ctx.answerCallbackQuery({ text: 'Пользователь не найден' });
     return;
   }
-
-  // Check if another edit is in progress
-  const pendingTxs = database.bankTransactions.findPendingByConnectionId(tx.connection_id);
-  const otherEdit = pendingTxs.find((t) => t.id !== txId && t.edit_in_progress === 1);
-  if (otherEdit) {
-    await ctx.answerCallbackQuery({
-      text: 'Сначала заверши текущее исправление',
-    });
+  if (tx === null || tx === false || tx === 'edit') {
+    await ctx.answerCallbackQuery({ text: claimFailureText(tx) });
     return;
   }
 
-  database.bankTransactions.setEditInProgress(txId, true);
   await ctx.answerCallbackQuery();
 
   const promptMsg = await sendMessage(

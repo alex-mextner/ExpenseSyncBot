@@ -157,14 +157,18 @@ async function connectBankWithoutCredentials(
   const threadId =
     (ctx.update?.callback_query?.message as { message_thread_id?: number } | undefined)
       ?.message_thread_id ?? null;
-  const panelMsgId = await showConnectingPanelInPlace(bot, chatId, ctx.message?.id, plugin.name);
+  const connectingMessageId = await showConnectingPanelInPlace(
+    bot,
+    chatId,
+    ctx.message?.id,
+    plugin.name,
+  );
 
   database.bankConnections.update(conn.id, {
-    panel_message_id: panelMsgId,
     panel_message_thread_id: threadId,
   });
 
-  activateNewConnection(conn.id).catch((err) =>
+  activateNewConnection(conn.id, connectingMessageId).catch((err) =>
     logger.error({ err, connectionId: conn.id }, 'Background activation failed'),
   );
 }
@@ -262,36 +266,24 @@ export async function handleBankWizardStartCallback(
 /** Wipe credentials and put an existing connection back into the setup state. */
 function resetConnectionForReconnect(conn: BankConnection): void {
   wizardPromptMessages.delete(conn.id);
-  database.bankCredentials.deleteByConnectionId(conn.id);
   database.bankConnections.update(conn.id, {
     status: 'setup',
     consecutive_failures: 0,
     last_error: null,
   });
+  database.bankCredentials.deleteByConnectionId(conn.id);
 }
 
-/** Reconnect a bank that needs no credentials: re-activate and refresh its existing panel. */
+/** Reconnect a bank that needs no credentials with a fresh setup message. */
 async function reconnectBankWithoutCredentials(
-  bot: BotInstance,
   conn: BankConnection,
   plugin: BankPlugin,
-  chatId: number,
 ): Promise<void> {
   storeDefaultCredentials(conn.id, plugin);
   database.bankConnections.update(conn.id, { status: 'active' });
 
-  // Edit the existing panel to "connecting" state — sync-service will update it on completion.
-  if (conn.panel_message_id) {
-    await bot.api
-      .editMessageText({
-        chat_id: chatId,
-        message_id: conn.panel_message_id,
-        text: buildConnectingText(plugin.name),
-      })
-      .catch(() => {});
-  }
-
-  activateNewConnection(conn.id).catch((err) =>
+  const sent = await sendMessage(buildConnectingText(plugin.name));
+  activateNewConnection(conn.id, sent?.message_id ?? null).catch((err) =>
     logger.error({ err, connectionId: conn.id }, 'Background reconnect failed'),
   );
 }
@@ -302,7 +294,6 @@ async function reconnectBankWithoutCredentials(
  */
 export async function handleBankReconnectCallback(
   ctx: Ctx['CallbackQuery'],
-  bot: BotInstance,
   connId: number,
   chatId: number,
 ): Promise<void> {
@@ -331,7 +322,7 @@ export async function handleBankReconnectCallback(
   resetConnectionForReconnect(conn);
 
   if (plugin.fields.length === 0) {
-    await reconnectBankWithoutCredentials(bot, conn, plugin, chatId);
+    await reconnectBankWithoutCredentials(conn, plugin);
     return;
   }
 

@@ -156,7 +156,10 @@ export const BANK_ROUTES: ReadonlyArray<readonly [string, RouteHandler]> = [
       ({ ctx, bot, chatId }, bankKey) => handleBankSetupCallback(ctx, bot, bankKey, chatId),
     ),
   ],
-  ['bank_reconnect', connectionRoute(handleBankReconnectCallback)],
+  [
+    'bank_reconnect',
+    idRoute(({ ctx, chatId }, id) => handleBankReconnectCallback(ctx, id, chatId)),
+  ],
   [
     'bank_wizard_start',
     keyRoute(

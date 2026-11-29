@@ -4,6 +4,7 @@
 import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import type { Transaction as ZenPluginsTransaction } from './zenmoney-types';
 
 export interface ZenAccount {
   id: string;
@@ -33,7 +34,7 @@ export interface ZenTransaction {
 
 export type ScrapeResult = {
   accounts: ZenAccount[];
-  transactions: ZenTransaction[];
+  transactions: (ZenTransaction | ZenPluginsTransaction)[];
 };
 
 export type ScrapeFunction = (args: {

@@ -287,9 +287,9 @@ const bankCardsSetting: ToggleSettingDef = {
   key: 'bank_cards_enabled',
   kind: 'toggle',
   emoji: '🔔',
-  labelRu: 'Карточки банковских транзакций',
+  labelRu: 'Карточки банковских расходов',
   aiValueHint: 'on / off (also accepts 1/0, true/false, вкл/выкл)',
-  formatValue: (group) => (group.bank_cards_enabled ? 'вкл' : 'выкл (только баланс)'),
+  formatValue: (group) => (group.bank_cards_enabled ? 'вкл' : 'выкл (переводы учитываются)'),
   current: (group) => (group.bank_cards_enabled ? 1 : 0),
   parse: (raw) => parseToggle(raw),
   apply(group, value) {

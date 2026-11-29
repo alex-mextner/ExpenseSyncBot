@@ -85,8 +85,12 @@ const mockSendMessage = mock(
 );
 
 const spies: { mockRestore: () => void }[] = [];
-const activateNewConnectionMock = mock((_id: number) => Promise.resolve());
-const triggerManualSyncMock = mock((_id: number) => Promise.resolve());
+const activateNewConnectionMock = mock((_id: number, _messageId: number | null) =>
+  Promise.resolve(),
+);
+const triggerManualSyncMock = mock((_id: number) =>
+  Promise.resolve<BankConnection | 'busy' | null>(null),
+);
 
 beforeAll(() => {
   spies.push(
@@ -313,7 +317,7 @@ afterEach(() => {
   mockBankAccounts.findByConnectionId.mockImplementation(() => []);
   mockBankConnections.create.mockImplementation(() => makeConnection());
   activateNewConnectionMock.mockImplementation(() => Promise.resolve());
-  triggerManualSyncMock.mockImplementation(() => Promise.resolve());
+  triggerManualSyncMock.mockImplementation(() => Promise.resolve(null));
   mockGroups.findByTelegramGroupId.mockImplementation(() => group);
 });
 
@@ -322,9 +326,7 @@ afterEach(() => {
 describe('/bank in clean state', () => {
   test('no connections → shows letter navigation keyboard', async () => {
     mockBankConnections.findAllByGroupId.mockImplementation(() => []);
-    const bot = makeBot();
-
-    await handleBankCommand(makeCommandCtx() as never, group, bot as never);
+    await handleBankCommand(makeCommandCtx() as never, group);
 
     expect(mockSendMessage).toHaveBeenCalledTimes(1);
     const [text, opts] = mockSendMessage.mock.calls[0] ?? [];
@@ -338,7 +340,7 @@ describe('/bank in clean state', () => {
 
   test('deleteStaleSetup is called at entry', async () => {
     mockBankConnections.deleteStaleSetup.mockImplementation(() => [55, 56]);
-    await handleBankCommand(makeCommandCtx() as never, group, makeBot() as never);
+    await handleBankCommand(makeCommandCtx() as never, group);
     expect(mockBankConnections.deleteStaleSetup).toHaveBeenCalledWith(group.id);
   });
 });
@@ -346,19 +348,24 @@ describe('/bank in clean state', () => {
 // ═══ /bank when already connected ════════════════════════════════════════════
 
 describe('/bank when already connected', () => {
-  test('single connection → shows individual status panel', async () => {
-    const conn = makeConnection({ status: 'active', last_sync_at: '2026-04-19T00:00:00Z' });
+  test('single connection → publishes the status and leaves the earlier panel intact', async () => {
+    const conn = makeConnection({
+      status: 'active',
+      last_sync_at: '2026-04-19T00:00:00Z',
+      panel_message_id: 5000,
+    });
     mockBankConnections.findAllByGroupId.mockImplementation(() => [conn]);
-    mockBankAccounts.findByConnectionId.mockImplementation(() => [makeAccount()]);
-
-    await handleBankCommand(makeCommandCtx() as never, group, makeBot() as never);
+    await handleBankCommand(makeCommandCtx() as never, group);
 
     expect(mockSendMessage).toHaveBeenCalledTimes(1);
-    const [text] = mockSendMessage.mock.calls[0] ?? [];
-    expect(text).toContain('STATUS:TBC (GE):active');
+    expect(mockSendMessage.mock.calls[0]?.[0]).toContain('STATUS:TBC (GE):active');
+    expect(senderModule.deleteMessage).not.toHaveBeenCalled();
+    expect(senderModule.editMessageText).not.toHaveBeenCalled();
+    expect(mockBankConnections.update).not.toHaveBeenCalled();
+    expect(logMock.error).not.toHaveBeenCalled();
   });
 
-  test('multiple connections → shows combined panel and records summary msg id', async () => {
+  test('multiple connections → publishes a single combined status', async () => {
     const c1 = makeConnection({ id: 101, status: 'active', last_sync_at: '2026-04-19T00:00:00Z' });
     const c2 = makeConnection({
       id: 102,
@@ -376,26 +383,16 @@ describe('/bank when already connected', () => {
       return Promise.resolve({ message_id: 12345 } as TelegramMessage);
     });
 
-    await handleBankCommand(makeCommandCtx() as never, group, makeBot() as never);
+    await handleBankCommand(makeCommandCtx() as never, group);
 
     expect(mockSendMessage).toHaveBeenCalledTimes(1);
     expect(mockSendMessage.mock.calls[0]?.[0]).toContain('COMBINED:2:');
-    // All connection rows get the same summary message id
-    expect(mockBankConnections.update).toHaveBeenCalledWith(
-      c1.id,
-      expect.objectContaining({ panel_message_id: 12345 }),
-    );
-    expect(mockBankConnections.update).toHaveBeenCalledWith(
-      c2.id,
-      expect.objectContaining({ panel_message_id: 12345 }),
-    );
-    expect(mockGroups.update).toHaveBeenCalledWith(
-      group.telegram_group_id,
-      expect.objectContaining({ bank_panel_summary_message_id: 12345 }),
-    );
+    expect(mockBankConnections.update).not.toHaveBeenCalled();
+    expect(mockGroups.update).not.toHaveBeenCalled();
+    expect(logMock.error).not.toHaveBeenCalled();
   });
 
-  test('multi-bank: deletes stale individual panels before resending', async () => {
+  test('multi-bank: leaves earlier individual and combined panels in the chat', async () => {
     const c1 = makeConnection({
       id: 101,
       panel_message_id: 5000,
@@ -409,51 +406,37 @@ describe('/bank when already connected', () => {
       last_sync_at: 'x',
     });
     mockBankConnections.findAllByGroupId.mockImplementation(() => [c1, c2]);
-    const bot = makeBot();
 
-    await handleBankCommand(makeCommandCtx() as never, group, bot as never);
+    await handleBankCommand(makeCommandCtx() as never, {
+      ...group,
+      bank_panel_summary_message_id: 5002,
+    });
 
-    expect(bot.api.deleteMessage).toHaveBeenCalledWith({
-      chat_id: group.telegram_group_id,
-      message_id: 5000,
-    });
-    expect(bot.api.deleteMessage).toHaveBeenCalledWith({
-      chat_id: group.telegram_group_id,
-      message_id: 5001,
-    });
+    expect(mockSendMessage).toHaveBeenCalledTimes(1);
+    expect(senderModule.deleteMessage).not.toHaveBeenCalled();
+    expect(senderModule.editMessageText).not.toHaveBeenCalled();
+    expect(logMock.error).not.toHaveBeenCalled();
   });
 
   test('/bank tbc argument with existing active connection → shows expanded panel', async () => {
     const conn = makeConnection({ status: 'active', last_sync_at: '2026-04-19T00:00:00Z' });
     mockBankConnections.findByGroupAndBank.mockImplementation(() => conn);
 
-    await handleBankCommand(
-      makeCommandCtx({ text: '/bank tbc-ge' }) as never,
-      group,
-      makeBot() as never,
-    );
+    await handleBankCommand(makeCommandCtx({ text: '/bank tbc-ge' }) as never, group);
 
     expect(mockSendMessage).toHaveBeenCalledTimes(1);
     expect(mockSendMessage.mock.calls[0]?.[0]).toContain('STATUS:TBC (GE)');
   });
 
   test('/bank unknown-bank → error message, no DB writes', async () => {
-    await handleBankCommand(
-      makeCommandCtx({ text: '/bank zzzunknown' }) as never,
-      group,
-      makeBot() as never,
-    );
+    await handleBankCommand(makeCommandCtx({ text: '/bank zzzunknown' }) as never, group);
     expect(mockSendMessage.mock.calls[0]?.[0]).toContain('не найден');
     expect(mockBankConnections.create).not.toHaveBeenCalled();
   });
 
   test('/bank отмена with no setup → informs user', async () => {
     mockBankConnections.findSetupByGroupId.mockImplementation(() => null);
-    await handleBankCommand(
-      makeCommandCtx({ text: '/bank отмена' }) as never,
-      group,
-      makeBot() as never,
-    );
+    await handleBankCommand(makeCommandCtx({ text: '/bank отмена' }) as never, group);
     expect(mockSendMessage.mock.calls[0]?.[0]).toContain('Нет активного подключения');
   });
 
@@ -461,11 +444,7 @@ describe('/bank when already connected', () => {
     const setup = makeConnection({ status: 'setup' });
     mockBankConnections.findSetupByGroupId.mockImplementation(() => setup);
 
-    await handleBankCommand(
-      makeCommandCtx({ text: '/bank отмена' }) as never,
-      group,
-      makeBot() as never,
-    );
+    await handleBankCommand(makeCommandCtx({ text: '/bank отмена' }) as never, group);
 
     expect(mockBankConnections.deleteById).toHaveBeenCalledWith(setup.id);
     expect(mockSendMessage.mock.calls[0]?.[0]).toContain('отменено');
@@ -567,7 +546,7 @@ describe('bank setup/wizard callbacks', () => {
       newConn.id,
       expect.objectContaining({ status: 'active' }),
     );
-    expect(activateNewConnectionMock).toHaveBeenCalledWith(newConn.id);
+    expect(activateNewConnectionMock).toHaveBeenCalledWith(newConn.id, ctx.message.id);
   });
 });
 
@@ -641,7 +620,7 @@ describe('handleWizardInput — credential entry flow', () => {
       setup.id,
       expect.objectContaining({ status: 'active' }),
     );
-    expect(activateNewConnectionMock).toHaveBeenCalledWith(setup.id);
+    expect(activateNewConnectionMock).toHaveBeenCalledWith(setup.id, 8002);
     // Logged success
     expect(logMock.info).toHaveBeenCalled();
   });
@@ -825,6 +804,20 @@ describe('settings + sync + reconnect', () => {
     expect(triggerManualSyncMock).toHaveBeenCalledWith(conn.id);
   });
 
+  test('handleBankSyncCallback publishes one fresh status after sync', async () => {
+    const conn = makeConnection({ status: 'active', panel_message_id: 5000 });
+    const fresh = { ...conn, last_sync_at: '2026-04-19T00:00:00Z' };
+    mockBankConnections.findById.mockImplementation(() => conn);
+    triggerManualSyncMock.mockResolvedValue(fresh);
+
+    await handleBankSyncCallback(makeCallbackCtx() as never, conn.id, -100);
+
+    expect(mockSendMessage).toHaveBeenCalledTimes(1);
+    expect(panelBuilderModule.buildBankStatusText).toHaveBeenLastCalledWith(fresh);
+    expect(senderModule.editMessageText).not.toHaveBeenCalled();
+    expect(logMock.error).not.toHaveBeenCalled();
+  });
+
   test('handleBankSyncCallback: inactive bank → rejected, no sync call', async () => {
     const conn = makeConnection({ id: 803, status: 'setup' });
     mockBankConnections.findById.mockImplementation(() => conn);
@@ -836,6 +829,35 @@ describe('settings + sync + reconnect', () => {
     expect(ctx.answerCallbackQuery).toHaveBeenCalledWith(
       expect.objectContaining({ text: expect.stringContaining('не активен') }),
     );
+  });
+
+  test('handleBankSyncCallback explains when the bank is already syncing', async () => {
+    const conn = makeConnection({ id: 901, status: 'active' });
+    mockBankConnections.findById.mockImplementation(() => conn);
+    triggerManualSyncMock.mockResolvedValueOnce('busy');
+    const ctx = makeCallbackCtx();
+
+    await handleBankSyncCallback(ctx as never, conn.id, -100);
+    await new Promise<void>((resolve) => setImmediate(resolve));
+
+    expect(ctx.answerCallbackQuery).toHaveBeenCalledWith({ text: '🔄 Синхронизация…' });
+    expect(mockSendMessage).toHaveBeenCalledTimes(1);
+    expect(mockSendMessage.mock.calls[0]?.[0]).toContain('уже синхронизируется');
+    expect(logMock.error).not.toHaveBeenCalled();
+  });
+
+  test('handleBankSyncAllCallback gives one notice if both banks are already syncing', async () => {
+    const first = makeConnection({ id: 901, status: 'active', last_sync_at: 'x' });
+    const second = makeConnection({ id: 902, status: 'active', last_sync_at: 'x' });
+    mockBankConnections.findAllByGroupId.mockImplementation(() => [first, second]);
+    triggerManualSyncMock.mockResolvedValueOnce('busy').mockResolvedValueOnce('busy');
+
+    await handleBankSyncAllCallback(makeCallbackCtx() as never, -100);
+    await new Promise<void>((resolve) => setImmediate(resolve));
+
+    expect(mockSendMessage).toHaveBeenCalledTimes(1);
+    expect(mockSendMessage.mock.calls[0]?.[0]).toContain('Синхронизация уже идёт');
+    expect(logMock.error).not.toHaveBeenCalled();
   });
 
   test('handleBankSyncAllCallback: syncs only healthy active banks', async () => {
@@ -854,6 +876,31 @@ describe('settings + sync + reconnect', () => {
 
     expect(triggerManualSyncMock).toHaveBeenCalledTimes(1);
     expect(triggerManualSyncMock).toHaveBeenCalledWith(ok.id);
+  });
+
+  test('handleBankSyncAllCallback publishes one combined status when both banks finish', async () => {
+    const first = makeConnection({ id: 901, status: 'active', last_sync_at: 'x' });
+    const second = makeConnection({ id: 902, status: 'active', last_sync_at: 'x' });
+    const connections = [first, second];
+    mockBankConnections.findAllByGroupId.mockImplementation(() => connections);
+
+    let finishSecond: (conn: BankConnection) => void = () => {};
+    const secondSync = new Promise<BankConnection>((resolve) => {
+      finishSecond = resolve;
+    });
+    triggerManualSyncMock.mockResolvedValueOnce(first).mockReturnValueOnce(secondSync);
+
+    await handleBankSyncAllCallback(makeCallbackCtx() as never, -100);
+    expect(mockSendMessage).not.toHaveBeenCalled();
+
+    finishSecond(second);
+    await new Promise<void>((resolve) => setImmediate(resolve));
+
+    expect(triggerManualSyncMock).toHaveBeenCalledTimes(2);
+    expect(mockSendMessage).toHaveBeenCalledTimes(1);
+    expect(mockSendMessage.mock.calls[0]?.[0]).toContain('COMBINED:2:');
+    expect(senderModule.editMessageText).not.toHaveBeenCalled();
+    expect(logMock.error).not.toHaveBeenCalled();
   });
 
   test('handleBankSyncAllCallback: no syncable → rejects', async () => {
@@ -875,9 +922,7 @@ describe('settings + sync + reconnect', () => {
     });
     mockBankConnections.findById.mockImplementation(() => conn);
     const ctx = makeCallbackCtx();
-    const bot = makeBot();
-
-    await handleBankReconnectCallback(ctx as never, bot as never, conn.id, -100);
+    await handleBankReconnectCallback(ctx as never, conn.id, -100);
 
     expect(mockBankCredentials.deleteByConnectionId).toHaveBeenCalledWith(conn.id);
     expect(mockBankConnections.update).toHaveBeenCalledWith(
@@ -888,12 +933,28 @@ describe('settings + sync + reconnect', () => {
     expect(mockSendMessage.mock.calls[0]?.[0]).toContain('Логин');
   });
 
+  test('handleBankReconnectCallback: no-field bank gets a fresh connecting message', async () => {
+    const conn = makeConnection({
+      bank_name: 'trivial',
+      status: 'active',
+      panel_message_id: 5000,
+    });
+    mockBankConnections.findById.mockImplementation(() => conn);
+
+    await handleBankReconnectCallback(makeCallbackCtx() as never, conn.id, -100);
+
+    expect(mockSendMessage).toHaveBeenCalledTimes(1);
+    expect(activateNewConnectionMock).toHaveBeenCalledWith(conn.id, 9000);
+    expect(senderModule.editMessageText).not.toHaveBeenCalled();
+    expect(logMock.error).not.toHaveBeenCalled();
+  });
+
   test('handleBankReconnectCallback: unknown bank in registry → rejects', async () => {
     const conn = makeConnection({ id: 1002, bank_name: 'gone-bank' });
     mockBankConnections.findById.mockImplementation(() => conn);
     const ctx = makeCallbackCtx();
 
-    await handleBankReconnectCallback(ctx as never, makeBot() as never, conn.id, -100);
+    await handleBankReconnectCallback(ctx as never, conn.id, -100);
 
     expect(ctx.answerCallbackQuery).toHaveBeenCalledWith(
       expect.objectContaining({ text: expect.stringContaining('не найден') }),

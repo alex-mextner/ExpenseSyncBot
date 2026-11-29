@@ -4,6 +4,7 @@ import { afterEach, describe, expect, mock, test } from 'bun:test';
 import type { BankAccount, BankTransaction } from '../../database/types';
 import { makeBankTransaction } from '../../test-utils/fixtures';
 import { mockDatabase } from '../../test-utils/mocks/database';
+import { sanitizeHtmlForTelegram } from '../../utils/html';
 
 // Mutable mock state — individual tests can override these to inject fixture data.
 const mockAccounts: { findByConnectionId: (id: number) => BankAccount[] } = {
@@ -99,15 +100,26 @@ describe('buildBankStatusText', () => {
     expect(text).not.toContain('session expired');
   });
 
-  test('includes account balances when accounts exist', () => {
+  test('shows each named balance without interpreting the title as Telegram markup', () => {
     mockAccounts.findByConnectionId = () => [
       {
         id: 1,
         connection_id: 1,
         account_id: 'acc1',
-        title: 'Card',
+        title: 'Everyday & Travel',
         balance: 1234.56,
         currency: 'GEL',
+        type: null,
+        is_excluded: 0,
+        updated_at: '',
+      },
+      {
+        id: 2,
+        connection_id: 1,
+        account_id: 'acc2',
+        title: 'Savings <b>USD</b>',
+        balance: 50,
+        currency: 'USD',
         type: null,
         is_excluded: 0,
         updated_at: '',
@@ -116,8 +128,10 @@ describe('buildBankStatusText', () => {
 
     try {
       const conn = { ...baseConn, last_sync_at: new Date().toISOString() };
-      const text = buildBankStatusText(conn);
-      expect(text).toContain('1234.56 GEL');
+      const text = sanitizeHtmlForTelegram(buildBankStatusText(conn));
+      expect(text).toContain('Everyday &amp; Travel — 1234.56 GEL');
+      expect(text).toContain('Savings ‹b›USD‹/b› — 50.00 USD');
+      expect(text).not.toContain('<b>');
     } finally {
       mockAccounts.findByConnectionId = () => [];
     }
@@ -238,7 +252,7 @@ describe('buildBankStatusText — status & balance branches', () => {
     expect(text).toContain('балансы загрузятся после первой синхронизации');
   });
 
-  test('renders multiple accounts joined by comma', () => {
+  test('renders each named account on its own line', () => {
     mockAccounts.findByConnectionId = () => [
       {
         id: 1,
@@ -266,9 +280,7 @@ describe('buildBankStatusText — status & balance branches', () => {
     try {
       const conn = { ...baseConn, last_sync_at: new Date().toISOString() };
       const text = buildBankStatusText(conn);
-      expect(text).toContain('100.00 EUR');
-      expect(text).toContain('250.50 USD');
-      expect(text).toContain(',');
+      expect(text).toContain('Баланс:\n• C1 — 100.00 EUR\n• C2 — 250.50 USD');
     } finally {
       mockAccounts.findByConnectionId = () => [];
     }
@@ -438,8 +450,8 @@ describe('bank cards off hint', () => {
   test('buildBankStatusText appends the hint when the group has cards off', () => {
     mockGroups.findById = () => ({ bank_cards_enabled: 0 });
     const text = buildBankStatusText(baseConn);
-    expect(text).toContain('не синхронизируются');
-    expect(text).toContain('баланс');
+    expect(text).toContain('Карточки расходов выключены');
+    expect(text).toContain('переводах между своими счетами');
     expect(text).toContain('/settings');
   });
 
@@ -448,13 +460,12 @@ describe('bank cards off hint', () => {
     expect(buildBankStatusText(baseConn)).not.toContain('/settings');
   });
 
-  test('cards off: balance-only section hides the "recent operations" list', () => {
+  test('cards off: hides the pending expense list', () => {
     mockGroups.findById = () => ({ bank_cards_enabled: 0 });
     mockTxs.findPendingByConnectionId = () => [
       makeBankTransaction({ amount: 25, currency: 'EUR', merchant: 'Stale', status: 'pending' }),
     ];
     const text = buildBankStatusText(baseConn);
-    // Stale pending rows must not show — they'd contradict the "только баланс" hint.
     expect(text).not.toContain('Последние операции');
     expect(text).toContain('Баланс');
     mockTxs.findPendingByConnectionId = () => [];
@@ -471,9 +482,9 @@ describe('bank cards off hint', () => {
     const c1 = { ...baseConn, id: 1, display_name: 'A' };
     const c2 = { ...baseConn, id: 2, display_name: 'B' };
     const text = buildCombinedBankStatusText([c1, c2], 1234);
-    expect(text).toContain('не синхронизируются');
+    expect(text).toContain('Карточки расходов выключены');
     expect(text.match(/\/settings/g)?.length).toBe(1);
-    expect(text.match(/не синхронизируются/g)?.length).toBe(1);
+    expect(text.match(/Карточки расходов выключены/g)?.length).toBe(1);
   });
 
   test('buildCombinedBankStatusText omits the hint when cards are on', () => {

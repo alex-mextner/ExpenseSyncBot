@@ -58,6 +58,7 @@ export function createZenMoneyShim(
   preferences: Record<string, string>,
   readLineImpl?: (prompt: string) => Promise<string>,
   takePictureImpl?: (format: string) => Promise<Blob>,
+  keepLease?: () => boolean,
 ): ZenMoneyShim {
   const collectedAccounts: unknown[] = [];
   const collectedTransactions: unknown[] = [];
@@ -75,6 +76,14 @@ export function createZenMoneyShim(
     'DELETE FROM bank_plugin_state WHERE connection_id = ?',
   );
 
+  // On the shared bot DB, renewing the lease and mutating state must be atomic.
+  const writeState = keepLease
+    ? db.transaction((write: () => void) => {
+        if (!keepLease()) throw new Error('Bank sync lease lost');
+        write();
+      })
+    : (write: () => void) => write();
+
   return {
     getData(key: string): unknown {
       const row = getState.get(connectionId, key);
@@ -89,13 +98,14 @@ export function createZenMoneyShim(
     setData(key: string, value: unknown): void {
       const serialized = JSON.stringify(value);
       if (serialized === undefined) return; // JSON.stringify(undefined) === undefined — skip
-      upsertState.run(connectionId, key, serialized);
+      writeState(() => upsertState.run(connectionId, key, serialized));
     },
 
     saveData(key?: string, value?: unknown): void {
       if (key !== undefined) {
         const serialized = JSON.stringify(value);
-        if (serialized !== undefined) upsertState.run(connectionId, key, serialized);
+        if (serialized !== undefined)
+          writeState(() => upsertState.run(connectionId, key, serialized));
       }
       // No-arg variant: all writes are synchronous, nothing to flush.
     },
@@ -166,7 +176,7 @@ export function createZenMoneyShim(
     },
 
     clearData(): void {
-      clearState.run(connectionId);
+      writeState(() => clearState.run(connectionId));
     },
 
     _getCollectedAccounts(): unknown[] {

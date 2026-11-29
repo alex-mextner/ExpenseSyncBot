@@ -422,7 +422,7 @@ export const TOOL_DEFINITIONS: OpenAI.ChatCompletionTool[] = fromAnthropicFormat
   {
     name: 'get_bank_transactions',
     description:
-      'Get bank transactions for a period. All results are scoped to this group only. Use to answer questions about bank spending or reconciliation.',
+      'Get bank transactions for a period, scoped to this group. Use to answer questions about bank spending or reconciliation. Rows with own_transfer describe transfers between the group’s own accounts. Exclude them from spending totals.',
     input_schema: {
       type: 'object' as const,
       properties: {

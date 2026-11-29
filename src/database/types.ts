@@ -398,6 +398,20 @@ export interface UpsertBankAccountData {
   type?: string | null;
 }
 
+interface OwnAccountTransferLeg {
+  accountId: string;
+  externalId: string;
+  title: string;
+  amount: number;
+  currency: string;
+}
+
+export interface OwnAccountTransfer {
+  date: string;
+  from: OwnAccountTransferLeg;
+  to: OwnAccountTransferLeg;
+}
+
 export interface BankTransaction {
   id: number;
   connection_id: number;

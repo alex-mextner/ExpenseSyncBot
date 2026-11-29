@@ -563,6 +563,12 @@
       "name": "idx_budget_prompts_message",
       "tbl_name": "budget_prompts",
       "sql": "CREATE INDEX idx_budget_prompts_message\n          ON budget_prompts(telegram_message_id)\n        "
+    },
+    {
+      "type": "table",
+      "name": "bank_sync_leases",
+      "tbl_name": "bank_sync_leases",
+      "sql": "CREATE TABLE bank_sync_leases (\n      connection_id INTEGER PRIMARY KEY REFERENCES bank_connections(id) ON DELETE CASCADE,\n      owner TEXT NOT NULL,\n      expires_at INTEGER NOT NULL\n    )"
     }
   ],
   "migrations": [
@@ -623,6 +629,7 @@
     "055_add_timing_and_prompt_size_to_ai_usage_events",
     "056_create_budget_prompts",
     "057_budget_prompt_target_month",
-    "058_ai_usage_native_cache"
+    "058_ai_usage_native_cache",
+    "059_bank_sync_leases"
   ]
 }
