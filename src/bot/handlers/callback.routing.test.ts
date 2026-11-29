@@ -233,12 +233,7 @@ describe('bank_* guards', () => {
 
   test('handler argument order per action', async () => {
     const reconnect = await dispatch('bank_reconnect:3');
-    expect(bankMocks.handleBankReconnectCallback).toHaveBeenCalledWith(
-      reconnect.ctx,
-      reconnect.bot,
-      3,
-      -100,
-    );
+    expect(bankMocks.handleBankReconnectCallback).toHaveBeenCalledWith(reconnect.ctx, 3, -100);
     const sync = await dispatch('bank_sync:3');
     expect(bankMocks.handleBankSyncCallback).toHaveBeenCalledWith(sync.ctx, 3, -100);
     const toggle = await dispatch('bank_account_toggle:11:3');

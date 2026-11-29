@@ -190,3 +190,99 @@ describe('BankTransactionsRepository', () => {
     });
   });
 });
+
+describe('own-transfer notice delivery', () => {
+  test('only updates the message of a queued own transfer', () => {
+    const ordinary = repo.insertIgnore({
+      ...baseTx,
+      connection_id: connectionId,
+      status: 'skipped',
+    });
+    if (!ordinary) throw new Error('Expected the ordinary transaction to be inserted');
+    repo.setOwnTransferMessageId(ordinary.id, 42);
+    expect(repo.findById(ordinary.id, groupId)?.telegram_message_id).toBeNull();
+  });
+
+  test('an undelivered own transfer stays queued without entering the expense pipeline', () => {
+    const transfer = repo.insertIgnore({
+      ...baseTx,
+      connection_id: connectionId,
+      status: 'skipped',
+      raw_data: JSON.stringify({ own_transfer: {}, notify: true }),
+    });
+    if (!transfer) throw new Error('Expected the transfer to be inserted');
+    expect(repo.findUnsentOwnTransfers(connectionId)).toEqual([transfer]);
+    expect(repo.findPendingByConnectionId(connectionId)).toEqual([]);
+    expect(repo.findUnmatched(groupId, baseTx.date, baseTx.date)).toEqual([]);
+
+    repo.setOwnTransferMessageId(transfer.id, 42);
+    repo.setOwnTransferMessageId(transfer.id, 43);
+    expect(repo.findById(transfer.id, groupId)?.telegram_message_id).toBe(42);
+    expect(repo.findUnsentOwnTransfers(connectionId)).toEqual([]);
+  });
+});
+
+describe('storeOwnTransfer', () => {
+  const credit = { accountId: 'destination', externalId: 'incoming-leg' };
+  const rawTransfer = JSON.stringify({ own_transfer: { to: credit }, notify: true });
+
+  test('keeps one record when both legs were independently seen by the old sync', () => {
+    const debit = repo.insertIgnore({
+      ...baseTx,
+      connection_id: connectionId,
+      account_id: 'source',
+    });
+    if (!debit) throw new Error('Expected the unconfirmed debit to be inserted');
+    repo.setPrefill(debit.id, 'Old category', '');
+    repo.setTelegramMessageId(debit.id, 31);
+    repo.insertIgnore({
+      ...baseTx,
+      connection_id: connectionId,
+      external_id: credit.externalId,
+      account_id: credit.accountId,
+      status: 'skipped_reversal',
+      sign_type: 'credit',
+    });
+
+    const transfer = {
+      ...baseTx,
+      connection_id: connectionId,
+      account_id: 'source',
+      raw_data: rawTransfer,
+    };
+    repo.storeOwnTransfer(transfer, credit);
+    repo.storeOwnTransfer(transfer, credit);
+    repo.setTelegramMessageId(debit.id, 99);
+    repo.setPrefill(debit.id, 'Late category', '');
+
+    expect(repo.findByGroupId(groupId, {})).toMatchObject([
+      {
+        id: debit.id,
+        status: 'skipped',
+        sign_type: 'debit',
+        telegram_message_id: null,
+        prefill_category: null,
+        raw_data: rawTransfer,
+      },
+    ]);
+    expect(repo.findUnsentOwnTransfers(connectionId).map(({ id }) => id)).toEqual([debit.id]);
+    repo.setOwnTransferMessageId(debit.id, 42);
+    repo.setTelegramMessageId(debit.id, 100);
+    expect(repo.findById(debit.id, groupId)?.telegram_message_id).toBe(42);
+  });
+
+  test('preserves a previously confirmed debit', () => {
+    const debit = repo.insertIgnore({
+      ...baseTx,
+      connection_id: connectionId,
+      status: 'confirmed',
+    });
+    if (!debit) throw new Error('Expected the confirmed debit to be inserted');
+    repo.storeOwnTransfer(
+      { ...baseTx, connection_id: connectionId, raw_data: rawTransfer },
+      credit,
+    );
+    expect(repo.findByGroupId(groupId, {})).toEqual([debit]);
+    expect(repo.findUnsentOwnTransfers(connectionId)).toEqual([]);
+  });
+});

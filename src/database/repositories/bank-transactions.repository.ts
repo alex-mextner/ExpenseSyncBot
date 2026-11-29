@@ -3,6 +3,27 @@ import type { Database } from 'bun:sqlite';
 import { resolvePeriodDates } from '../../utils/period';
 import type { BankTransaction, BankTransactionFilters, CreateBankTransactionData } from '../types';
 
+const pendingOwnTransferNotice = `
+  status = 'skipped' AND telegram_message_id IS NULL
+  AND CASE WHEN json_valid(raw_data) THEN
+    json_type(raw_data, '$.own_transfer') = 'object' AND json_extract(raw_data, '$.notify') = 1
+  ELSE 0 END
+`;
+
+const promoteUnconfirmedTransfer = `
+  DO UPDATE SET
+    account_id = excluded.account_id, date = excluded.date, time = excluded.time,
+    amount = excluded.amount, currency = excluded.currency, sign_type = excluded.sign_type,
+    merchant = NULL, merchant_normalized = NULL, mcc = NULL,
+    invoice_amount = NULL, invoice_currency = NULL,
+    prefill_category = NULL, prefill_comment = NULL, telegram_message_id = NULL,
+    raw_data = excluded.raw_data, status = excluded.status
+  WHERE bank_transactions.status IN ('pending', 'skipped_reversal')
+    AND bank_transactions.matched_expense_id IS NULL
+    AND bank_transactions.matched_receipt_id IS NULL
+    AND bank_transactions.edit_in_progress = 0 AND bank_transactions.awaiting_comment = 0
+`;
+
 export class BankTransactionsRepository {
   constructor(private db: Database) {}
 
@@ -10,6 +31,33 @@ export class BankTransactionsRepository {
    * Insert a new transaction. Returns null if external_id already exists (ON CONFLICT DO NOTHING).
    */
   insertIgnore(data: CreateBankTransactionData): BankTransaction | null {
+    return this.insert(data, 'DO NOTHING');
+  }
+
+  /** Reconcile transfer legs that an older sync may have stored as ordinary transactions. */
+  storeOwnTransfer(
+    data: Omit<CreateBankTransactionData, 'status'>,
+    credit: { externalId: string; accountId: string },
+  ): void {
+    this.db.transaction(() => {
+      const transfer = this.insert({ ...data, status: 'skipped' }, promoteUnconfirmedTransfer);
+      if (!transfer) return;
+      this.db
+        .query<void, [number, string, string]>(`
+          DELETE FROM bank_transactions
+          WHERE connection_id = ? AND external_id = ? AND account_id = ?
+            AND status = 'skipped_reversal' AND sign_type = 'credit'
+            AND matched_expense_id IS NULL AND matched_receipt_id IS NULL
+            AND telegram_message_id IS NULL AND edit_in_progress = 0 AND awaiting_comment = 0
+        `)
+        .run(data.connection_id, credit.externalId, credit.accountId);
+    })();
+  }
+
+  private insert(
+    data: CreateBankTransactionData,
+    onConflict: 'DO NOTHING' | typeof promoteUnconfirmedTransfer,
+  ): BankTransaction | null {
     const result = this.db
       .query<
         { id: number },
@@ -35,7 +83,7 @@ export class BankTransactionsRepository {
           (connection_id, external_id, account_id, date, time, amount, sign_type, currency,
            invoice_amount, invoice_currency, merchant, merchant_normalized, mcc, raw_data, status)
         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        ON CONFLICT(connection_id, external_id) DO NOTHING
+        ON CONFLICT(connection_id, external_id) ${onConflict}
         RETURNING id
       `)
       .get(
@@ -173,10 +221,29 @@ export class BankTransactionsRepository {
       .run(receiptId, id, groupId);
   }
 
+  findUnsentOwnTransfers(connectionId: number): BankTransaction[] {
+    return this.db
+      .query<BankTransaction, [number]>(`
+        SELECT * FROM bank_transactions
+        WHERE connection_id = ? AND ${pendingOwnTransferNotice}
+        ORDER BY date, time, id
+      `)
+      .all(connectionId);
+  }
+
+  setOwnTransferMessageId(id: number, messageId: number): void {
+    this.db
+      .query<void, [number, number]>(`
+        UPDATE bank_transactions SET telegram_message_id = ?
+        WHERE id = ? AND ${pendingOwnTransferNotice}
+      `)
+      .run(messageId, id);
+  }
+
   setTelegramMessageId(id: number, messageId: number): void {
     this.db
       .query<void, [number, number]>(
-        'UPDATE bank_transactions SET telegram_message_id = ? WHERE id = ?',
+        "UPDATE bank_transactions SET telegram_message_id = ? WHERE id = ? AND status = 'pending'",
       )
       .run(messageId, id);
   }
@@ -200,7 +267,7 @@ export class BankTransactionsRepository {
   setPrefill(id: number, category: string, comment: string): void {
     this.db
       .query<void, [string, string, number]>(
-        'UPDATE bank_transactions SET prefill_category = ?, prefill_comment = ? WHERE id = ?',
+        "UPDATE bank_transactions SET prefill_category = ?, prefill_comment = ? WHERE id = ? AND status = 'pending'",
       )
       .run(category, comment, id);
   }

@@ -2,6 +2,7 @@
 // The setup wizard (./bank/wizard-*.ts) and the transaction confirmation flow
 // (./bank/confirm-callbacks.ts) were split out; they are re-exported here so existing
 // importers and `mock.module('../commands/bank')` seams keep working.
+
 import { database } from '../../database';
 import type { BankConnection, Group } from '../../database/types';
 import {
@@ -15,6 +16,7 @@ import { getBankList, lookupBank } from '../../services/bank/registry';
 import { triggerManualSync } from '../../services/bank/sync-service';
 import { sendMessage } from '../../services/bank/telegram-sender';
 import { convertAnyToEUR } from '../../services/currency/converter';
+import { neutralizeHtml } from '../../utils/html';
 import { createLogger } from '../../utils/logger.ts';
 import type { BotInstance, Ctx } from '../types';
 import { clearStaleSetupSessions, handleWizardCancel, startWizard } from './bank/wizard-callbacks';
@@ -40,11 +42,7 @@ const logger = createLogger('bank-command');
 
 // ─── /bank command entry point ───────────────────────────────────────────────
 
-export async function handleBankCommand(
-  ctx: Ctx['Command'],
-  group: Group,
-  bot: BotInstance,
-): Promise<void> {
+export async function handleBankCommand(ctx: Ctx['Command'], group: Group): Promise<void> {
   // Clean up stale setup sessions
   clearStaleSetupSessions(group.id);
 
@@ -65,7 +63,7 @@ export async function handleBankCommand(
     const [bankKey] = found;
     const existing = database.bankConnections.findByGroupAndBank(group.id, bankKey);
     if (existing && existing.status !== 'setup') {
-      await showBankStatus(ctx, bot, existing, group, true);
+      await sendBankStatus(existing, true);
     } else {
       await startWizard(bankKey);
     }
@@ -79,7 +77,7 @@ export async function handleBankCommand(
     return;
   }
 
-  await showBanksPanel(ctx, bot, connections, group);
+  await showBanksPanel(connections, group);
 }
 
 // ─── Wizard ──────────────────────────────────────────────────────────────────
@@ -104,105 +102,25 @@ async function showNoBanksPanel(): Promise<void> {
 
 // ─── Status panel ─────────────────────────────────────────────────────────────
 
-async function deleteMessageQuietly(
-  bot: BotInstance,
-  chatId: number,
-  messageId: number,
-): Promise<void> {
-  try {
-    await bot.api.deleteMessage({ chat_id: chatId, message_id: messageId });
-  } catch {
-    // silently ignore if already gone
-  }
-}
-
-/** Delete old panel messages (each connection's and the group's summary) before resending. */
-async function deleteOldPanelMessages(
-  bot: BotInstance,
-  connections: BankConnection[],
-  group: Group,
-): Promise<void> {
-  const seenMessageIds = new Set<number>();
-  for (const conn of connections) {
-    if (conn.panel_message_id && !seenMessageIds.has(conn.panel_message_id)) {
-      seenMessageIds.add(conn.panel_message_id);
-      await deleteMessageQuietly(bot, group.telegram_group_id, conn.panel_message_id);
-    }
+async function showBanksPanel(connections: BankConnection[], group: Group): Promise<void> {
+  if (connections.length === 0) return;
+  if (connections.length === 1 && connections[0]) {
+    await sendBankStatus(connections[0]);
+    return;
   }
 
-  if (
-    group.bank_panel_summary_message_id &&
-    !seenMessageIds.has(group.bank_panel_summary_message_id)
-  ) {
-    await deleteMessageQuietly(bot, group.telegram_group_id, group.bank_panel_summary_message_id);
-  }
-}
-
-/** Send one combined message for all banks and remember its id for sync-service edits. */
-async function sendCombinedPanel(connections: BankConnection[], group: Group): Promise<void> {
   const accounts = database.bankAccounts.findByGroupId(group.id);
   const totalEur = accounts.reduce((sum, a) => sum + convertAnyToEUR(a.balance, a.currency), 0);
   const text = buildCombinedBankStatusText(connections, totalEur);
   const keyboard = buildCombinedBankKeyboard(connections);
 
-  const sent = await sendMessage(text, {
-    reply_markup: { inline_keyboard: keyboard },
-  });
-
-  if (sent) {
-    // Store the combined message ID on every connection so sync-service can edit it
-    for (const conn of connections) {
-      database.bankConnections.update(conn.id, { panel_message_id: sent.message_id });
-    }
-    database.groups.update(group.telegram_group_id, {
-      bank_panel_summary_message_id: sent.message_id,
-    });
-  }
+  await sendMessage(text, { reply_markup: { inline_keyboard: keyboard } });
 }
 
-async function showBanksPanel(
-  ctx: Ctx['Message'],
-  bot: BotInstance,
-  connections: BankConnection[],
-  group: Group,
-): Promise<void> {
-  if (connections.length === 1 && connections[0]) {
-    await showBankStatus(ctx, bot, connections[0], group);
-    return;
-  }
-
-  await deleteOldPanelMessages(bot, connections, group);
-  await sendCombinedPanel(connections, group);
-}
-
-async function showBankStatus(
-  _ctx: Ctx['Message'],
-  bot: BotInstance,
-  conn: BankConnection,
-  group: Group,
-  explicit = false,
-): Promise<void> {
-  if (conn.panel_message_id) {
-    try {
-      await bot.api.deleteMessage({
-        chat_id: group.telegram_group_id,
-        message_id: conn.panel_message_id,
-      });
-    } catch {
-      // already gone
-    }
-  }
-  const text = buildBankStatusText(conn);
-  const sent = await sendMessage(text, {
-    reply_markup: {
-      inline_keyboard: buildBankManageKeyboard(conn, explicit),
-    },
+async function sendBankStatus(conn: BankConnection, expanded = false): Promise<void> {
+  await sendMessage(buildBankStatusText(conn), {
+    reply_markup: { inline_keyboard: buildBankManageKeyboard(conn, expanded) },
   });
-  if (sent) {
-    database.bankConnections.update(conn.id, {
-      panel_message_id: sent.message_id,
-    });
-  }
 }
 
 // ─── Account and settings callbacks ───────────────────────────────────────────
@@ -370,9 +288,17 @@ export async function handleBankSyncCallback(
     return;
   }
 
-  await ctx.answerCallbackQuery({ text: '🔄 Синхронизация запущена' });
+  await ctx.answerCallbackQuery({ text: '🔄 Синхронизация…' });
 
-  triggerManualSync(connId).catch((err) => logger.error({ err, connId }, 'Manual sync failed'));
+  triggerManualSync(connId)
+    .then(async (result) => {
+      if (result === 'busy') {
+        await sendMessage(`⏳ ${neutralizeHtml(conn.display_name)} уже синхронизируется.`);
+      } else if (result) {
+        await sendBankStatus(result);
+      }
+    })
+    .catch((err) => logger.error({ err, connId }, 'Manual sync failed'));
 }
 
 export async function handleBankSyncAllCallback(
@@ -395,13 +321,17 @@ export async function handleBankSyncAllCallback(
     return;
   }
 
-  await ctx.answerCallbackQuery({ text: `🔄 Синхронизация запущена (${syncable.length})` });
+  await ctx.answerCallbackQuery({ text: '🔄 Синхронизация…' });
 
-  for (const conn of syncable) {
-    triggerManualSync(conn.id).catch((err) =>
-      logger.error({ err, connId: conn.id }, 'Manual sync failed'),
-    );
-  }
+  Promise.all(syncable.map((conn) => triggerManualSync(conn.id)))
+    .then(async (results) => {
+      if (results.some((result) => result !== null && result !== 'busy')) {
+        await showBanksPanel(database.bankConnections.findAllByGroupId(group.id), group);
+      } else if (results.includes('busy')) {
+        await sendMessage('⏳ Синхронизация уже идёт.');
+      }
+    })
+    .catch((err) => logger.error({ err, chatId }, 'Manual sync failed'));
 }
 
 export async function handleBankDisconnectCallback(
@@ -527,6 +457,7 @@ export async function handleBankDisconnectCancelCallback(
         chat_id: chatId,
         message_id: messageId,
         text: buildBankStatusText(conn),
+        parse_mode: 'HTML',
         reply_markup: { inline_keyboard: buildBankManageKeyboard(conn) },
       });
     } catch {
@@ -563,6 +494,7 @@ export async function handleBankSettingsBackCallback(
         chat_id: chatId,
         message_id: messageId,
         text: buildBankStatusText(conn),
+        parse_mode: 'HTML',
         reply_markup: { inline_keyboard: buildBankManageKeyboard(conn) },
       });
     } catch {

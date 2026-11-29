@@ -21,27 +21,35 @@ type OtpRow = {
 };
 
 /** Register a pending OTP request. Returns a Promise that resolves when the user sends a code. */
-export function registerOtpRequest(connectionId: number, telegramGroupId: number): Promise<string> {
-  // Remove any stale request for this connection first
-  database.exec('DELETE FROM bank_otp_requests WHERE connection_id = ?', connectionId);
-
-  const expiresAt = new Date(Date.now() + OTP_TIMEOUT_MS).toISOString();
-  database.exec(
-    "INSERT INTO bank_otp_requests (connection_id, group_telegram_id, status, expires_at) VALUES (?, ?, 'pending', ?)",
-    connectionId,
-    telegramGroupId,
-    expiresAt,
-  );
+export async function registerOtpRequest(
+  connectionId: number,
+  telegramGroupId: number,
+  keepLease?: () => boolean,
+): Promise<string> {
+  const deadline = Date.now() + OTP_TIMEOUT_MS;
+  const register = () =>
+    database.queryOne<{ id: number }>(
+      `INSERT OR REPLACE INTO bank_otp_requests (connection_id, group_telegram_id, status, expires_at)
+       VALUES (?, ?, 'pending', ?) RETURNING id`,
+      connectionId,
+      telegramGroupId,
+      new Date(deadline).toISOString(),
+    );
+  const request = keepLease
+    ? database.getDb().transaction(() => {
+        if (!keepLease()) throw new Error('Bank sync lease lost');
+        return register();
+      })()
+    : register();
+  if (!request) throw new Error('Failed to register OTP request');
 
   logger.info({ connectionId, telegramGroupId }, 'OTP request registered');
 
   return new Promise<string>((resolve, reject) => {
-    const deadline = Date.now() + OTP_TIMEOUT_MS;
-
     const pollId = setInterval(() => {
       const row = database.queryOne<OtpRow>(
-        'SELECT * FROM bank_otp_requests WHERE connection_id = ? LIMIT 1',
-        connectionId,
+        'SELECT * FROM bank_otp_requests WHERE id = ?',
+        request.id,
       );
 
       if (!row) {
@@ -52,7 +60,7 @@ export function registerOtpRequest(connectionId: number, telegramGroupId: number
 
       if (row.status === 'resolved' && row.code) {
         clearInterval(pollId);
-        database.exec('DELETE FROM bank_otp_requests WHERE connection_id = ?', connectionId);
+        database.exec('DELETE FROM bank_otp_requests WHERE id = ?', request.id);
         logger.info({ connectionId }, 'OTP resolved');
         resolve(row.code);
         return;
@@ -60,14 +68,14 @@ export function registerOtpRequest(connectionId: number, telegramGroupId: number
 
       if (row.status === 'cancelled') {
         clearInterval(pollId);
-        database.exec('DELETE FROM bank_otp_requests WHERE connection_id = ?', connectionId);
+        database.exec('DELETE FROM bank_otp_requests WHERE id = ?', request.id);
         reject(new Error('OTP запрос отменён'));
         return;
       }
 
       if (Date.now() >= deadline) {
         clearInterval(pollId);
-        database.exec('DELETE FROM bank_otp_requests WHERE connection_id = ?', connectionId);
+        database.exec('DELETE FROM bank_otp_requests WHERE id = ?', request.id);
         reject(new Error('Время ожидания кода истекло (5 мин)'));
       }
     }, POLL_INTERVAL_MS);
@@ -79,18 +87,19 @@ export function registerOtpRequest(connectionId: number, telegramGroupId: number
  * Returns true if the message was consumed as an OTP code.
  */
 export function resolveOtpForGroup(telegramGroupId: number, code: string): boolean {
-  const row = database.queryOne<OtpRow>(
-    "SELECT * FROM bank_otp_requests WHERE group_telegram_id = ? AND status = 'pending' AND expires_at > datetime('now') LIMIT 1",
-    telegramGroupId,
-  );
-
-  if (!row) return false;
-
-  database.exec(
-    "UPDATE bank_otp_requests SET code = ?, status = 'resolved' WHERE connection_id = ?",
+  const row = database.queryOne<{ connection_id: number }>(
+    `UPDATE bank_otp_requests SET code = ?, status = 'resolved'
+     WHERE id = (
+       SELECT id FROM bank_otp_requests
+       WHERE group_telegram_id = ? AND status = 'pending' AND expires_at > ?
+       LIMIT 1
+     )
+     RETURNING connection_id`,
     code,
-    row.connection_id,
+    telegramGroupId,
+    new Date().toISOString(),
   );
+  if (!row) return false;
 
   logger.info({ connectionId: row.connection_id, code: code.replace(/./g, '*') }, 'OTP resolved');
   return true;

@@ -72,40 +72,9 @@ async function promptForField(connectionId: number, field: CredentialField): Pro
   }
 }
 
-/** Show the "connecting" panel and store its message ID so sync-service can update it. */
-async function showConnectingPanel(
-  ctx: Ctx['Message'],
-  bot: BotInstance,
-  setupConn: BankConnection,
-  bankName: string,
-  chatId: number,
-): Promise<void> {
-  const panelThreadId = (ctx.update?.message?.message_thread_id as number | undefined) ?? null;
-  if (setupConn.panel_message_id) {
-    // Reconnect path: edit the existing panel.
-    await bot.api
-      .editMessageText({
-        chat_id: chatId,
-        message_id: setupConn.panel_message_id,
-        text: buildConnectingText(bankName),
-      })
-      .catch(() => {});
-    return;
-  }
-  // Fresh connection: send a new panel message.
-  const panelMsg = await sendMessage(buildConnectingText(bankName));
-  if (panelMsg) {
-    database.bankConnections.update(setupConn.id, {
-      panel_message_id: panelMsg.message_id,
-      panel_message_thread_id: panelThreadId,
-    });
-  }
-}
-
 /** All fields collected — merge auto-fill defaults, then activate the connection. */
 async function completeWizard(
   ctx: Ctx['Message'],
-  bot: BotInstance,
   setupConn: BankConnection,
   plugin: BankPlugin,
   collectedFields: Record<string, string>,
@@ -117,13 +86,13 @@ async function completeWizard(
   }
 
   wizardPromptMessages.delete(setupConn.id);
-  database.bankConnections.update(setupConn.id, { status: 'active' });
+  database.bankConnections.update(setupConn.id, {
+    status: 'active',
+    ...(chatId && { panel_message_thread_id: ctx.update?.message?.message_thread_id ?? null }),
+  });
 
-  if (chatId) {
-    await showConnectingPanel(ctx, bot, setupConn, plugin.name, chatId);
-  }
-
-  activateNewConnection(setupConn.id).catch((err) =>
+  const connectingMessage = chatId ? await sendMessage(buildConnectingText(plugin.name)) : null;
+  activateNewConnection(setupConn.id, connectingMessage?.message_id ?? null).catch((err) =>
     logger.error({ err, connectionId: setupConn.id }, 'Background activation failed'),
   );
 
@@ -176,6 +145,6 @@ export async function handleWizardInput(
     return true;
   }
 
-  await completeWizard(ctx, bot, setupConn, plugin, collectedFields, chatId);
+  await completeWizard(ctx, setupConn, plugin, collectedFields, chatId);
   return true;
 }

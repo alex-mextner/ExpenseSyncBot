@@ -4,7 +4,7 @@
  */
 import { beforeEach, describe, expect, mock, test } from 'bun:test';
 import type { Category } from '../../database/types';
-import { makeExpense } from '../../test-utils/fixtures';
+import { makeBankTransaction, makeExpense } from '../../test-utils/fixtures';
 import {
   ctx,
   executeTool,
@@ -563,6 +563,52 @@ describe('error handling', () => {
 
 describe('get_bank_transactions batch', () => {
   beforeEach(resetAllMocks);
+
+  test('distinguishes an own transfer from an ordinary skipped debit and reports both legs', async () => {
+    mockBankTransactions.findByGroupId.mockReturnValue([
+      {
+        ...makeBankTransaction({
+          id: 1,
+          status: 'skipped',
+          sign_type: 'debit',
+          raw_data: JSON.stringify({
+            own_transfer: {
+              date: '2026-11-26',
+              from: {
+                accountId: 'a',
+                externalId: 'out',
+                title: 'Reserve',
+                amount: 40,
+                currency: 'EUR',
+              },
+              to: { accountId: 'b', externalId: 'in', title: 'Main', amount: 44, currency: 'USD' },
+            },
+          }),
+        }),
+        merchant: '',
+        merchant_normalized: '',
+      },
+      {
+        ...makeBankTransaction({ id: 2, status: 'skipped', sign_type: 'debit', raw_data: '{}' }),
+        merchant: 'Store',
+        merchant_normalized: 'Store',
+      },
+    ]);
+
+    const result = await executeTool('get_bank_transactions', {}, ctx);
+    expect(result.success).toBe(true);
+    const rows = result.data as Array<{ id: number; own_transfer: unknown }>;
+    expect(rows.map(({ id, own_transfer }) => ({ id, own_transfer }))).toEqual([
+      {
+        id: 1,
+        own_transfer: {
+          from: { title: 'Reserve', amount: 40, currency: 'EUR' },
+          to: { title: 'Main', amount: 44, currency: 'USD' },
+        },
+      },
+      { id: 2, own_transfer: null },
+    ]);
+  });
 
   test('multiple periods passes array filter to repository', async () => {
     const result = await executeTool(

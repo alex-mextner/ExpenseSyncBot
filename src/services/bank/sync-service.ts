@@ -5,9 +5,17 @@ import { format, startOfDay, subDays } from 'date-fns';
 import cron from 'node-cron';
 import { env } from '../../config/env';
 import { database } from '../../database';
-import type { BankConnection, BankTransaction, Group } from '../../database/types';
+import type {
+  BankAccount,
+  BankConnection,
+  BankTransaction,
+  Group,
+  OwnAccountTransfer,
+  UpdateBankConnectionData,
+} from '../../database/types';
+import { chatStorage } from '../../utils/chat-context';
 import { decryptData } from '../../utils/crypto';
-import { escapeHtml } from '../../utils/html';
+import { escapeHtml, neutralizeHtml } from '../../utils/html';
 import { createLogger } from '../../utils/logger.ts';
 import { convertAnyToEUR, formatAmount } from '../currency/converter';
 import { getOtpHint } from './otp-hints';
@@ -29,12 +37,17 @@ import type {
 const logger = createLogger('sync-service');
 
 const MAX_CONSECUTIVE_FAILURES = 3;
+const MAX_SCRAPE_TIME_MS = 30 * 60 * 1000;
+const TBILISI_CALENDAR_DATE = new Intl.DateTimeFormat('en-CA', {
+  timeZone: 'Asia/Tbilisi',
+  year: 'numeric',
+  month: '2-digit',
+  day: '2-digit',
+});
 
 // Mutex that serializes ZenPlugin execution — globalThis.ZenMoney is not concurrency-safe.
 let shimMutex: Promise<void> = Promise.resolve();
-
-// Per-connection lock — prevents overlapping sync cycles for the same connection.
-const syncingConnections = new Set<number>();
+const localSyncs = new Map<number, number>();
 
 export function startSyncService(): void {
   // Run initial sync for all existing active connections immediately on startup.
@@ -61,7 +74,7 @@ export function startSyncService(): void {
   logger.info('Bank sync cron scheduled (every 30 min)');
 }
 
-export function triggerManualSync(connectionId: number): Promise<void> {
+export function triggerManualSync(connectionId: number): Promise<BankConnection | 'busy' | null> {
   return runSyncCycle(connectionId, true);
 }
 
@@ -69,15 +82,45 @@ export function triggerManualSync(connectionId: number): Promise<void> {
  * Called after a new bank connection is activated during runtime.
  * Runs the initial sync immediately; subsequent syncs are handled by the cron job.
  */
-export function activateNewConnection(connectionId: number): Promise<void> {
+export async function activateNewConnection(
+  connectionId: number,
+  connectingMessageId: number | null,
+): Promise<void> {
   const conn = database.bankConnections.findById(connectionId);
-  if (!conn || conn.status !== 'active') return Promise.resolve();
+  if (!conn || conn.status !== 'active') return;
 
   logger.info({ connectionId, bank: conn.bank_name }, 'New connection — running initial sync');
 
-  return runSyncCycle(connectionId, true).catch((err) =>
-    logger.error({ err, connectionId }, 'Initial sync failed'),
-  );
+  const syncResult = await triggerManualSync(connectionId);
+  const completed = syncResult !== 'busy' ? syncResult : null;
+  const result = completed ?? database.bankConnections.findById(connectionId);
+  if (!result || result.status !== 'active') return;
+
+  const group = database.groups.findById(result.group_id);
+  if (!group) return;
+
+  const title = neutralizeHtml(result.display_name);
+  const incompleteText =
+    syncResult === 'busy'
+      ? `⌛ ${title} — синхронизация уже выполняется.`
+      : `⚠️ ${title} — не удалось завершить синхронизацию.`;
+  const text = completed ? buildBankStatusText(completed) : incompleteText;
+  const reply_markup = {
+    inline_keyboard: completed
+      ? buildBankManageKeyboard(completed)
+      : [[{ text: '🔄 Синхронизировать', callback_data: `bank_sync:${connectionId}` }]],
+  };
+  await withChatContext(group.telegram_group_id, syncReplyThread(result, group), async () => {
+    if (connectingMessageId !== null) {
+      try {
+        await editMessageText(connectingMessageId, text, { reply_markup, throwOnError: true });
+        return;
+      } catch {
+        // The setup prompt may have been deleted while the sync was running.
+      }
+    }
+    await sendMessage(text, { reply_markup });
+  });
 }
 
 interface MerchantRule {
@@ -88,6 +131,8 @@ interface MerchantRule {
 
 /** Thrown by the readLine bridge when a cron (non-manual) sync hits an interactive prompt. */
 const OTP_REQUIRED_MESSAGE = 'OTP required — use manual sync button';
+const OTP_REQUIRED_STATUS = 'Требуется код подтверждения';
+const SYNC_LEASE_LOST_MESSAGE = 'Bank sync lease lost';
 
 /** Everything a sync cycle needs after the pre-flight checks passed. */
 interface SyncContext {
@@ -99,6 +144,7 @@ interface SyncContext {
   allowOtp: boolean;
   fromDate: Date;
   toDate: Date;
+  keepLease: () => boolean;
 }
 
 type ZenMoneyShim = ReturnType<typeof createZenMoneyShim>;
@@ -118,52 +164,154 @@ function acquireShimMutex(handle: ShimMutexHandle): Promise<void> {
   return previous;
 }
 
-async function runSyncCycle(connectionId: number, allowOtp = false): Promise<void> {
-  if (syncingConnections.has(connectionId)) {
+/** Shared across both bot processes; an expired owner cannot renew or release a successor. */
+function acquireConnectionLease(connectionId: number) {
+  const owner = crypto.randomUUID();
+  const startedAt = Date.now();
+  if (!database.bankConnections.acquireSyncLease(connectionId, owner, startedAt)) return null;
+
+  let deadline = startedAt + MAX_SCRAPE_TIME_MS;
+  const refresh = (): 'renewed' | 'lost' | 'unconfirmed' => {
+    const now = Date.now();
+    if (now >= deadline) return 'lost';
+    try {
+      const renewed = database.bankConnections.renewSyncLease(connectionId, owner, now, deadline);
+      return renewed ? 'renewed' : 'lost';
+    } catch (err) {
+      logger.warn({ err, connectionId }, 'Failed to renew bank sync lease');
+      return 'unconfirmed';
+    }
+  };
+  const renew = () => refresh() === 'renewed';
+  // OTP and Telegram backoff can outlive a normal lease interval.
+  const heartbeat = setInterval(() => {
+    if (refresh() === 'lost') clearInterval(heartbeat);
+  }, 60_000);
+  return {
+    renew,
+    finishScrape: () => {
+      if (!renew()) return false;
+      // Keep ownership while Telegram deliveries wait in the rate-limit queue.
+      deadline = Infinity;
+      return renew();
+    },
+    close: () => {
+      clearInterval(heartbeat);
+      try {
+        database.bankConnections.releaseSyncLease(connectionId, owner);
+      } catch (err) {
+        logger.warn({ err, connectionId }, 'Failed to release bank sync lease');
+      }
+    },
+  };
+}
+
+function updateLeasedConnection(
+  connectionId: number,
+  keepLease: () => boolean,
+  data: UpdateBankConnectionData,
+): boolean {
+  return database.getDb().transaction(() => {
+    if (!keepLease()) return false;
+    database.bankConnections.update(connectionId, data);
+    return true;
+  })();
+}
+
+function skipUninitializedCron(connectionId: number, allowOtp: boolean): boolean {
+  if (allowOtp) return false;
+  const state = database.queryOne<{ cnt: number }>(
+    'SELECT COUNT(*) as cnt FROM bank_plugin_state WHERE connection_id = ?',
+    connectionId,
+  );
+  if (state?.cnt) return false;
+  logger.info({ connectionId }, 'Skipping cron sync — plugin not initialized yet');
+  return true;
+}
+
+async function runSyncCycle(
+  connectionId: number,
+  allowOtp = false,
+): Promise<BankConnection | 'busy' | null> {
+  // Leave an expired lease available to the other process while our own plugin is stuck.
+  // Interactive reconnect is allowed to take a new lease after revoking the old one.
+  if (!allowOtp && localSyncs.has(connectionId)) return 'busy';
+  // A scheduler that cannot finish setup must not occupy the interactive sync's lease.
+  if (skipUninitializedCron(connectionId, allowOtp)) return null;
+  const lease = acquireConnectionLease(connectionId);
+  if (!lease) {
+    if (database.bankConnections.findById(connectionId)?.status !== 'active') return null;
     logger.info({ connectionId }, 'Sync already in progress — skipping');
-    return;
+    return 'busy';
   }
 
-  const conn = database.bankConnections.findById(connectionId);
-  if (!conn || conn.status !== 'active') return;
-
-  const plugin = BANK_REGISTRY[conn.bank_name];
-  if (!plugin) {
-    logger.warn({ bankName: conn.bank_name }, 'Unknown bank in registry');
-    return;
-  }
-
-  syncingConnections.add(connectionId);
-  logger.info({ connectionId, bank: conn.bank_name }, 'Starting sync cycle');
-
+  localSyncs.set(connectionId, (localSyncs.get(connectionId) ?? 0) + 1);
   try {
-    const ctx = loadSyncContext(conn, plugin, allowOtp);
-    if (!ctx) return;
+    const conn = database.bankConnections.findById(connectionId);
+    if (!conn || conn.status !== 'active') return null;
+
+    const plugin = BANK_REGISTRY[conn.bank_name];
+    if (!plugin) {
+      logger.warn({ bankName: conn.bank_name }, 'Unknown bank in registry');
+      return null;
+    }
+
+    logger.info({ connectionId, bank: conn.bank_name }, 'Starting sync cycle');
+    return await processConnectionSync(conn, plugin, allowOtp, lease);
+  } finally {
+    lease.close();
+    const remaining = (localSyncs.get(connectionId) ?? 1) - 1;
+    if (remaining > 0) localSyncs.set(connectionId, remaining);
+    else localSyncs.delete(connectionId);
+  }
+}
+
+async function processConnectionSync(
+  conn: BankConnection,
+  plugin: BankPlugin,
+  allowOtp: boolean,
+  lease: NonNullable<ReturnType<typeof acquireConnectionLease>>,
+): Promise<BankConnection | null> {
+  const connectionId = conn.id;
+  const keepLease = lease.renew;
+  try {
+    const ctx = loadSyncContext(conn, plugin, allowOtp, keepLease);
+    if (!ctx) return null;
 
     const scraped = await scrapeBank(ctx);
-    await showProcessingProgress(ctx, scraped.transactions.length);
+    if (!lease.finishScrape()) return null;
 
-    const transactions = normalizeScrapedTransactions(scraped);
     upsertAccounts(connectionId, scraped.accounts);
-    await syncTransactionsIfEnabled(ctx, transactions);
+    const activity = normalizeScrapedActivity(connectionId, scraped);
+    await syncOwnTransfers(ctx, activity.transfers);
+    if (!keepLease()) return null;
 
-    // Success: reset failures
-    database.bankConnections.update(connectionId, {
+    await syncExpenseTransactionsIfEnabled(ctx, activity.transactions);
+    const updated = updateLeasedConnection(connectionId, keepLease, {
       consecutive_failures: 0,
-      last_sync_at: new Date().toISOString(),
+      last_sync_at: ctx.toDate.toISOString(),
       last_error: null,
     });
+    if (!updated) return null;
 
     logger.info(
-      { connectionId, accounts: scraped.accounts.length, transactions: transactions.length },
+      {
+        connectionId,
+        accounts: scraped.accounts.length,
+        transactions: scraped.transactions.length,
+      },
       'Sync cycle completed',
     );
 
-    await refreshPanelAfterSync(ctx);
+    return database.bankConnections.findById(connectionId);
   } catch (error) {
-    await handleCycleError(connectionId, conn, error);
-  } finally {
-    syncingConnections.delete(connectionId);
+    if (error instanceof Error && error.message === SYNC_LEASE_LOST_MESSAGE) {
+      logger.info({ connectionId }, 'Bank sync stopped because it could not confirm its lease');
+      return null;
+    }
+    return lease.finishScrape()
+      ? await handleCycleError(connectionId, conn, error, keepLease)
+      : null;
   }
 }
 
@@ -175,6 +323,7 @@ function loadSyncContext(
   conn: BankConnection,
   plugin: BankPlugin,
   allowOtp: boolean,
+  keepLease: () => boolean,
 ): SyncContext | null {
   const connectionId = conn.id;
   const credentials = database.bankCredentials.findByConnectionId(connectionId);
@@ -185,18 +334,7 @@ function loadSyncContext(
 
   const preferences = JSON.parse(decryptData(credentials.encrypted_data)) as Record<string, string>;
 
-  // Cron syncs must not start if no plugin state exists yet — it means the user hasn't
-  // completed the initial setup (login OTP + device trust). Starting would send unwanted SMS.
-  if (!allowOtp) {
-    const hasState = database.queryOne<{ cnt: number }>(
-      'SELECT COUNT(*) as cnt FROM bank_plugin_state WHERE connection_id = ?',
-      connectionId,
-    );
-    if (!hasState || hasState.cnt === 0) {
-      logger.info({ connectionId }, 'Skipping cron sync — plugin not initialized yet');
-      return null;
-    }
-  }
+  if (skipUninitializedCron(connectionId, allowOtp)) return null;
 
   const group = database.groups.findById(conn.group_id);
   if (!group) {
@@ -212,23 +350,21 @@ function loadSyncContext(
     : startOfDay(subDays(new Date(), 30));
   const toDate = new Date();
 
-  return { connectionId, conn, group, plugin, preferences, allowOtp, fromDate, toDate };
+  return { connectionId, conn, group, plugin, preferences, allowOtp, fromDate, toDate, keepLease };
 }
 
-/** Edits the bank panel message with a transient progress line; failures are ignored. */
-async function editPanelProgress(group: Group, panelMsgId: number, text: string): Promise<void> {
-  await withChatContext(group.telegram_group_id, null, () =>
-    editMessageText(panelMsgId, text),
-  ).catch(() => {});
+function syncReplyThread(conn: BankConnection, group: Group): number | null {
+  const request = chatStorage.getStore();
+  return request?.chatId === group.telegram_group_id
+    ? request.threadId
+    : (conn.panel_message_thread_id ?? group.active_topic_id);
 }
 
 /**
  * Runs the plugin under the global shim mutex and returns everything it produced.
- * The mutex is released (and any pending OTP request cancelled) even when the plugin throws.
+ * Always release the mutex. Only interactive sync may clean up its pending OTP request.
  */
 async function scrapeBank(ctx: SyncContext): Promise<ScrapeResult> {
-  const { conn, group } = ctx;
-
   // shimRef allows the readLine bridge to reference the shim before it is created.
   const shimRef: { current: ZenMoneyShim | null } = { current: null };
   const mutex: ShimMutexHandle = { release: () => {} };
@@ -237,21 +373,18 @@ async function scrapeBank(ctx: SyncContext): Promise<ScrapeResult> {
   // Serialize plugin execution — globalThis.ZenMoney is shared and not concurrency-safe.
   await acquireShimMutex(mutex);
 
-  // Show connecting progress now that we have the mutex and are about to scrape.
-  if (conn.panel_message_id) {
-    await editPanelProgress(
-      group,
-      conn.panel_message_id,
-      `⌛ ${escapeHtml(conn.display_name)} — Подключаемся...`,
-    );
-  }
-
   try {
+    if (!ctx.keepLease()) throw new Error(SYNC_LEASE_LOST_MESSAGE);
     return await runPluginScrape(ctx, shimRef, readLineImpl);
   } finally {
-    delete (globalThis as { ZenMoney?: unknown }).ZenMoney;
+    const globals = globalThis as { ZenMoney?: unknown };
+    if (globals.ZenMoney === shimRef.current) delete globals.ZenMoney;
     mutex.release(); // release before cancelling OTP so other syncs can queue up
-    cancelOtpRequest(ctx.connectionId); // clean up if plugin exited without consuming the OTP
+    if (ctx.allowOtp) {
+      database.getDb().transaction(() => {
+        if (ctx.keepLease()) cancelOtpRequest(ctx.connectionId);
+      })();
+    }
   }
 }
 
@@ -263,7 +396,14 @@ async function runPluginScrape(
 ): Promise<ScrapeResult> {
   const { connectionId, conn, plugin, preferences, fromDate, toDate } = ctx;
 
-  const shim = createZenMoneyShim(connectionId, database.getDb(), preferences, readLineImpl);
+  const shim = createZenMoneyShim(
+    connectionId,
+    database.getDb(),
+    preferences,
+    readLineImpl,
+    undefined,
+    ctx.keepLease,
+  );
   shimRef.current = shim;
   (globalThis as { ZenMoney?: typeof shim }).ZenMoney = shim;
   // assert() is a ZenPlugins global not available in Bun — set before plugin runs.
@@ -296,7 +436,7 @@ async function runPluginScrape(
   ];
   const transactions = [
     ...(rawResult?.transactions ?? []),
-    ...(shim._getCollectedTransactions() as ZenTransaction[]),
+    ...(shim._getCollectedTransactions() as ScrapeResult['transactions']),
   ];
   logger.info(
     { connectionId, bank: conn.bank_name, rawTxCount: transactions.length },
@@ -330,9 +470,8 @@ function createReadLineBridge(
       throw new Error(OTP_REQUIRED_MESSAGE);
     }
 
-    // Prefer the bank panel thread; fall back to the group's active topic so the
-    // prompt is visible where the user actually reads messages.
-    const otpThreadId = conn.panel_message_thread_id ?? group.active_topic_id;
+    if (!ctx.keepLease()) throw new Error(SYNC_LEASE_LOST_MESSAGE);
+    const otpThreadId = syncReplyThread(conn, group);
     const promptMsgId = await sendOtpPrompt(ctx, prompt, otpThreadId);
 
     // Release the global shim mutex while waiting for user OTP input so other sync
@@ -343,15 +482,15 @@ function createReadLineBridge(
     releaseBeforeOtp();
 
     const code = await awaitOtpCode(ctx, promptMsgId);
+    if (!ctx.keepLease()) throw new Error(SYNC_LEASE_LOST_MESSAGE);
 
-    // Send a new "accepted" message — keep the original credentials panel intact
-    // so the final sync status continues to edit it.
     await withChatContext(group.telegram_group_id, otpThreadId, () =>
       sendMessage('⌛ Принято, синхронизируем...'),
     ).catch(() => {});
 
     // Re-acquire the global shim mutex before the plugin resumes execution.
     await acquireShimMutex(mutex);
+    if (!ctx.keepLease()) throw new Error(SYNC_LEASE_LOST_MESSAGE);
     if (shimRef.current) {
       (globalThis as { ZenMoney?: unknown }).ZenMoney = shimRef.current;
     }
@@ -382,7 +521,7 @@ async function sendOtpPrompt(
 async function awaitOtpCode(ctx: SyncContext, promptMsgId: number | null): Promise<string> {
   const { connectionId, group } = ctx;
   try {
-    return await registerOtpRequest(connectionId, group.telegram_group_id);
+    return await registerOtpRequest(connectionId, group.telegram_group_id, ctx.keepLease);
   } catch (err) {
     // OTP timed out — edit the prompt message to offer a retry button.
     if (promptMsgId && err instanceof Error && err.message.includes('истекло')) {
@@ -409,35 +548,94 @@ async function awaitOtpCode(ctx: SyncContext, promptMsgId: number | null): Promi
   }
 }
 
-/** Scrape done — re-read panel_message_id (OTP handler may have updated it) and show
- *  intermediate progress so the user sees we're still working. */
-async function showProcessingProgress(ctx: SyncContext, txCount: number): Promise<void> {
-  const connAfterScrape = database.bankConnections.findById(ctx.connectionId);
-  if (!connAfterScrape?.panel_message_id) return;
+interface ScrapedBankActivity {
+  transactions: ZenTransaction[];
+  transfers: OwnAccountTransfer[];
+}
 
-  const txInfo = txCount > 0 ? `\n\nПолучено транзакций: ${txCount}` : '';
-  await editPanelProgress(
-    ctx.group,
-    connAfterScrape.panel_message_id,
-    `⌛ ${escapeHtml(ctx.conn.display_name)} — Обрабатываем данные...${txInfo}`,
+function normalizeScrapedActivity(
+  connectionId: number,
+  scraped: ScrapeResult,
+): ScrapedBankActivity {
+  const accounts = database.bankAccounts.findByConnectionId(connectionId);
+  const accountsById = new Map(accounts.map((account) => [account.account_id, account]));
+  const accountCurrencyMap = new Map<string, string>();
+  for (const account of scraped.accounts) {
+    const currency = account.instrument ?? account.currency;
+    if (currency) accountCurrencyMap.set(account.id, currency);
+  }
+  const transactions: ZenTransaction[] = [];
+  const transfers: OwnAccountTransfer[] = [];
+  const transferIds = new Set<string>();
+
+  for (const raw of scraped.transactions) {
+    if (isAccountToAccountMovement(raw)) {
+      const transfer = normalizeOwnTransfer(raw, accountsById);
+      if (transfer) transfers.push(transfer);
+      for (const leg of raw.movements) {
+        transferIds.add(String(movementId(leg, raw.date, leg.account.id)));
+      }
+      continue;
+    }
+    const normalized = normalizePluginsTransaction(raw, accountCurrencyMap);
+    if (normalized) transactions.push(normalized);
+  }
+
+  return { transactions: transactions.filter((tx) => !transferIds.has(String(tx.id))), transfers };
+}
+
+type IdentifiedMovement = Omit<PluginsMovement, 'account'> & { account: { id: string } };
+type AccountToAccountMovement = Omit<ZenPluginsTransaction, 'movements'> & {
+  movements: [IdentifiedMovement, IdentifiedMovement];
+};
+
+/** Two explicit, distinct account IDs are the plugin's own-account pairing evidence. */
+function isAccountToAccountMovement(
+  raw: ZenTransaction | ZenPluginsTransaction,
+): raw is AccountToAccountMovement {
+  if (!('movements' in raw)) return false;
+  const [first, second] = raw.movements;
+  return Boolean(
+    first &&
+      second &&
+      'id' in first.account &&
+      'id' in second.account &&
+      first.account.id &&
+      second.account.id &&
+      first.account.id !== second.account.id,
   );
 }
 
-/** Normalizes transactions from ZenPlugins movements-based format to our flat ZenTransaction. */
-function normalizeScrapedTransactions(scraped: ScrapeResult): ZenTransaction[] {
-  // Build account currency map for ZenPlugins-format transaction normalization
-  const accountCurrencyMap = new Map<string, string>();
-  for (const acc of scraped.accounts) {
-    const currency = acc.instrument ?? acc.currency ?? '';
-    if (currency) accountCurrencyMap.set(acc.id, currency);
-  }
+function normalizeOwnTransfer(
+  raw: AccountToAccountMovement,
+  accounts: Map<string, BankAccount>,
+): OwnAccountTransfer | null {
+  if (raw.hold) return null;
+  const [first, second] = raw.movements;
+  const [debit, credit] = (first.sum ?? 0) < 0 ? [first, second] : [second, first];
+  const from = accounts.get(debit.account.id);
+  const to = accounts.get(credit.account.id);
+  if (!from || !to || debit.sum === null || credit.sum === null) return null;
+  if (!Number.isFinite(debit.sum) || !Number.isFinite(credit.sum)) return null;
+  if (debit.sum >= 0 || credit.sum <= 0) return null;
 
-  const normalizedTransactions: ZenTransaction[] = [];
-  for (const rawTx of scraped.transactions) {
-    const normalized = normalizePluginsTransaction(rawTx, accountCurrencyMap);
-    if (normalized !== null) normalizedTransactions.push(normalized);
-  }
-  return normalizedTransactions;
+  return {
+    date: rawDateToString(raw.date),
+    from: {
+      accountId: from.account_id,
+      externalId: String(movementId(debit, raw.date, from.account_id)),
+      title: from.title,
+      amount: -debit.sum,
+      currency: from.currency,
+    },
+    to: {
+      accountId: to.account_id,
+      externalId: String(movementId(credit, raw.date, to.account_id)),
+      title: to.title,
+      amount: credit.sum,
+      currency: to.currency,
+    },
+  };
 }
 
 function upsertAccounts(connectionId: number, accounts: ZenAccount[]): void {
@@ -458,13 +656,79 @@ function upsertAccounts(connectionId: number, accounts: ZenAccount[]): void {
   }
 }
 
-/**
- * Transaction sync is opt-in per group (bank_cards_enabled). When off, the
- * cycle is balance-only: accounts/balances are still upserted so /bank
- * shows the balance, but transactions are neither stored nor carded — so no
- * pending backlog accumulates while cards are off.
- */
-async function syncTransactionsIfEnabled(
+/** Store transfers separately from the expense confirmation pipeline. */
+async function syncOwnTransfers(ctx: SyncContext, transfers: OwnAccountTransfer[]): Promise<void> {
+  const { connectionId, conn } = ctx;
+  // TBC groups transfer history by midnight in Tbilisi, often the prior UTC date.
+  const isTbc = conn.bank_name === 'tbc-ge';
+  const bankDay = (date: Date) =>
+    isTbc ? TBILISI_CALENDAR_DATE.format(date) : date.toISOString().slice(0, 10);
+  const firstNoticeDay = bankDay(conn.last_sync_at ? ctx.fromDate : new Date());
+  const excludedIds = getExcludedAccountIds(connectionId);
+  const canNotify = (transfer: OwnAccountTransfer) =>
+    !excludedIds.has(transfer.from.accountId) && !excludedIds.has(transfer.to.accountId);
+
+  for (const transfer of transfers) {
+    const { from } = transfer;
+    const timestamp = transfer.date.includes('T') ? new Date(transfer.date) : null;
+    if (timestamp && !Number.isFinite(timestamp.getTime())) continue;
+    const date = timestamp ? bankDay(timestamp) : transfer.date;
+    database.bankTransactions.storeOwnTransfer(
+      {
+        connection_id: connectionId,
+        external_id: from.externalId,
+        account_id: from.accountId,
+        date,
+        time: isTbc || !timestamp ? null : extractTime(timestamp.toISOString()),
+        amount: from.amount,
+        sign_type: 'debit',
+        currency: from.currency,
+        raw_data: JSON.stringify({
+          own_transfer: transfer,
+          // A booked transfer can carry the bank's next calendar date before UTC midnight.
+          notify: date >= firstNoticeDay && canNotify(transfer),
+        }),
+      },
+      transfer.to,
+    );
+  }
+
+  await sendOwnTransferNotices(ctx, canNotify);
+}
+
+async function sendOwnTransferNotices(
+  ctx: SyncContext,
+  canNotify: (transfer: OwnAccountTransfer) => boolean,
+): Promise<void> {
+  const { connectionId, group, conn } = ctx;
+  const threadId = conn.panel_message_thread_id ?? group.active_topic_id;
+  for (const row of database.bankTransactions.findUnsentOwnTransfers(connectionId)) {
+    if (!ctx.keepLease()) return;
+    try {
+      const { own_transfer: transfer } = JSON.parse(row.raw_data) as {
+        own_transfer: OwnAccountTransfer;
+      };
+      if (!canNotify(transfer)) continue;
+      const message = await withChatContext(group.telegram_group_id, threadId, () =>
+        sendMessage(formatOwnTransferNotice(conn.display_name, transfer)),
+      );
+      if (message) database.bankTransactions.setOwnTransferMessageId(row.id, message.message_id);
+    } catch (err) {
+      logger.warn({ err, transactionId: row.id }, 'Failed to send transfer notice');
+    }
+  }
+}
+
+function formatOwnTransferNotice(bankName: string, transfer: OwnAccountTransfer): string {
+  const { from, to } = transfer;
+  const debit = neutralizeHtml(formatAmount(from.amount, from.currency));
+  const credit = neutralizeHtml(formatAmount(to.amount, to.currency));
+  const amount = debit === credit ? debit : `${debit} → ${credit}`;
+  return `🔁 Перевод между своими счетами — ${amount}\n🏦 ${neutralizeHtml(bankName)}\n${neutralizeHtml(from.title)} → ${neutralizeHtml(to.title)}`;
+}
+
+/** Expense confirmation is opt-in. Own transfers have already been processed. */
+async function syncExpenseTransactionsIfEnabled(
   ctx: SyncContext,
   transactions: ZenTransaction[],
 ): Promise<void> {
@@ -472,10 +736,11 @@ async function syncTransactionsIfEnabled(
   if (!group.bank_cards_enabled) {
     logger.info(
       { connectionId, groupId: group.id, transactions: transactions.length },
-      'Bank cards disabled for group — balance-only sync, transactions skipped',
+      'Bank cards disabled for group — expense transactions skipped',
     );
     return;
   }
+  if (transactions.length === 0) return;
 
   // Load approved merchant rules once for this cycle
   const approvedRules = database.merchantRules.findApproved();
@@ -489,7 +754,7 @@ async function syncTransactionsIfEnabled(
   }
 
   // Phase 2+3: AI prefill, per-tx confirmation cards, and old-tx summary
-  await pushAutomaticCards(newPendingTxs, conn, group, today);
+  await pushAutomaticCards(newPendingTxs, conn, group, today, ctx.keepLease);
 }
 
 /** Stores one scraped transaction; returns the new row only when it is a freshly inserted pending debit. */
@@ -530,21 +795,6 @@ function insertBankTransaction(
   return inserted && status === 'pending' ? inserted : null;
 }
 
-/** Update panel message with fresh status after a successful sync. */
-async function refreshPanelAfterSync(ctx: SyncContext): Promise<void> {
-  const freshConn = database.bankConnections.findById(ctx.connectionId);
-  if (!freshConn?.panel_message_id) return;
-
-  const panelMsgId = freshConn.panel_message_id;
-  const panelText = buildBankStatusText(freshConn);
-  const keyboard = buildBankManageKeyboard(freshConn);
-  await withChatContext(ctx.group.telegram_group_id, null, () =>
-    editMessageText(panelMsgId, panelText, {
-      reply_markup: { inline_keyboard: keyboard },
-    }),
-  ).catch((err) => logger.warn({ err }, 'Failed to update panel message after sync'));
-}
-
 /**
  * Routes a failed cycle: OTP events are not bank-side failures and don't count against
  * consecutive_failures; everything else goes through handleSyncError.
@@ -553,48 +803,44 @@ async function handleCycleError(
   connectionId: number,
   conn: BankConnection,
   error: unknown,
-): Promise<void> {
+  keepLease: () => boolean,
+): Promise<BankConnection | null> {
   if (error instanceof Error && error.message.includes('истекло')) {
     logger.info({ connectionId }, 'OTP not entered in time — sync paused until user retries');
-    return;
+    return null;
   }
   if (error instanceof Error && error.message === OTP_REQUIRED_MESSAGE) {
     logger.info({ connectionId }, 'OTP required for cron sync — notifying user to sync manually');
-    await notifyManualSyncNeeded(connectionId, conn);
-    return;
+    await notifyManualSyncNeeded(connectionId, conn, keepLease);
+    return null;
   }
-  await handleSyncError(connectionId, conn, error);
+  await handleSyncError(connectionId, conn, error, keepLease);
+  return keepLease() ? database.bankConnections.findById(connectionId) : null;
 }
 
-/** Tells the user (panel edit, else a new thread message) that a code is needed for syncing. */
-async function notifyManualSyncNeeded(connectionId: number, conn: BankConnection): Promise<void> {
-  const notifyGroup = database.groups.findById(conn.group_id);
+/** Send one actionable notice until the connection's sync state changes. */
+async function notifyManualSyncNeeded(
+  connectionId: number,
+  conn: BankConnection,
+  keepLease: () => boolean,
+): Promise<void> {
+  const group = database.groups.findById(conn.group_id);
   const freshConn = database.bankConnections.findById(connectionId);
-  if (!freshConn || !notifyGroup) return;
-
-  const threadId = freshConn.panel_message_thread_id ?? notifyGroup.active_topic_id;
-  const keyboard = {
-    inline_keyboard: [
-      [{ text: '🔄 Синхронизировать', callback_data: `bank_sync:${connectionId}` }],
-    ],
-  };
-  if (freshConn.panel_message_id) {
-    const panelMsgId = freshConn.panel_message_id;
-    await withChatContext(notifyGroup.telegram_group_id, null, () =>
-      editMessageText(
-        panelMsgId,
-        `🔐 ${escapeHtml(conn.display_name)} — для синхронизации нужен код`,
-        { reply_markup: keyboard },
-      ),
-    ).catch(() => {});
-  } else if (threadId !== null) {
-    await withChatContext(notifyGroup.telegram_group_id, threadId, () =>
-      sendMessage(
-        `🔐 ${escapeHtml(conn.display_name)} — требует код. Нажми кнопку для синхронизации.`,
-        { reply_markup: keyboard },
-      ),
-    ).catch(() => {});
-  }
+  if (!group || !freshConn || freshConn.last_error === OTP_REQUIRED_STATUS) return;
+  const threadId = freshConn.panel_message_thread_id ?? group.active_topic_id;
+  const sent = await withChatContext(group.telegram_group_id, threadId, () =>
+    sendMessage(`🔐 ${neutralizeHtml(conn.display_name)} — для синхронизации нужен код.`, {
+      reply_markup: {
+        inline_keyboard: [
+          [{ text: '🔄 Синхронизировать', callback_data: `bank_sync:${connectionId}` }],
+        ],
+      },
+    }),
+  ).catch((err) => {
+    logger.warn({ err, connectionId }, 'Failed to send manual bank sync notice');
+    return null;
+  });
+  if (sent) updateLeasedConnection(connectionId, keepLease, { last_error: OTP_REQUIRED_STATUS });
 }
 
 /**
@@ -636,29 +882,20 @@ async function handleSyncError(
   connectionId: number,
   conn: BankConnection,
   error: unknown,
+  keepLease: () => boolean,
 ): Promise<void> {
   const message = zenErrorMessage(error);
   const failures = conn.consecutive_failures + 1;
 
-  database.bankConnections.update(connectionId, {
+  const updated = updateLeasedConnection(connectionId, keepLease, {
     consecutive_failures: failures,
     last_error: message,
   });
+  if (!updated) return;
 
   logger.error({ err: error, connectionId, failures }, 'Sync cycle failed');
 
   const group = database.groups.findById(conn.group_id);
-
-  // Always update the panel message to reflect the new error state
-  const freshConn = database.bankConnections.findById(connectionId);
-  if (freshConn?.panel_message_id && group) {
-    const panelMsgId = freshConn.panel_message_id;
-    await withChatContext(group.telegram_group_id, null, () =>
-      editMessageText(panelMsgId, buildBankStatusText(freshConn), {
-        reply_markup: { inline_keyboard: buildBankManageKeyboard(freshConn) },
-      }),
-    ).catch((err) => logger.warn({ err }, 'Failed to update panel message after error'));
-  }
 
   // Send alert only on the 3rd failure (not on every subsequent failure)
   if (failures === MAX_CONSECUTIVE_FAILURES) {
@@ -840,9 +1077,11 @@ async function pushAutomaticCards(
   conn: BankConnection,
   group: Group,
   today: string,
+  keepLease: () => boolean,
 ): Promise<void> {
   // Phase 2: batch AI pre-fill for all new pending transactions
   const prefillResults = await preFillTransactions(newPendingTxs, group.id);
+  if (!keepLease()) return;
   storePrefills(newPendingTxs, prefillResults);
 
   // Phase 3: send confirmation cards — only for today's transactions
@@ -857,6 +1096,7 @@ async function pushAutomaticCards(
     // Skip cards for transactions from excluded accounts
     if (isFromExcludedAccount(inserted, conn.id)) continue;
 
+    if (!keepLease()) return;
     await sendTodayCard(inserted, prefilled.category, conn, group);
   }
 
@@ -867,7 +1107,7 @@ async function pushAutomaticCards(
       category: prefillResults[i]?.category ?? tx.prefill_category ?? '—',
     }))
     .filter(({ tx }) => tx.date !== today);
-  if (oldTxsWithPrefill.length > 0) {
+  if (oldTxsWithPrefill.length > 0 && keepLease()) {
     await notifyOldTransactions(oldTxsWithPrefill, conn, group);
   }
 }

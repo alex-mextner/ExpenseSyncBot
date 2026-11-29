@@ -1,8 +1,9 @@
 // Tests for BankConnectionsRepository — CRUD, wizard lifecycle, sync queries
 
-import type { Database } from 'bun:sqlite';
+import { constants, Database } from 'bun:sqlite';
 import { afterAll, beforeEach, describe, expect, test } from 'bun:test';
 import { clearTestDb, createTestDb } from '../../test-utils/db';
+import { runMigrations } from '../schema';
 import { BankConnectionsRepository } from './bank-connections.repository';
 import { GroupRepository } from './group.repository';
 
@@ -128,4 +129,53 @@ describe('BankConnectionsRepository', () => {
     });
     expect(newConn.consecutive_failures).toBe(0);
   });
+});
+
+test('two SQLite connections respect the active lease and fence expired owners', () => {
+  const uri = `file:bank-sync-${crypto.randomUUID()}?mode=memory&cache=shared`;
+  const flags =
+    constants.SQLITE_OPEN_URI | constants.SQLITE_OPEN_READWRITE | constants.SQLITE_OPEN_CREATE;
+  const firstDb = new Database(uri, flags);
+  const secondDb = new Database(uri, flags);
+
+  try {
+    firstDb.exec('PRAGMA foreign_keys = ON');
+    runMigrations(firstDb);
+    const first = new BankConnectionsRepository(firstDb);
+    const second = new BankConnectionsRepository(secondDb);
+    const group = new GroupRepository(firstDb).create({ telegram_group_id: 123 });
+    const conn = first.create({
+      group_id: group.id,
+      bank_name: 'test-bank',
+      display_name: 'Test Bank',
+      status: 'active',
+    });
+    const minute = 60_000;
+    const now = Date.now();
+
+    expect(first.acquireSyncLease(conn.id, 'first', now)).toBe(true);
+    expect(second.acquireSyncLease(conn.id, 'second', now + minute)).toBe(false);
+    expect(first.renewSyncLease(conn.id, 'first', now + 4 * minute)).toBe(true);
+    expect(second.acquireSyncLease(conn.id, 'second', now + 6 * minute)).toBe(false);
+    expect(second.acquireSyncLease(conn.id, 'second', now + 10 * minute)).toBe(true);
+    expect(first.renewSyncLease(conn.id, 'first', now + 11 * minute)).toBe(false);
+    first.releaseSyncLease(conn.id, 'first');
+    expect(first.acquireSyncLease(conn.id, 'first', now + 11 * minute)).toBe(false);
+
+    // A worker that missed its heartbeat cannot revive an expired lease, even when no
+    // other worker has claimed it yet.
+    expect(second.renewSyncLease(conn.id, 'second', now + 15 * minute)).toBe(false);
+    expect(first.acquireSyncLease(conn.id, 'first', now + 15 * minute)).toBe(true);
+
+    // Reconnecting clears the old owner even if setup finishes before its next heartbeat.
+    second.update(conn.id, { status: 'setup' });
+    second.update(conn.id, { status: 'active' });
+    expect(first.renewSyncLease(conn.id, 'first', now + 16 * minute)).toBe(false);
+    expect(second.acquireSyncLease(conn.id, 'second', now + 16 * minute)).toBe(true);
+    first.releaseSyncLease(conn.id, 'first');
+    expect(first.acquireSyncLease(conn.id, 'first', now + 17 * minute)).toBe(false);
+  } finally {
+    secondDb.close();
+    firstDb.close();
+  }
 });

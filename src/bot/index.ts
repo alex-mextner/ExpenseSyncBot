@@ -118,10 +118,7 @@ export function createBot(): Bot {
   bot.command('sync', requireGroup(requireGoogle(handleSyncCommand)));
   bot.command('repair', requireGroup(requireGoogle(handleRepairCommand)));
   bot.command('scan', requireGroup(handleScanCommand));
-  bot.command(
-    'bank',
-    requireGroup((ctx, group) => handleBankCommand(ctx, group, bot)),
-  );
+  bot.command('bank', requireGroup(handleBankCommand));
 
   // Commands — require configured group + fresh expenses
   bot.command('stats', withSync(requireGroup(handleStatsCommand), { expenses: true }));

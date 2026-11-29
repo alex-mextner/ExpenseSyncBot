@@ -1,10 +1,18 @@
 // Tests for sync-service — core bank sync loop behaviours:
 // happy path, per-connection mutex, OTP pause, failure counter, old-tx filtering, dedup.
 
-import { beforeEach, describe, expect, it, mock } from 'bun:test';
-import type { BankAccount, BankConnection, BankTransaction, Group } from '../../database/types';
+import { afterEach, beforeEach, describe, expect, it, mock, setSystemTime, spyOn } from 'bun:test';
+import type {
+  BankAccount,
+  BankConnection,
+  BankTransaction,
+  CreateBankTransactionData,
+  Group,
+} from '../../database/types';
 import { makeBankTransaction } from '../../test-utils/fixtures';
 import { createMockLogger } from '../../test-utils/mocks/logger';
+import { sanitizeHtmlForTelegram } from '../../utils/html';
+import type { Transaction as ZenPluginsTransaction } from './zenmoney-types';
 
 // ── Logger ─────────────────────────────────────────────────────────────────
 
@@ -27,7 +35,8 @@ mock.module('../../config/env', () => ({
 
 // ── node-cron: don't actually schedule ─────────────────────────────────────
 
-mock.module('node-cron', () => ({ default: { schedule: () => {} } }));
+const scheduleMock = mock((_pattern: string, _tick: () => void) => {});
+mock.module('node-cron', () => ({ default: { schedule: scheduleMock } }));
 
 // ── Crypto: bypass real decrypt ────────────────────────────────────────────
 
@@ -78,12 +87,11 @@ mock.module('./prefill', () => ({
 
 // ── Telegram sender ────────────────────────────────────────────────────────
 
-const sendMessageMock = mock(async (_text: string, _opts?: unknown) => ({
-  message_id: 42,
-  chat: { id: -100, type: 'supergroup' },
-  date: 0,
-  text: '_text',
-}));
+const sendMessageMock = mock(
+  async (_text: string, _opts?: unknown): Promise<{ message_id: number } | null> => ({
+    message_id: 42,
+  }),
+);
 const editMessageTextMock = mock(async (..._args: unknown[]) => undefined);
 const withChatContextMock = mock(async <T>(_c: number, _t: number | null, fn: () => Promise<T>) =>
   fn(),
@@ -117,7 +125,11 @@ const fakePlugin = {
 };
 
 mock.module('./registry', () => ({
-  BANK_REGISTRY: { 'test-bank': fakePlugin } as Record<string, typeof fakePlugin>,
+  BANK_REGISTRY: {
+    'test-bank': fakePlugin,
+    'tbc-ge': fakePlugin,
+    'bankofgeorgia-ge': fakePlugin,
+  } as Record<string, typeof fakePlugin>,
 }));
 
 // ── Runtime: minimal ZenMoney shim stub ────────────────────────────────────
@@ -142,6 +154,7 @@ const store: {
   nextTxId: number;
   pluginState: Map<number, Map<string, string>>;
   credentials: Map<number, string>;
+  syncLeases: Map<number, string>;
 } = {
   connections: new Map(),
   groups: new Map(),
@@ -150,6 +163,7 @@ const store: {
   nextTxId: 1,
   pluginState: new Map(),
   credentials: new Map(),
+  syncLeases: new Map(),
 };
 
 function buildConnection(overrides: Partial<BankConnection> = {}): BankConnection {
@@ -191,6 +205,8 @@ function buildGroup(overrides: Partial<Group> = {}): Group {
     ...overrides,
   };
 }
+
+const renewSyncLeaseMock = mock((id: number, owner: string) => store.syncLeases.get(id) === owner);
 
 const bankConnectionsUpdateMock = mock((id: number, data: Partial<BankConnection>) => {
   const existing = store.connections.get(id);
@@ -279,6 +295,16 @@ mock.module('../../database', () => ({
       findAllActive: () => [...store.connections.values()].filter((c) => c.status === 'active'),
       findById: (id: number) => store.connections.get(id) ?? null,
       update: bankConnectionsUpdateMock,
+      acquireSyncLease: (id: number, owner: string) => {
+        if (store.connections.get(id)?.status !== 'active' || store.syncLeases.has(id))
+          return false;
+        store.syncLeases.set(id, owner);
+        return true;
+      },
+      renewSyncLease: renewSyncLeaseMock,
+      releaseSyncLease: (id: number, owner: string) => {
+        if (store.syncLeases.get(id) === owner) store.syncLeases.delete(id);
+      },
     },
     bankCredentials: {
       findByConnectionId: (id: number) => {
@@ -293,8 +319,34 @@ mock.module('../../database', () => ({
     },
     bankTransactions: {
       insertIgnore: bankTxInsertIgnoreMock,
+      storeOwnTransfer: (data: Omit<CreateBankTransactionData, 'status'>) => {
+        const old = store.transactions.find(
+          (tx) => tx.connection_id === data.connection_id && tx.external_id === data.external_id,
+        );
+        if (!old) {
+          bankTxInsertIgnoreMock({
+            ...data,
+            account_id: data.account_id ?? null,
+            time: data.time ?? null,
+            merchant: null,
+            merchant_normalized: null,
+            mcc: null,
+            status: 'skipped',
+          });
+        } else if (old.status === 'pending') {
+          Object.assign(old, data, { status: 'skipped', telegram_message_id: null });
+        }
+      },
       setPrefill: bankTxSetPrefillMock,
       setTelegramMessageId: bankTxSetMessageIdMock,
+      findUnsentOwnTransfers: (id: number) =>
+        store.transactions.filter(
+          (tx) =>
+            tx.connection_id === id &&
+            tx.telegram_message_id === null &&
+            JSON.parse(tx.raw_data).notify === true,
+        ),
+      setOwnTransferMessageId: bankTxSetMessageIdMock,
       findPendingByConnectionId: (id: number) =>
         store.transactions.filter((t) => t.connection_id === id && t.status === 'pending'),
       updateStatus: mock(() => undefined),
@@ -306,7 +358,7 @@ mock.module('../../database', () => ({
       findById: (id: number) => store.groups.get(id) ?? null,
     },
     queryOne: <T>(sql: string, ..._params: unknown[]): T | null => {
-      // Only one SELECT is used in the code path under test: the plugin-state check.
+      // The query under test checks whether the plugin has initialized.
       if (sql.includes('bank_plugin_state')) {
         const connId = _params[0] as number;
         const count = store.pluginState.get(connId)?.size ?? 0;
@@ -316,7 +368,7 @@ mock.module('../../database', () => ({
     },
     queryAll: <T>(_sql: string, ..._params: unknown[]): T[] => [],
     exec: () => undefined,
-    getDb: () => ({}) as never,
+    getDb: () => ({ transaction: (fn: () => unknown) => fn }) as never,
   },
 }));
 
@@ -324,7 +376,9 @@ mock.module('../../database', () => ({
 // Import module under test AFTER all mocks are registered.
 // ─────────────────────────────────────────────────────────────────────────
 
-const { triggerManualSync, activateNewConnection } = await import('./sync-service');
+const { triggerManualSync, activateNewConnection, startSyncService } = await import(
+  './sync-service'
+);
 
 // ─────────────────────────────────────────────────────────────────────────
 // Helpers
@@ -352,6 +406,7 @@ function seedConnection(
 }
 
 function resetMocks(): void {
+  scheduleMock.mockClear();
   logMock.info.mockClear();
   logMock.warn.mockClear();
   logMock.error.mockClear();
@@ -363,6 +418,7 @@ function resetMocks(): void {
   editMessageTextMock.mockClear();
   withChatContextMock.mockClear();
   sendDirectMock.mockClear();
+  renewSyncLeaseMock.mockClear();
   bankConnectionsUpdateMock.mockClear();
   bankTxInsertIgnoreMock.mockClear();
   bankTxSetPrefillMock.mockClear();
@@ -391,6 +447,7 @@ function resetStore(): void {
   store.nextTxId = 1;
   store.pluginState.clear();
   store.credentials.clear();
+  store.syncLeases.clear();
 }
 
 beforeEach(() => {
@@ -475,7 +532,8 @@ describe('runSyncCycle — mutex', () => {
     const gate = new Promise<{ accounts: unknown[]; transactions: unknown[] }>((resolve) => {
       release = resolve;
     });
-    scrapeImpl.fn = () => gate;
+    const scrape = mock(() => gate);
+    scrapeImpl.fn = scrape;
 
     const first = triggerManualSync(conn.id);
     // Yield so the first call acquires the mutex and starts scraping
@@ -495,26 +553,270 @@ describe('runSyncCycle — mutex', () => {
     );
     expect(skipLog).toBeTruthy();
 
-    // scrape should have been called only once (the second invocation skipped early)
-    // Can't easily count scrape calls — but prefill is a good proxy and was called once.
-    expect(prefillMock).toHaveBeenCalledTimes(1);
+    expect(scrape).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('published bank status snapshots', () => {
+  it('updates balances at startup and on schedule without touching an earlier status', async () => {
+    const conn = seedConnection({ panel_message_id: 5000 });
+    const scrape = mock(async () => ({
+      accounts: [{ id: 'acc1', title: 'Main', balance: 100, instrument: 'EUR' }],
+    }));
+    scrapeImpl.fn = scrape;
+
+    startSyncService();
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    scheduleMock.mock.calls[0]?.[1]();
+    await new Promise<void>((resolve) => setImmediate(resolve));
+
+    expect(scrape).toHaveBeenCalledTimes(2);
+    expect(store.accounts[0]?.balance).toBe(100);
+    expect(store.connections.get(conn.id)?.last_sync_at).not.toBeNull();
+    expect(editMessageTextMock).not.toHaveBeenCalled();
+    expect(sendMessageMock).not.toHaveBeenCalled();
+    expect(logMock.error).not.toHaveBeenCalled();
+  });
+
+  it('finalizes only the new setup prompt during initial sync', async () => {
+    const conn = seedConnection({ panel_message_id: 5000 });
+
+    await activateNewConnection(conn.id, 7000);
+
+    expect(editMessageTextMock).toHaveBeenCalledTimes(1);
+    expect(editMessageTextMock).toHaveBeenCalledWith(
+      7000,
+      'status',
+      expect.objectContaining({ reply_markup: { inline_keyboard: [] } }),
+    );
+    expect(sendMessageMock).not.toHaveBeenCalled();
+    expect(logMock.error).not.toHaveBeenCalled();
+  });
+
+  it('offers to retry the initial sync instead of leaving the setup prompt waiting', async () => {
+    const conn = seedConnection({ panel_message_id: 5000 });
+    store.credentials.clear();
+
+    await activateNewConnection(conn.id, 7000);
+
+    expect(editMessageTextMock).toHaveBeenCalledTimes(1);
+    expect(editMessageTextMock).toHaveBeenCalledWith(
+      7000,
+      expect.stringContaining('не удалось'),
+      expect.objectContaining({
+        reply_markup: {
+          inline_keyboard: [
+            [{ text: '🔄 Синхронизировать', callback_data: `bank_sync:${conn.id}` }],
+          ],
+        },
+      }),
+    );
+    expect(sendMessageMock).not.toHaveBeenCalled();
+  });
+
+  it('finalizes the setup prompt even when a scheduled sync has already claimed the bank', async () => {
+    const conn = seedConnection({ panel_message_id: 5000 });
+    const scrape = mock(async () => ({ accounts: [], transactions: [] }));
+    scrapeImpl.fn = scrape;
+    store.syncLeases.set(conn.id, 'scheduled');
+
+    await activateNewConnection(conn.id, 7000);
+
+    expect(scrape).not.toHaveBeenCalled();
+    expect(editMessageTextMock).toHaveBeenCalledTimes(1);
+    expect(editMessageTextMock).toHaveBeenCalledWith(
+      7000,
+      expect.stringContaining('синхронизация уже выполняется'),
+      expect.anything(),
+    );
+    expect(logMock.error).not.toHaveBeenCalled();
+  });
+
+  it('keeps the status snapshot intact when a background sync fails', async () => {
+    const conn = seedConnection({ panel_message_id: 5000 });
+    scrapeImpl.fn = async () => {
+      throw new Error('Network timeout');
+    };
+
+    startSyncService();
+    await new Promise<void>((resolve) => setImmediate(resolve));
+
+    expect(store.connections.get(conn.id)?.consecutive_failures).toBe(1);
+    expect(editMessageTextMock).not.toHaveBeenCalled();
+    expect(sendMessageMock).not.toHaveBeenCalled();
+    expect(logMock.error).toHaveBeenCalled();
+  });
+});
+
+describe('runSyncCycle — lease renewal', () => {
+  it('keeps its heartbeat through a transient database error and stops on confirmed loss', async () => {
+    const conn = seedConnection();
+    const interval = spyOn(globalThis, 'setInterval');
+    const clear = spyOn(globalThis, 'clearInterval');
+    let finishScrape: (() => void) | undefined;
+    scrapeImpl.fn = async () => {
+      await new Promise<void>((resolve) => {
+        finishScrape = resolve;
+      });
+      return { accounts: [], transactions: [] };
+    };
+    const sync = triggerManualSync(conn.id);
+
+    try {
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      const pulse = interval.mock.calls.find(([, delay]) => delay === 60_000)?.[0];
+      if (typeof pulse !== 'function') throw new Error('Missing sync lease heartbeat');
+
+      renewSyncLeaseMock.mockImplementationOnce(() => {
+        throw new Error('SQLITE_BUSY');
+      });
+      pulse();
+      expect(clear).not.toHaveBeenCalled();
+
+      pulse();
+      expect(clear).not.toHaveBeenCalled();
+      store.syncLeases.delete(conn.id);
+      pulse();
+      expect(clear).toHaveBeenCalledTimes(1);
+    } finally {
+      finishScrape?.();
+      await sync;
+      interval.mockRestore();
+      clear.mockRestore();
+    }
+  });
+
+  it('does not count an unconfirmed lease as a bank failure when renewal later works', async () => {
+    const conn = seedConnection({ consecutive_failures: 2 }, { active_topic_id: 77 });
+    scrapeImpl.fn = async () => {
+      throw new Error('Bank sync lease lost');
+    };
+
+    expect(await triggerManualSync(conn.id)).toBeNull();
+    expect(store.connections.get(conn.id)?.consecutive_failures).toBe(2);
+    expect(store.connections.get(conn.id)?.last_error).toBeNull();
+    expect(sendMessageMock).not.toHaveBeenCalled();
+  });
+});
+
+describe('runSyncCycle — scrape deadline', () => {
+  afterEach(() => setSystemTime());
+
+  it('does not reclaim an expired lease from a scrape still blocked in this process', async () => {
+    setSystemTime(new Date('2026-05-25T00:00:00.000Z'));
+    const conn = seedConnection();
+    let finishScrape: (() => void) | undefined;
+    scrapeImpl.fn = async () => {
+      await new Promise<void>((resolve) => {
+        finishScrape = resolve;
+      });
+      return { accounts: [], transactions: [] };
+    };
+
+    startSyncService();
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    expect(finishScrape).toBeDefined();
+
+    try {
+      setSystemTime(new Date('2026-05-25T00:31:00.000Z'));
+      // The shared database's lease is now eligible for another process.
+      store.syncLeases.delete(conn.id);
+      scheduleMock.mock.calls[0]?.[1]();
+      expect(store.syncLeases.has(conn.id)).toBe(false);
+    } finally {
+      scrapeImpl.fn = async () => ({ accounts: [], transactions: [] });
+      finishScrape?.();
+      await new Promise<void>((resolve) => setImmediate(resolve));
+    }
+
+    scheduleMock.mock.calls[0]?.[1]();
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    expect(store.connections.get(conn.id)?.last_sync_at).toBe('2026-05-25T00:31:00.000Z');
+  });
+
+  it('ignores late scrape results after the lease deadline', async () => {
+    setSystemTime(new Date('2026-05-25T00:00:00.000Z'));
+    const conn = seedConnection();
+    scrapeImpl.fn = async () => {
+      setSystemTime(new Date('2026-05-25T00:31:00.000Z'));
+      return {
+        accounts: [{ id: 'acc1', title: 'Old result', balance: 100, instrument: 'EUR' }],
+      };
+    };
+
+    expect(await triggerManualSync(conn.id)).toBeNull();
+    expect(store.accounts).toHaveLength(0);
+    expect(store.connections.get(conn.id)?.last_sync_at).toBeNull();
+    expect(store.syncLeases.has(conn.id)).toBe(false);
   });
 });
 
 describe('runSyncCycle — OTP pause on cron sync', () => {
-  it('returns gracefully without incrementing failures when plugin throws "OTP required"', async () => {
+  it('does not mark a reconnected bank as needing OTP when the old notice completes', async () => {
     const conn = seedConnection();
+    scrapeImpl.fn = async () => {
+      throw new Error('OTP required — use manual sync button');
+    };
+    let finishSend: (() => void) | undefined;
+    sendMessageMock.mockImplementationOnce(async () => {
+      await new Promise<void>((resolve) => {
+        finishSend = resolve;
+      });
+      return { message_id: 42 };
+    });
+
+    startSyncService();
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    expect(finishSend).toBeDefined();
+
+    // Model the real repository revoking the previous lease on reconnect.
+    store.syncLeases.delete(conn.id);
+    scrapeImpl.fn = async () => ({ accounts: [], transactions: [] });
+    await triggerManualSync(conn.id);
+    expect(store.connections.get(conn.id)?.last_error).toBeNull();
+
+    finishSend?.();
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    expect(store.connections.get(conn.id)?.last_error).toBeNull();
+  });
+
+  it('sends one separate retry notice without editing the panel or counting a failure', async () => {
+    const conn = seedConnection({ panel_message_id: 5000 }, { active_topic_id: 71 });
 
     scrapeImpl.fn = async () => {
       throw new Error('OTP required — use manual sync button');
     };
 
-    // activateNewConnection uses allowOtp=true, but we want cron-style (allowOtp=false)
-    // for the OTP-required error path, which is emitted by readLineImpl. Simulate
-    // plugin directly throwing that exact error to test the matching branch.
-    await triggerManualSync(conn.id);
+    let leaseHeldDuringSend = false;
+    sendMessageMock.mockImplementationOnce(async () => {
+      leaseHeldDuringSend = store.syncLeases.has(conn.id);
+      return { message_id: 42 };
+    });
 
-    // Error must be handled silently — no handleSyncError branch
+    startSyncService();
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    scheduleMock.mock.calls[0]?.[1]();
+    await new Promise<void>((resolve) => setImmediate(resolve));
+
+    expect(leaseHeldDuringSend).toBe(true);
+    expect(store.syncLeases.has(conn.id)).toBe(false);
+    expect(store.connections.get(conn.id)?.last_error).toBe('Требуется код подтверждения');
+    expect(otpCancelMock).not.toHaveBeenCalled();
+    expect(editMessageTextMock).not.toHaveBeenCalled();
+    expect(sendMessageMock).toHaveBeenCalledTimes(1);
+    expect(sendMessageMock).toHaveBeenCalledWith(
+      expect.stringContaining('для синхронизации нужен код'),
+      {
+        reply_markup: {
+          inline_keyboard: [
+            [{ text: '🔄 Синхронизировать', callback_data: `bank_sync:${conn.id}` }],
+          ],
+        },
+      },
+    );
+    expect(withChatContextMock).toHaveBeenCalledWith(-1001, 71, expect.any(Function));
+
+    // OTP requests do not count as bank failures.
     const failureCall = bankConnectionsUpdateMock.mock.calls.find(
       (c) => typeof (c[1] as { consecutive_failures?: number })?.consecutive_failures === 'number',
     );
@@ -718,25 +1020,19 @@ describe('runSyncCycle — old-tx filtering', () => {
 });
 
 describe('runSyncCycle — skipped setup (no plugin state)', () => {
-  it('cron sync aborts when the plugin has no stored state yet', async () => {
-    const conn = seedConnection();
-    store.pluginState.clear(); // remove state
+  it('leaves the connection available for setup while a scheduled sync skips it', async () => {
+    const conn = seedConnection({ last_sync_at: null });
+    store.pluginState.clear();
+    const scrape = mock(async () => ({ accounts: [], transactions: [] }));
+    scrapeImpl.fn = scrape;
 
-    // Use activateNewConnection's path indirectly: cron sync uses allowOtp=false.
-    // triggerManualSync uses allowOtp=true, so it skips this guard.
-    // Simulate the cron entry point by calling the exported activator which
-    // goes via allowOtp=true — not what we want here. Instead, to exercise the
-    // allowOtp=false branch, we use the (bounded) cron entry which is only
-    // reachable via startSyncService; since we can't reach it from the test,
-    // assert behaviour indirectly: when plugin-state is empty AND allowOtp=false,
-    // scrape must not run. Since our only public allowOtp=false trigger is cron,
-    // we skip this test scenario by asserting with activateNewConnection that
-    // the sync DOES run (because allowOtp=true bypasses the state guard).
-    await activateNewConnection(conn.id);
+    startSyncService();
+    await activateNewConnection(conn.id, 7000);
 
-    // activateNewConnection uses allowOtp=true → scrape runs even without state.
-    // Assert this behaviour explicitly so regressions in the guard surface here.
-    expect(prefillMock).toHaveBeenCalledTimes(1);
+    expect(scrape).toHaveBeenCalledTimes(1);
+    expect(store.connections.get(conn.id)?.last_sync_at).not.toBeNull();
+    expect(editMessageTextMock).toHaveBeenCalledWith(7000, 'status', expect.anything());
+    expect(logMock.error).not.toHaveBeenCalled();
   });
 });
 
@@ -845,7 +1141,7 @@ describe('runSyncCycle — bank_cards_enabled toggle', () => {
     });
   }
 
-  it('cards disabled: balance-only — upserts accounts but does not store or card transactions', async () => {
+  it('cards disabled: upserts accounts without storing or confirming purchases', async () => {
     const conn = seedConnection({}, { bank_cards_enabled: 0 });
 
     const today = todayStr();
@@ -880,7 +1176,7 @@ describe('runSyncCycle — bank_cards_enabled toggle', () => {
       balance: 100,
     });
 
-    // Transactions are NOT synced when cards are off: none inserted, none stored.
+    // With cards off, purchases do not enter transaction storage.
     expect(bankTxInsertIgnoreMock).not.toHaveBeenCalled();
     expect(store.transactions.length).toBe(0);
 
@@ -889,11 +1185,10 @@ describe('runSyncCycle — bank_cards_enabled toggle', () => {
     expect(findConfirmationCard()).toBeUndefined();
     expect(findOldTxSummaryCard()).toBeUndefined();
 
-    // An info log notes the balance-only sync.
-    const balanceOnlyLog = logMock.info.mock.calls.find(
-      (c) => typeof c[1] === 'string' && c[1].includes('balance-only'),
+    const expensesSkippedLog = logMock.info.mock.calls.find(
+      (c) => typeof c[1] === 'string' && c[1].includes('expense transactions skipped'),
     );
-    expect(balanceOnlyLog).toBeTruthy();
+    expect(expensesSkippedLog).toBeTruthy();
 
     // Success path — failures still reset, no error logs.
     expect(logMock.error).not.toHaveBeenCalled();
@@ -930,6 +1225,302 @@ describe('runSyncCycle — bank_cards_enabled toggle', () => {
     expect(prefillMock).toHaveBeenCalledTimes(1);
     expect(findConfirmationCard()).toBeTruthy();
     expect(findOldTxSummaryCard()).toBeTruthy();
+    expect(logMock.error).not.toHaveBeenCalled();
+  });
+});
+
+describe('runSyncCycle — own-account transfers', () => {
+  afterEach(() => setSystemTime());
+
+  const accounts = [
+    { id: 'source', title: 'Main & Savings', instrument: 'EUR' },
+    { id: 'destination', title: 'Travel <b>Card</b>', instrument: 'USD' },
+  ];
+
+  function ownTransfer(date: Date, hold = false) {
+    return {
+      date,
+      hold,
+      merchant: null,
+      comment: null,
+      movements: [
+        { id: 'out', account: { id: 'source' }, sum: -100, fee: 0, invoice: null },
+        { id: 'in', account: { id: 'destination' }, sum: 109, fee: 0, invoice: null },
+      ],
+    } satisfies ZenPluginsTransaction;
+  }
+
+  function transferNotices() {
+    return sendMessageMock.mock.calls.filter(([text]) =>
+      text.startsWith('🔁 Перевод между своими счетами'),
+    );
+  }
+
+  it('records both currency legs and notifies once with expense cards disabled', async () => {
+    const conn = seedConnection({}, { bank_cards_enabled: 0, active_topic_id: 12 });
+    const date = new Date();
+    const transfer = ownTransfer(date);
+    const reversed: ZenPluginsTransaction = {
+      ...transfer,
+      movements: [transfer.movements[1], transfer.movements[0]],
+    };
+    const purchase = {
+      id: 'purchase',
+      date: date.toISOString(),
+      sum: -36,
+      currency: 'EUR',
+      account: 'source',
+      merchant: 'Store',
+    };
+    scrapeImpl.fn = async () => ({ accounts, transactions: [transfer, reversed, purchase] });
+
+    await triggerManualSync(conn.id);
+    await triggerManualSync(conn.id);
+
+    expect(store.transactions).toHaveLength(1);
+    expect(store.transactions[0]).toMatchObject({
+      connection_id: conn.id,
+      external_id: 'out',
+      amount: 100,
+      currency: 'EUR',
+      status: 'skipped',
+      telegram_message_id: 42,
+    });
+    expect(JSON.parse(store.transactions[0]?.raw_data ?? '{}')).toMatchObject({
+      own_transfer: {
+        from: { accountId: 'source', amount: 100, currency: 'EUR' },
+        to: { accountId: 'destination', amount: 109, currency: 'USD' },
+      },
+    });
+    expect(transferNotices()).toHaveLength(1);
+    expect(transferNotices()[0]?.[0]).toContain('Main &amp; Savings');
+    const notice = sanitizeHtmlForTelegram(transferNotices()[0]?.[0] ?? '');
+    expect(notice).toContain('Travel ‹b›Card‹/b›');
+    expect(notice).not.toContain('<b>');
+    expect(transferNotices()[0]?.[0]).toContain('100.00 EUR');
+    expect(transferNotices()[0]?.[0]).toContain('109.00 USD');
+    expect(transferNotices()[0]?.[1]).toBeUndefined();
+    expect(withChatContextMock).toHaveBeenCalledWith(-1001, 12, expect.any(Function));
+    expect(prefillMock).not.toHaveBeenCalled();
+    expect(logMock.error).not.toHaveBeenCalled();
+  });
+
+  it('notifies TBC transfers from its current bank day before UTC midnight catches up', async () => {
+    setSystemTime(new Date('2026-11-27T12:00:00Z'));
+    const conn = seedConnection({ bank_name: 'tbc-ge' }, { bank_cards_enabled: 0 });
+    scrapeImpl.fn = async () => ({
+      accounts,
+      transactions: [ownTransfer(new Date('2026-11-26T20:00:00Z'))],
+    });
+
+    await triggerManualSync(conn.id);
+
+    expect(store.transactions).toHaveLength(1);
+    expect(store.transactions[0]?.date).toBe('2026-11-27');
+    expect(transferNotices()).toHaveLength(1);
+    expect(logMock.error).not.toHaveBeenCalled();
+  });
+
+  it('compares offset timestamps against the same UTC calendar as the sync window', async () => {
+    setSystemTime(new Date('2026-11-26T22:00:00Z'));
+    const conn = seedConnection({}, { bank_cards_enabled: 0 });
+    const transfer = { ...ownTransfer(new Date()), date: '2026-11-27T00:30:00+04:00' };
+    scrapeImpl.fn = async () => ({ accounts, transactions: [transfer] });
+
+    await triggerManualSync(conn.id);
+    await triggerManualSync(conn.id);
+
+    expect(store.transactions).toHaveLength(1);
+    expect(store.transactions[0]).toMatchObject({ date: '2026-11-26', time: '20:30' });
+    expect(transferNotices()).toHaveLength(1);
+  });
+
+  it('announces a booked Bank of Georgia transfer with a post date after the current UTC day', async () => {
+    setSystemTime(new Date('2026-11-26T22:00:00Z'));
+    const conn = seedConnection({ bank_name: 'bankofgeorgia-ge' }, { bank_cards_enabled: 0 });
+    // The plugin parses bank-local postDate without an offset. In UTC the next
+    // calendar day can already be booked at the bank while today is still the 26th.
+    const booked = ownTransfer(new Date('2026-11-27T00:00:00Z'));
+    scrapeImpl.fn = async () => ({ accounts, transactions: [booked] });
+
+    await triggerManualSync(conn.id);
+
+    expect(store.transactions).toHaveLength(1);
+    expect(store.transactions[0]?.date).toBe('2026-11-27');
+    expect(transferNotices()).toHaveLength(1);
+
+    setSystemTime(new Date('2026-11-27T10:00:00Z'));
+    await triggerManualSync(conn.id);
+    expect(store.transactions).toHaveLength(1);
+    expect(transferNotices()).toHaveLength(1);
+  });
+
+  it('treats a date-only TBC value as the bank calendar date', async () => {
+    setSystemTime(new Date('2026-11-26T22:00:00Z'));
+    const conn = seedConnection({ bank_name: 'tbc-ge' }, { bank_cards_enabled: 0 });
+    const transfer = { ...ownTransfer(new Date()), date: '2026-11-27' };
+    scrapeImpl.fn = async () => ({ accounts, transactions: [transfer] });
+
+    await triggerManualSync(conn.id);
+
+    expect(store.transactions[0]).toMatchObject({ date: '2026-11-27', time: null });
+    expect(transferNotices()).toHaveLength(1);
+    expect(logMock.error).not.toHaveBeenCalled();
+  });
+
+  it('announces transfers posted between the last successful bank day and midnight', async () => {
+    setSystemTime(new Date('2026-11-27T20:05:00Z'));
+    const conn = seedConnection(
+      { bank_name: 'tbc-ge', last_sync_at: '2026-11-27T19:30:00Z' },
+      { bank_cards_enabled: 0 },
+    );
+    scrapeImpl.fn = async () => ({
+      accounts,
+      transactions: [ownTransfer(new Date('2026-11-26T20:00:00Z'))],
+    });
+
+    await triggerManualSync(conn.id);
+    await triggerManualSync(conn.id);
+
+    expect(store.transactions).toHaveLength(1);
+    expect(transferNotices()).toHaveLength(1);
+    expect(logMock.error).not.toHaveBeenCalled();
+  });
+
+  it('announces a newly settled transfer dated inside the overlapping scrape window', async () => {
+    setSystemTime(new Date('2026-11-27T20:05:00Z'));
+    const conn = seedConnection({ bank_name: 'tbc-ge' }, { bank_cards_enabled: 0 });
+    const date = new Date('2026-11-26T20:00:00Z');
+    scrapeImpl.fn = async () => ({ accounts, transactions: [ownTransfer(date, true)] });
+    await triggerManualSync(conn.id);
+    expect(store.transactions).toHaveLength(0);
+
+    setSystemTime(new Date('2026-11-27T21:00:00Z'));
+    scrapeImpl.fn = async () => ({ accounts, transactions: [ownTransfer(date)] });
+    await triggerManualSync(conn.id);
+
+    expect(store.transactions).toHaveLength(1);
+    expect(transferNotices()).toHaveLength(1);
+    expect(logMock.error).not.toHaveBeenCalled();
+  });
+
+  it('records the covered query cursor and notifies a transfer fetched after bank midnight', async () => {
+    const queryEnd = new Date('2026-11-27T19:59:00Z');
+    setSystemTime(queryEnd);
+    const conn = seedConnection({ bank_name: 'tbc-ge' }, { bank_cards_enabled: 0 });
+    const transfer = ownTransfer(new Date('2026-11-27T20:00:00Z'));
+    scrapeImpl.fn = async () => {
+      setSystemTime(new Date('2026-11-27T20:01:00Z'));
+      return { accounts, transactions: [transfer] };
+    };
+
+    await triggerManualSync(conn.id);
+    expect(store.connections.get(conn.id)?.last_sync_at).toBe(queryEnd.toISOString());
+
+    await triggerManualSync(conn.id);
+    expect(store.transactions).toHaveLength(1);
+    expect(transferNotices()).toHaveLength(1);
+    expect(logMock.error).not.toHaveBeenCalled();
+  });
+
+  it('reclassifies an existing unconfirmed debit and replaces its expense notice state', async () => {
+    const conn = seedConnection({}, { bank_cards_enabled: 0 });
+    const date = new Date();
+    store.transactions.push(
+      makeBankTransaction({
+        id: 912,
+        connection_id: conn.id,
+        external_id: 'out',
+        account_id: 'source',
+        date: todayStr(),
+        status: 'pending',
+        telegram_message_id: 31,
+      }),
+    );
+    scrapeImpl.fn = async () => ({ accounts, transactions: [ownTransfer(date)] });
+
+    await triggerManualSync(conn.id);
+    await triggerManualSync(conn.id);
+
+    expect(store.transactions).toHaveLength(1);
+    expect(store.transactions[0]).toMatchObject({
+      id: 912,
+      status: 'skipped',
+      telegram_message_id: 42,
+    });
+    expect(transferNotices()).toHaveLength(1);
+    expect(prefillMock).not.toHaveBeenCalled();
+    expect(logMock.error).not.toHaveBeenCalled();
+  });
+
+  it('keeps historical transfers out of both notifications and expense processing', async () => {
+    const conn = seedConnection();
+    scrapeImpl.fn = async () => ({
+      accounts,
+      transactions: [ownTransfer(new Date('2020-01-15T12:00:00Z'))],
+    });
+
+    await triggerManualSync(conn.id);
+
+    expect(store.transactions.map((tx) => tx.status)).toEqual(['skipped']);
+    expect(transferNotices()).toHaveLength(0);
+    expect(prefillMock).not.toHaveBeenCalled();
+    expect(logMock.error).not.toHaveBeenCalled();
+  });
+
+  it('respects per-account notification exclusions even with expense cards disabled', async () => {
+    const conn = seedConnection({}, { bank_cards_enabled: 0 });
+    scrapeImpl.fn = async () => ({ accounts, transactions: [] });
+    await triggerManualSync(conn.id);
+    const hidden = store.accounts.find((account) => account.account_id === 'destination');
+    if (!hidden) throw new Error('Expected the destination account to exist');
+    hidden.is_excluded = 1;
+    scrapeImpl.fn = async () => ({ accounts, transactions: [ownTransfer(new Date())] });
+
+    await triggerManualSync(conn.id);
+
+    expect(store.transactions).toHaveLength(1);
+    expect(transferNotices()).toHaveLength(0);
+    expect(prefillMock).not.toHaveBeenCalled();
+    expect(logMock.error).not.toHaveBeenCalled();
+  });
+
+  it('does not match unrelated debit and credit rows by amount and time', async () => {
+    const conn = seedConnection();
+    const date = new Date().toISOString();
+    scrapeImpl.fn = async () => ({
+      accounts,
+      transactions: [
+        { id: 'purchase', date, sum: -109, currency: 'USD', account: 'destination' },
+        { id: 'credit', date, sum: 109, currency: 'USD', account: 'another' },
+      ],
+    });
+
+    await triggerManualSync(conn.id);
+
+    expect(store.transactions.map(({ status }) => status)).toEqual(['pending', 'skipped_reversal']);
+    expect(transferNotices()).toHaveLength(0);
+    expect(logMock.error).not.toHaveBeenCalled();
+  });
+
+  it('retries a failed notice after several days without a second transfer row', async () => {
+    setSystemTime(new Date('2026-11-23T16:30:00Z'));
+    const conn = seedConnection({}, { bank_cards_enabled: 0 });
+    scrapeImpl.fn = async () => ({ accounts, transactions: [ownTransfer(new Date())] });
+    sendMessageMock.mockResolvedValueOnce(null);
+
+    await triggerManualSync(conn.id);
+    expect(store.transactions).toHaveLength(1);
+    expect(store.transactions[0]?.telegram_message_id).toBeNull();
+
+    setSystemTime(new Date('2026-11-27T16:30:00Z'));
+    scrapeImpl.fn = async () => ({ accounts, transactions: [] });
+    await triggerManualSync(conn.id);
+    await triggerManualSync(conn.id);
+
+    expect(store.transactions).toHaveLength(1);
+    expect(store.transactions[0]?.telegram_message_id).toBe(42);
+    expect(transferNotices()).toHaveLength(2);
     expect(logMock.error).not.toHaveBeenCalled();
   });
 });

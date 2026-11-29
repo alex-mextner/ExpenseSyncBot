@@ -28,6 +28,32 @@ describe('ZenMoney runtime shim', () => {
     expect(loaded.token).toBe('abc123');
   });
 
+  test('an expired worker cannot overwrite or clear the successor’s plugin state', () => {
+    connRepo.update(connectionId, { status: 'active' });
+    const now = Date.now();
+    expect(connRepo.acquireSyncLease(connectionId, 'stale', now)).toBe(true);
+    const beforeTakeover = createZenMoneyShim(connectionId, db, {}, undefined, undefined, () =>
+      connRepo.renewSyncLease(connectionId, 'stale', now),
+    );
+    beforeTakeover.setData('synthetic-state', 'initial');
+
+    const later = now + 6 * 60 * 1000;
+    expect(connRepo.acquireSyncLease(connectionId, 'current', later)).toBe(true);
+    const successor = createZenMoneyShim(connectionId, db, {}, undefined, undefined, () =>
+      connRepo.renewSyncLease(connectionId, 'current', later),
+    );
+    successor.saveData('synthetic-state', 'current');
+
+    expect(() => beforeTakeover.setData('synthetic-state', 'stale')).toThrow(
+      'Bank sync lease lost',
+    );
+    expect(() => beforeTakeover.saveData('synthetic-state', 'stale')).toThrow(
+      'Bank sync lease lost',
+    );
+    expect(() => beforeTakeover.clearData()).toThrow('Bank sync lease lost');
+    expect(successor.getData('synthetic-state')).toBe('current');
+  });
+
   test('getData returns undefined for missing key', () => {
     const shim = createZenMoneyShim(connectionId, db, {});
     expect(shim.getData('nonexistent')).toBeUndefined();

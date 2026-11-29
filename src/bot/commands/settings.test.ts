@@ -145,11 +145,11 @@ describe('/settings rendering', () => {
 
   test('bank-cards button reflects current state and clarifies off = balance only', () => {
     const off = buildSettingsView(fakeGroup({ bank_cards_enabled: 0 }));
-    expect(off.text).toContain('Карточки банковских транзакций: выкл (только баланс)');
+    expect(off.text).toContain('Карточки банковских расходов: выкл (переводы учитываются)');
     expect(JSON.stringify(off.keyboard)).toContain('settings:set:bank_cards_enabled:on');
 
     const on = buildSettingsView(fakeGroup({ bank_cards_enabled: 1 }));
-    expect(on.text).toContain('Карточки банковских транзакций: вкл');
+    expect(on.text).toContain('Карточки банковских расходов: вкл');
     expect(JSON.stringify(on.keyboard)).toContain('settings:set:bank_cards_enabled:off');
   });
 

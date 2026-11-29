@@ -12,7 +12,11 @@ import {
   SUPPORTED_CURRENCIES,
 } from '../../config/constants';
 import { database } from '../../database';
-import type { BankTransaction, BankTransactionFilters } from '../../database/types';
+import type {
+  BankTransaction,
+  BankTransactionFilters,
+  OwnAccountTransfer,
+} from '../../database/types';
 import { getErrorMessage } from '../../utils/error';
 import { createLogger } from '../../utils/logger.ts';
 import { normalizeArrayParam, resolvePeriodDates } from '../../utils/period';
@@ -648,6 +652,24 @@ function executeCalculate(input: Record<string, unknown>, ctx: AgentContext): To
 
 // === Bank tools ===
 
+function ownTransferDetails(rawData: string) {
+  try {
+    const parsed = JSON.parse(rawData) as { own_transfer?: OwnAccountTransfer } | null;
+    if (!parsed?.own_transfer) return null;
+    const legDetails = ({ title, amount, currency }: OwnAccountTransfer['from']) => ({
+      title,
+      amount,
+      currency,
+    });
+    return {
+      from: legDetails(parsed.own_transfer.from),
+      to: legDetails(parsed.own_transfer.to),
+    };
+  } catch {
+    return null;
+  }
+}
+
 function executeGetBankTransactions(input: Record<string, unknown>, ctx: AgentContext): ToolResult {
   const filters: BankTransactionFilters = {};
 
@@ -677,6 +699,7 @@ function executeGetBankTransactions(input: Record<string, unknown>, ctx: AgentCo
       category_suggestion: null,
       status: tx.status,
       sign_type: tx.sign_type,
+      own_transfer: tx.status === 'skipped' ? ownTransferDetails(tx.raw_data) : null,
     })),
   };
 }

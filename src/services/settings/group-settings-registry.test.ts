@@ -213,7 +213,7 @@ describe('bank_cards_enabled setting', () => {
 
   test('formatValue clarifies the off state still syncs balance', () => {
     expect(def.formatValue(fakeGroup({ bank_cards_enabled: 1 }))).toBe('вкл');
-    expect(def.formatValue(fakeGroup({ bank_cards_enabled: 0 }))).toContain('только баланс');
+    expect(def.formatValue(fakeGroup({ bank_cards_enabled: 0 }))).toContain('переводы учитываются');
   });
 
   test('apply writes 0/1', async () => {

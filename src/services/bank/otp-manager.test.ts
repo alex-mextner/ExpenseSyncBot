@@ -48,6 +48,16 @@ describe('registerOtpRequest / resolveOtpForGroup', () => {
     expect(await promise).toBe('123456');
   });
 
+  test('an old waiter cannot receive or remove its replacement’s code', async () => {
+    const first = registerOtpRequest(1, 100);
+    const second = registerOtpRequest(1, 100);
+
+    expect(resolveOtpForGroup(100, '654321')).toBe(true);
+    const results = await Promise.allSettled([first, second]);
+    expect(results[0]?.status).toBe('rejected');
+    expect(results[1]).toEqual({ status: 'fulfilled', value: '654321' });
+  });
+
   test('returns false when no pending OTP for group', () => {
     expect(resolveOtpForGroup(999, 'code')).toBe(false);
   });

@@ -3,6 +3,8 @@
 import type { Database } from 'bun:sqlite';
 import type { BankConnection, CreateBankConnectionData, UpdateBankConnectionData } from '../types';
 
+const BANK_SYNC_LEASE_MS = 5 * 60 * 1000;
+
 export class BankConnectionsRepository {
   constructor(private db: Database) {}
 
@@ -92,7 +94,55 @@ export class BankConnectionsRepository {
 
     if (fields.length === 0) return;
     values.push(id);
-    this.db.prepare(`UPDATE bank_connections SET ${fields.join(', ')} WHERE id = ?`).run(...values);
+    const update = this.db.prepare(`UPDATE bank_connections SET ${fields.join(', ')} WHERE id = ?`);
+    if (data.status === 'setup' || data.status === 'disconnected') {
+      // Going back to active must never revive a worker using the previous credentials.
+      this.db.transaction(() => {
+        update.run(...values);
+        this.db.query('DELETE FROM bank_sync_leases WHERE connection_id = ?').run(id);
+        this.db.query('DELETE FROM bank_otp_requests WHERE connection_id = ?').run(id);
+      })();
+    } else {
+      update.run(...values);
+    }
+  }
+
+  /** Acquire an active connection's lease, replacing only an expired owner. */
+  acquireSyncLease(connectionId: number, owner: string, now: number): boolean {
+    const acquired = this.db
+      .query<{ connection_id: number }, [string, number, number, number]>(`
+        INSERT INTO bank_sync_leases (connection_id, owner, expires_at)
+        SELECT id, ?, ? FROM bank_connections WHERE id = ? AND status = 'active'
+        ON CONFLICT(connection_id) DO UPDATE SET owner = excluded.owner, expires_at = excluded.expires_at
+        WHERE bank_sync_leases.expires_at <= ?
+        RETURNING connection_id
+      `)
+      .get(owner, now + BANK_SYNC_LEASE_MS, connectionId, now);
+    return acquired !== null;
+  }
+
+  renewSyncLease(connectionId: number, owner: string, now: number, deadline = Infinity): boolean {
+    if (now >= deadline) return false;
+    return (
+      this.db
+        .query<void, [number, number, string, number]>(`
+          UPDATE bank_sync_leases SET expires_at = ?
+          WHERE connection_id = ? AND owner = ? AND expires_at > ?
+            AND EXISTS (
+              SELECT 1 FROM bank_connections
+              WHERE id = bank_sync_leases.connection_id AND status = 'active'
+            )
+        `)
+        .run(Math.min(now + BANK_SYNC_LEASE_MS, deadline), connectionId, owner, now).changes === 1
+    );
+  }
+
+  releaseSyncLease(connectionId: number, owner: string): void {
+    this.db
+      .query<void, [number, string]>(
+        'DELETE FROM bank_sync_leases WHERE connection_id = ? AND owner = ?',
+      )
+      .run(connectionId, owner);
   }
 
   deleteById(id: number): void {

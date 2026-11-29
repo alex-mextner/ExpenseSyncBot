@@ -1,6 +1,7 @@
-// Builds bank status panel text and keyboard — shared between bot commands and sync service.
+// Builds the text and keyboard for bank status snapshots.
 import { database } from '../../database';
 import type { BankConnection } from '../../database/types';
+import { neutralizeHtml } from '../../utils/html';
 import { formatAmount } from '../currency/converter';
 
 export interface PanelButton {
@@ -8,15 +9,11 @@ export interface PanelButton {
   callback_data: string;
 }
 
-/**
- * Reminder appended to the /bank panel when chat cards are off. In that mode the
- * sync is balance-only (transactions are not pulled at all), so the panel explains
- * why no transactions show up and how to turn them back on.
- */
+/** Explain the effect of turning expense cards off. */
 function bankCardsOffHint(cardsEnabled: boolean): string {
   return cardsEnabled
     ? ''
-    : '\n\n🔕 Транзакции банка не синхронизируются — виден только баланс. Включить в /settings';
+    : '\n\n🔕 Карточки расходов выключены. Балансы синхронизируются, уведомления о переводах между своими счетами приходят. Включить карточки в /settings';
 }
 
 /** Whether the group that owns this connection currently has chat cards enabled. */
@@ -28,8 +25,7 @@ function cardsEnabledForConnection(conn: BankConnection): boolean {
  * Per-connection status section (balance, recent operations, errors).
  * Does NOT include the cards-off hint — that is panel-level and added once by the
  * public builders, so the combined multi-bank panel never repeats it per section.
- * When cards are off the sync is balance-only, so the "recent operations" list is
- * omitted — otherwise stale pending rows would contradict the "только баланс" hint.
+ * Hide the pending expense list while recognition is disabled.
  */
 function renderBankSection(conn: BankConnection, cardsEnabled: boolean): string {
   const accounts = database.bankAccounts.findByConnectionId(conn.id);
@@ -42,10 +38,16 @@ function renderBankSection(conn: BankConnection, cardsEnabled: boolean): string 
 
   const balanceLine =
     accounts.length > 0
-      ? accounts.map((a) => formatAmount(a.balance, a.currency, true)).join(', ')
+      ? '\n' +
+        accounts
+          .map(
+            (account) =>
+              `• ${neutralizeHtml(account.title)} — ${formatAmount(account.balance, account.currency, true)}`,
+          )
+          .join('\n')
       : conn.last_sync_at
-        ? 'балансы не найдены'
-        : 'балансы загрузятся после первой синхронизации';
+        ? ' балансы не найдены'
+        : ' балансы загрузятся после первой синхронизации';
 
   const pendingTxs = cardsEnabled
     ? database.bankTransactions.findPendingByConnectionId(conn.id).slice(0, 3)
@@ -56,23 +58,22 @@ function renderBankSection(conn: BankConnection, cardsEnabled: boolean): string 
         pendingTxs
           .map(
             (tx) =>
-              `• ${formatAmount(tx.amount, tx.currency, true)} — ${tx.merchant_normalized ?? tx.merchant ?? '—'} · ⏳ ожидает`,
+              `• ${formatAmount(tx.amount, tx.currency, true)} — ${neutralizeHtml(tx.merchant_normalized ?? tx.merchant ?? '—')} · ⏳ ожидает`,
           )
           .join('\n')
       : '';
 
   const errorLine =
     conn.last_error && conn.consecutive_failures > 0
-      ? `\n⚠️ Ошибка синхронизации: ${conn.last_error}`
+      ? `\n⚠️ Ошибка синхронизации: ${neutralizeHtml(conn.last_error)}`
       : '';
 
-  return `🏦 ${conn.display_name} · ${syncLine} · ${statusEmoji}\nБаланс: ${balanceLine}${txLines}${errorLine}`;
+  return `🏦 ${neutralizeHtml(conn.display_name)} · ${syncLine} · ${statusEmoji}\nБаланс:${balanceLine}${txLines}${errorLine}`;
 }
 
 /**
  * Single-connection panel text. The cards-off hint is resolved from the owning
- * group here, so it persists across every render of the panel — the initial
- * /bank view, sync-service status edits, and panel navigation alike.
+ * group for every render, including /bank, manual sync and panel navigation.
  */
 export function buildBankStatusText(conn: BankConnection): string {
   const cardsEnabled = cardsEnabledForConnection(conn);
