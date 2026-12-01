@@ -1,7 +1,12 @@
 // Bank transaction storage — all read queries require group_id for isolation.
 import type { Database } from 'bun:sqlite';
 import { resolvePeriodDates } from '../../utils/period';
-import type { BankTransaction, BankTransactionFilters, CreateBankTransactionData } from '../types';
+import type {
+  BankTransaction,
+  BankTransactionFilters,
+  CreateBankTransactionData,
+  OwnAccountTransfer,
+} from '../types';
 
 const pendingOwnTransferNotice = `
   status = 'skipped' AND telegram_message_id IS NULL
@@ -24,6 +29,59 @@ const promoteUnconfirmedTransfer = `
     AND bank_transactions.edit_in_progress = 0 AND bank_transactions.awaiting_comment = 0
 `;
 
+interface OwnTransferNotice {
+  own_transfer: OwnAccountTransfer;
+  notify: boolean;
+  notice_eligible?: boolean;
+}
+
+function hasContraryTransferEvidence(transfer: OwnAccountTransfer): boolean {
+  return (
+    transfer.classificationReason === 'external_reference' ||
+    transfer.classificationReason === 'ambiguous'
+  );
+}
+
+function applyTransferEvidence(
+  previous: OwnAccountTransfer,
+  evidence: Pick<OwnAccountTransfer, 'kind' | 'purchaseMovementId' | 'classificationReason'>,
+): OwnAccountTransfer {
+  const facts = { ...previous };
+  delete facts.kind;
+  delete facts.purchaseMovementId;
+  delete facts.classificationReason;
+  return {
+    ...facts,
+    ...(evidence.kind ? { kind: evidence.kind } : {}),
+    ...(evidence.purchaseMovementId ? { purchaseMovementId: evidence.purchaseMovementId } : {}),
+    ...(evidence.classificationReason
+      ? { classificationReason: evidence.classificationReason }
+      : {}),
+  };
+}
+
+/** A narrower later history must not erase previously observed contrary evidence. */
+function refreshTransferEvidence(
+  previous: OwnAccountTransfer,
+  incoming: OwnAccountTransfer,
+): OwnAccountTransfer {
+  if (hasContraryTransferEvidence(previous)) return previous;
+  if (previous.kind === 'card_conversion') {
+    if (
+      incoming.kind === 'card_conversion' &&
+      incoming.purchaseMovementId !== previous.purchaseMovementId
+    ) {
+      return applyTransferEvidence(previous, {
+        kind: 'currency_exchange',
+        classificationReason: 'ambiguous',
+      });
+    }
+    if (!hasContraryTransferEvidence(incoming)) return previous;
+  }
+  if (previous.kind === 'currency_exchange' && incoming.kind === 'transfer') return previous;
+  return applyTransferEvidence(previous, incoming);
+}
+
 export class BankTransactionsRepository {
   constructor(private db: Database) {}
 
@@ -41,7 +99,10 @@ export class BankTransactionsRepository {
   ): void {
     this.db.transaction(() => {
       const transfer = this.insert({ ...data, status: 'skipped' }, promoteUnconfirmedTransfer);
-      if (!transfer) return;
+      if (!transfer) {
+        this.refreshOwnTransfer(data, credit);
+        return;
+      }
       this.db
         .query<void, [number, string, string]>(`
           DELETE FROM bank_transactions
@@ -52,6 +113,75 @@ export class BankTransactionsRepository {
         `)
         .run(data.connection_id, credit.externalId, credit.accountId);
     })();
+  }
+
+  /** Preserve delivery, financial history and original eligibility while refreshing evidence. */
+  private refreshOwnTransfer(
+    data: Omit<CreateBankTransactionData, 'status'>,
+    credit: { externalId: string; accountId: string },
+  ): void {
+    const previous = this.db
+      .query<
+        { id: number; raw_data: string },
+        [
+          string,
+          number,
+          string,
+          string | null,
+          string,
+          string,
+          number,
+          string,
+          string,
+          string | null,
+        ]
+      >(`
+        SELECT id, raw_data FROM bank_transactions
+        WHERE connection_id = ?2 AND external_id = ?3 AND account_id = ?4
+          AND amount = ?7 AND currency = ?8 AND date = ?9 AND time IS ?10
+          AND status = 'skipped' AND sign_type = 'debit'
+          AND matched_expense_id IS NULL AND matched_receipt_id IS NULL
+          AND edit_in_progress = 0 AND awaiting_comment = 0
+          AND CASE WHEN json_valid(raw_data) THEN
+            json_type(raw_data, '$.own_transfer') = 'object'
+            AND json_extract(raw_data, '$.own_transfer.from.externalId') = ?3
+            AND json_extract(raw_data, '$.own_transfer.from.accountId') = ?4
+            AND json_extract(raw_data, '$.own_transfer.to.externalId') = ?5
+            AND json_extract(raw_data, '$.own_transfer.to.accountId') = ?6
+            AND json_extract(raw_data, '$.own_transfer.date') = json_extract(?1, '$.own_transfer.date')
+            AND json_extract(raw_data, '$.own_transfer.from.amount') = json_extract(?1, '$.own_transfer.from.amount')
+            AND json_extract(raw_data, '$.own_transfer.from.currency') = json_extract(?1, '$.own_transfer.from.currency')
+            AND json_extract(raw_data, '$.own_transfer.to.amount') = json_extract(?1, '$.own_transfer.to.amount')
+            AND json_extract(raw_data, '$.own_transfer.to.currency') = json_extract(?1, '$.own_transfer.to.currency')
+          ELSE 0 END
+      `)
+      .get(
+        data.raw_data,
+        data.connection_id,
+        data.external_id,
+        data.account_id ?? null,
+        credit.externalId,
+        credit.accountId,
+        data.amount,
+        data.currency,
+        data.date,
+        data.time ?? null,
+      );
+    if (!previous) return;
+    const stored = JSON.parse(previous.raw_data) as OwnTransferNotice;
+    const incoming = JSON.parse(data.raw_data) as OwnTransferNotice;
+    const transfer = refreshTransferEvidence(stored.own_transfer, incoming.own_transfer);
+    if (transfer === stored.own_transfer) return;
+    const eligible = stored.notice_eligible ?? stored.notify;
+    const refreshed: OwnTransferNotice = {
+      ...stored,
+      own_transfer: transfer,
+      notice_eligible: eligible,
+      notify: eligible && transfer.kind !== 'card_conversion',
+    };
+    this.db
+      .query<void, [string, number]>('UPDATE bank_transactions SET raw_data = ? WHERE id = ?')
+      .run(JSON.stringify(refreshed), previous.id);
   }
 
   private insert(
@@ -231,11 +361,15 @@ export class BankTransactionsRepository {
       .all(connectionId);
   }
 
+  /** Successful delivery is a fact even if another worker has since disabled the notice. */
   setOwnTransferMessageId(id: number, messageId: number): void {
     this.db
       .query<void, [number, number]>(`
         UPDATE bank_transactions SET telegram_message_id = ?
-        WHERE id = ? AND ${pendingOwnTransferNotice}
+        WHERE id = ? AND status = 'skipped' AND telegram_message_id IS NULL
+          AND CASE WHEN json_valid(raw_data) THEN
+            json_type(raw_data, '$.own_transfer') = 'object'
+          ELSE 0 END
       `)
       .run(messageId, id);
   }

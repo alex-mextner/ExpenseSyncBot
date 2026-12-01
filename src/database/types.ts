@@ -408,6 +408,9 @@ interface OwnAccountTransferLeg {
 
 export interface OwnAccountTransfer {
   date: string;
+  kind?: 'transfer' | 'card_conversion' | 'currency_exchange';
+  purchaseMovementId?: string;
+  classificationReason?: 'external_reference' | 'ambiguous' | 'unmatched';
   from: OwnAccountTransferLeg;
   to: OwnAccountTransferLeg;
 }

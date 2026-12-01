@@ -1305,6 +1305,146 @@ describe('runSyncCycle — own-account transfers', () => {
     expect(logMock.error).not.toHaveBeenCalled();
   });
 
+  it('retains inferred card conversion legs without a transfer notice when expense cards are disabled', async () => {
+    const conn = seedConnection({ bank_name: 'tbc-ge' }, { bank_cards_enabled: 0 });
+    const transfer = {
+      ...ownTransfer(new Date()),
+      tbcOperation: { kind: 'card_conversion' as const, purchaseMovementId: 'purchase' },
+    };
+    scrapeImpl.fn = async () => ({ accounts, transactions: [transfer] });
+
+    await triggerManualSync(conn.id);
+    await triggerManualSync(conn.id);
+
+    expect(store.transactions).toHaveLength(1);
+    expect(store.transactions[0]).toMatchObject({ status: 'skipped', telegram_message_id: null });
+    expect(JSON.parse(store.transactions[0]?.raw_data ?? '{}')).toMatchObject({
+      own_transfer: {
+        kind: 'card_conversion',
+        purchaseMovementId: 'purchase',
+        from: { amount: 100, currency: 'EUR' },
+        to: { amount: 109, currency: 'USD' },
+      },
+      notify: false,
+    });
+    expect(transferNotices()).toHaveLength(0);
+    expect(prefillMock).not.toHaveBeenCalled();
+    expect(logMock.warn).not.toHaveBeenCalled();
+    expect(logMock.error).not.toHaveBeenCalled();
+  });
+
+  it('keeps the separate purchase once when an inferred conversion is silent', async () => {
+    const conn = seedConnection({ bank_name: 'tbc-ge' }, { bank_cards_enabled: 1 });
+    const date = new Date();
+    const transfer = {
+      ...ownTransfer(date),
+      tbcOperation: { kind: 'card_conversion' as const, purchaseMovementId: 'purchase' },
+    };
+    const purchase = {
+      id: 'purchase',
+      date: date.toISOString(),
+      sum: -109,
+      currency: 'USD',
+      account: 'destination',
+      merchant: 'Test merchant',
+    };
+    scrapeImpl.fn = async () => ({ accounts, transactions: [transfer, purchase] });
+
+    await triggerManualSync(conn.id);
+    await triggerManualSync(conn.id);
+
+    expect(store.transactions).toHaveLength(2);
+    const storedPurchases = store.transactions.filter((row) => row.external_id === 'purchase');
+    expect(storedPurchases).toHaveLength(1);
+    expect(storedPurchases[0]).toMatchObject({ amount: 109, currency: 'USD', status: 'pending' });
+    expect(transferNotices()).toHaveLength(0);
+    expect(prefillMock.mock.calls.flatMap(([txs]) => txs).map((tx) => tx.external_id)).toEqual([
+      'purchase',
+    ]);
+    expect(logMock.warn).not.toHaveBeenCalled();
+    expect(logMock.error).not.toHaveBeenCalled();
+  });
+
+  it('announces an unclassified currency exchange without claiming it was automatic', async () => {
+    const conn = seedConnection({ bank_name: 'tbc-ge' }, { bank_cards_enabled: 0 });
+    const transfer = {
+      ...ownTransfer(new Date()),
+      tbcOperation: { kind: 'currency_exchange' as const, reason: 'unmatched' as const },
+    };
+    scrapeImpl.fn = async () => ({ accounts, transactions: [transfer] });
+
+    await triggerManualSync(conn.id);
+
+    expect(store.transactions).toHaveLength(1);
+    expect(store.transactions[0]?.telegram_message_id).toBe(42);
+    const notices = sendMessageMock.mock.calls.filter(([text]) =>
+      text.startsWith('💱 Обмен валют между своими счетами'),
+    );
+    expect(notices).toHaveLength(1);
+    expect(notices[0]?.[0]).not.toContain('автомат');
+    expect(transferNotices()).toHaveLength(0);
+    expect(logMock.warn).not.toHaveBeenCalled();
+    expect(logMock.error).not.toHaveBeenCalled();
+  });
+
+  it('keeps a small deliberate TBC transfer eligible without an amount threshold', async () => {
+    const conn = seedConnection({ bank_name: 'tbc-ge' }, { bank_cards_enabled: 0 });
+    const transfer = ownTransfer(new Date());
+    transfer.movements[0].sum = -0.55;
+    transfer.movements[1].sum = 0.55;
+    scrapeImpl.fn = async () => ({
+      accounts: accounts.map((account) => ({ ...account, instrument: 'EUR' })),
+      transactions: [transfer],
+    });
+
+    await triggerManualSync(conn.id);
+
+    expect(transferNotices()).toHaveLength(1);
+    expect(transferNotices()[0]?.[0]).toContain('0.55 EUR');
+    expect(JSON.parse(store.transactions[0]?.raw_data ?? '{}').own_transfer.kind).toBe('transfer');
+    expect(logMock.warn).not.toHaveBeenCalled();
+    expect(logMock.error).not.toHaveBeenCalled();
+  });
+
+  it('ignores TBC classification metadata supplied by another bank', async () => {
+    const conn = seedConnection({}, { bank_cards_enabled: 0 });
+    const transfer = {
+      ...ownTransfer(new Date()),
+      tbcOperation: { kind: 'card_conversion' as const, purchaseMovementId: 'purchase' },
+    };
+    scrapeImpl.fn = async () => ({ accounts, transactions: [transfer] });
+
+    await triggerManualSync(conn.id);
+
+    expect(transferNotices()).toHaveLength(1);
+    expect(JSON.parse(store.transactions[0]?.raw_data ?? '{}').own_transfer.kind).toBe('transfer');
+    expect(logMock.warn).not.toHaveBeenCalled();
+    expect(logMock.error).not.toHaveBeenCalled();
+  });
+
+  it('uses current account names when retrying a stored notice after an account refresh', async () => {
+    const conn = seedConnection({ bank_name: 'tbc-ge' }, { bank_cards_enabled: 0 });
+    scrapeImpl.fn = async () => ({ accounts, transactions: [ownTransfer(new Date())] });
+    sendMessageMock.mockResolvedValueOnce(null);
+    await triggerManualSync(conn.id);
+    expect(store.transactions[0]?.telegram_message_id).toBeNull();
+
+    scrapeImpl.fn = async () => ({
+      accounts: [
+        { ...accounts[0], id: 'source', title: 'Household EUR', instrument: 'EUR' },
+        { ...accounts[1], id: 'destination', title: 'Virtual USD', instrument: 'USD' },
+      ],
+      transactions: [],
+    });
+    await triggerManualSync(conn.id);
+
+    expect(transferNotices()).toHaveLength(2);
+    expect(transferNotices()[1]?.[0]).toContain('Household EUR → Virtual USD');
+    expect(transferNotices()[1]?.[0]).not.toContain('Savings');
+    expect(logMock.warn).not.toHaveBeenCalled();
+    expect(logMock.error).not.toHaveBeenCalled();
+  });
+
   it('notifies TBC transfers from its current bank day before UTC midnight catches up', async () => {
     setSystemTime(new Date('2026-11-27T12:00:00Z'));
     const conn = seedConnection({ bank_name: 'tbc-ge' }, { bank_cards_enabled: 0 });

@@ -58,6 +58,10 @@ export interface Movement {
 }
 
 export interface Transaction {
+  // Private TBC adapter evidence; other banks do not populate this field.
+  tbcOperation?:
+    | { kind: 'card_conversion'; purchaseMovementId: string }
+    | { kind: 'currency_exchange'; reason: 'external_reference' | 'ambiguous' | 'unmatched' };
   hold: boolean | null;
   date: Date;
   movements: [Movement] | [Movement, Movement];
