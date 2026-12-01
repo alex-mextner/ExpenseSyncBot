@@ -282,7 +282,7 @@ async function processConnectionSync(
     if (!lease.finishScrape()) return null;
 
     upsertAccounts(connectionId, scraped.accounts);
-    const activity = normalizeScrapedActivity(connectionId, scraped);
+    const activity = normalizeScrapedActivity(connectionId, scraped, conn.bank_name);
     await syncOwnTransfers(ctx, activity.transfers);
     if (!keepLease()) return null;
 
@@ -556,6 +556,7 @@ interface ScrapedBankActivity {
 function normalizeScrapedActivity(
   connectionId: number,
   scraped: ScrapeResult,
+  bankName: string,
 ): ScrapedBankActivity {
   const accounts = database.bankAccounts.findByConnectionId(connectionId);
   const accountsById = new Map(accounts.map((account) => [account.account_id, account]));
@@ -570,7 +571,7 @@ function normalizeScrapedActivity(
 
   for (const raw of scraped.transactions) {
     if (isAccountToAccountMovement(raw)) {
-      const transfer = normalizeOwnTransfer(raw, accountsById);
+      const transfer = normalizeOwnTransfer(raw, accountsById, bankName);
       if (transfer) transfers.push(transfer);
       for (const leg of raw.movements) {
         transferIds.add(String(movementId(leg, raw.date, leg.account.id)));
@@ -606,9 +607,30 @@ function isAccountToAccountMovement(
   );
 }
 
+function getOwnTransferClassification(
+  raw: AccountToAccountMovement,
+  bankName: string,
+): Pick<OwnAccountTransfer, 'kind' | 'purchaseMovementId' | 'classificationReason'> {
+  const operation = bankName === 'tbc-ge' ? raw.tbcOperation : undefined;
+  const purchaseMovementId =
+    operation?.kind === 'card_conversion' ? operation.purchaseMovementId : undefined;
+  const kind = operation
+    ? purchaseMovementId
+      ? 'card_conversion'
+      : 'currency_exchange'
+    : 'transfer';
+
+  return {
+    kind,
+    ...(purchaseMovementId ? { purchaseMovementId } : {}),
+    ...(operation?.kind === 'currency_exchange' ? { classificationReason: operation.reason } : {}),
+  };
+}
+
 function normalizeOwnTransfer(
   raw: AccountToAccountMovement,
   accounts: Map<string, BankAccount>,
+  bankName: string,
 ): OwnAccountTransfer | null {
   if (raw.hold) return null;
   const [first, second] = raw.movements;
@@ -621,6 +643,7 @@ function normalizeOwnTransfer(
 
   return {
     date: rawDateToString(raw.date),
+    ...getOwnTransferClassification(raw, bankName),
     from: {
       accountId: from.account_id,
       externalId: String(movementId(debit, raw.date, from.account_id)),
@@ -665,8 +688,10 @@ async function syncOwnTransfers(ctx: SyncContext, transfers: OwnAccountTransfer[
     isTbc ? TBILISI_CALENDAR_DATE.format(date) : date.toISOString().slice(0, 10);
   const firstNoticeDay = bankDay(conn.last_sync_at ? ctx.fromDate : new Date());
   const excludedIds = getExcludedAccountIds(connectionId);
-  const canNotify = (transfer: OwnAccountTransfer) =>
+  const includesAccounts = (transfer: OwnAccountTransfer) =>
     !excludedIds.has(transfer.from.accountId) && !excludedIds.has(transfer.to.accountId);
+  const canNotify = (transfer: OwnAccountTransfer) =>
+    transfer.kind !== 'card_conversion' && includesAccounts(transfer);
 
   for (const transfer of transfers) {
     const { from } = transfer;
@@ -685,6 +710,8 @@ async function syncOwnTransfers(ctx: SyncContext, transfers: OwnAccountTransfer[
         currency: from.currency,
         raw_data: JSON.stringify({
           own_transfer: transfer,
+          // Retain the original window if later bank evidence changes the classification.
+          notice_eligible: date >= firstNoticeDay && includesAccounts(transfer),
           // A booked transfer can carry the bank's next calendar date before UTC midnight.
           notify: date >= firstNoticeDay && canNotify(transfer),
         }),
@@ -702,6 +729,11 @@ async function sendOwnTransferNotices(
 ): Promise<void> {
   const { connectionId, group, conn } = ctx;
   const threadId = conn.panel_message_thread_id ?? group.active_topic_id;
+  const accountTitles = new Map(
+    database.bankAccounts
+      .findByConnectionId(connectionId)
+      .map((account) => [account.account_id, account.title]),
+  );
   for (const row of database.bankTransactions.findUnsentOwnTransfers(connectionId)) {
     if (!ctx.keepLease()) return;
     try {
@@ -710,7 +742,7 @@ async function sendOwnTransferNotices(
       };
       if (!canNotify(transfer)) continue;
       const message = await withChatContext(group.telegram_group_id, threadId, () =>
-        sendMessage(formatOwnTransferNotice(conn.display_name, transfer)),
+        sendMessage(formatOwnTransferNotice(conn.display_name, transfer, accountTitles)),
       );
       if (message) database.bankTransactions.setOwnTransferMessageId(row.id, message.message_id);
     } catch (err) {
@@ -719,12 +751,22 @@ async function sendOwnTransferNotices(
   }
 }
 
-function formatOwnTransferNotice(bankName: string, transfer: OwnAccountTransfer): string {
+function formatOwnTransferNotice(
+  bankName: string,
+  transfer: OwnAccountTransfer,
+  accountTitles: Map<string, string>,
+): string {
   const { from, to } = transfer;
   const debit = neutralizeHtml(formatAmount(from.amount, from.currency));
   const credit = neutralizeHtml(formatAmount(to.amount, to.currency));
   const amount = debit === credit ? debit : `${debit} → ${credit}`;
-  return `🔁 Перевод между своими счетами — ${amount}\n🏦 ${neutralizeHtml(bankName)}\n${neutralizeHtml(from.title)} → ${neutralizeHtml(to.title)}`;
+  const label =
+    transfer.kind === 'currency_exchange'
+      ? '💱 Обмен валют между своими счетами'
+      : '🔁 Перевод между своими счетами';
+  const fromTitle = accountTitles.get(from.accountId) || from.title;
+  const toTitle = accountTitles.get(to.accountId) || to.title;
+  return `${label} — ${amount}\n🏦 ${neutralizeHtml(bankName)}\n${neutralizeHtml(fromTitle)} → ${neutralizeHtml(toTitle)}`;
 }
 
 /** Expense confirmation is opt-in. Own transfers have already been processed. */

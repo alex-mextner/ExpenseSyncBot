@@ -21,6 +21,11 @@ beforeEach(() => {
 });
 
 describe('ZenMoney runtime shim', () => {
+  test('explicitly opts into private TBC metadata without advertising unrelated capabilities', () => {
+    const shim = createZenMoneyShim(connectionId, db, {});
+    expect(shim.features).toEqual({ tbcOperationMetadata: true });
+  });
+
   test('saveData then getData round-trips values', () => {
     const shim = createZenMoneyShim(connectionId, db, {});
     shim.saveData('sessionToken', { token: 'abc123', expiry: 999 });
