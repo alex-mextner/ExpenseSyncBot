@@ -1,6 +1,13 @@
 # Origin config for the home server (odroid). Plain HTTP: TLS terminates at Cloudflare,
 # whose tunnel (cloudflared on odroid) forwards finbot*.mextner.com here with the original
 # Host header (see DEPLOY.md).
+
+# Extension point: other services on this host add routes by dropping a *.caddy file into
+# /etc/caddy/conf.d/ (e.g. a one-host route on port 80). An empty or missing directory is fine
+# (Caddy only warns), and because this file imports them, a redeploy that re-links
+# /etc/caddy/Caddyfile to it keeps those routes.
+import /etc/caddy/conf.d/*.caddy
+
 http://finbot.mextner.com {
 	# Static pages: homepage, privacy policy, terms of service
 	handle / {
