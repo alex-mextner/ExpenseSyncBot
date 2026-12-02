@@ -57,18 +57,13 @@ mock.module('./clients', () => ({
 mock.module('./usage-recorder', () => ({ recordAiUsage: () => {} }));
 
 import OpenAI from 'openai';
-import {
-  isProviderDemoted,
-  recordProviderRateLimit,
-  resetProviderBreaker,
-} from './provider-breaker';
+import { providerCircuitClock, resetProviderCircuit } from './provider-circuit';
 import {
   CLAUDE_THINKING_RESERVE_TOKENS,
   chatRequestParams,
   classifyAiError,
   claudeRequestParams,
   getBackoffDelay,
-  getRateLimitCooldownMs,
   isRetryableError,
   pickRepresentativeError,
 } from './streaming';
@@ -219,32 +214,6 @@ describe('getBackoffDelay', () => {
   });
 });
 
-describe('getRateLimitCooldownMs', () => {
-  it('honors Retry-After without the short retry cap', () => {
-    const err = new OpenAI.APIError(
-      429,
-      { message: 'rate limited' },
-      'rate limited',
-      new Headers({ 'retry-after': '120' }),
-    );
-    expect(getRateLimitCooldownMs(err, 1_000)).toBe(120_000);
-  });
-
-  it('honors an explicit quota reset timestamp from the provider message', () => {
-    const now = Date.parse('2026-09-24T20:00:00Z');
-    const err = Object.assign(
-      new Error('Weekly quota limit reached; reset at 2026-09-24T21:15:09Z'),
-      { status: 429 },
-    );
-    expect(getRateLimitCooldownMs(err, now)).toBe(4_510_000);
-  });
-
-  it('uses a five-minute fallback when no reset hint is available', () => {
-    const err = Object.assign(new Error('rate limit'), { status: 429 });
-    expect(getRateLimitCooldownMs(err, 1_000)).toBe(300_000);
-  });
-});
-
 describe('aiStreamRound fallback chain', () => {
   // We need to test the actual chain logic with mocked streaming slots.
   // Import the module after mocks are set up.
@@ -252,8 +221,9 @@ describe('aiStreamRound fallback chain', () => {
   let streamingModule: any;
 
   beforeEach(async () => {
-    // The provider breaker is module-global state — reset it so demotions don't leak between tests.
-    resetProviderBreaker();
+    // The provider circuit is module-global state — reset it so open circuits don't leak between tests.
+    resetProviderCircuit();
+    providerCircuitClock.now = () => Date.now();
     mockEnv.AI_SMART_CHAIN = defaultOrder();
     mockEnv.AI_FAST_CHAIN = defaultOrder();
     mockEnv.CLAUDE_API_TOKEN = 'test-claude';
@@ -268,6 +238,21 @@ describe('aiStreamRound fallback chain', () => {
     // Re-import to get fresh module with mocked deps
     streamingModule = await import('./streaming');
   });
+
+  /**
+   * Whether a round `afterMs` from now would skip the provider's slot because its circuit is open.
+   * Read through nextProvider (a read-only peek), so no probe lease is taken.
+   */
+  function isProviderSkipped(provider: 'zai' | 'hf', afterMs = 0): boolean {
+    providerCircuitClock.now = () => Date.now() + afterMs;
+    try {
+      const earlier = provider === 'zai' ? [] : ['z.ai (test-model)', 'Claude (claude-smart)'];
+      const slot = provider === 'zai' ? 'z.ai (test-model)' : 'HF (hf-test)';
+      return streamingModule.nextProvider('smart', earlier) !== slot;
+    } finally {
+      providerCircuitClock.now = () => Date.now();
+    }
+  }
 
   // Every slot fails with a 500 so the chain walks all providers; the recorded models are the chain.
   // The aggregate's provider count must equal the recorded calls, so a slot whose client could not
@@ -581,8 +566,39 @@ describe('aiStreamRound fallback chain', () => {
     ).toBeNull();
   });
 
-  it('nextProvider follows the breaker order: a demoted z.ai is not next, Claude is', () => {
-    recordProviderRateLimit('zai', Date.now(), 60_000);
+  it('nextProvider skips a slot whose circuit is open: z.ai after a quota answer is not next, Claude is', async () => {
+    const clientsMod = await import('./clients');
+    spyOn(clientsMod, 'zaiClient').mockReturnValue({
+      chat: {
+        completions: {
+          create: mock(async () => {
+            throw new OpenAI.APIError(
+              429,
+              { message: 'rate limited' },
+              'rate limited',
+              new Headers({ 'retry-after': '60' }),
+            );
+          }),
+        },
+      },
+    } as unknown as OpenAI);
+    spyOn(clientsMod, 'claudeClient').mockReturnValue({
+      chat: {
+        completions: {
+          create: mock(async () => ({
+            [Symbol.asyncIterator]: async function* () {
+              yield { choices: [{ delta: { content: 'ok' }, finish_reason: 'stop' }] };
+            },
+          })),
+        },
+      },
+    } as unknown as OpenAI);
+    expect(streamingModule.nextProvider('smart', [])).toBe('z.ai (test-model)');
+    await streamingModule.aiStreamRound({
+      messages: [{ role: 'user', content: 'hi' }],
+      maxTokens: 50,
+      chain: 'smart',
+    });
     expect(streamingModule.nextProvider('smart', [])).toBe('Claude (claude-smart)');
   });
 
@@ -1431,13 +1447,13 @@ describe('aiStreamRound fallback chain', () => {
     expect(result.text).toBe('ok');
   });
 
-  it('demotes a provider to the back of the chain after repeated connection failures', async () => {
+  it('skips a provider after repeated connection failures: the next round does not call it', async () => {
     const clientsMod = await import('./clients');
     const order: string[] = [];
     const create = mock(async (params: OpenAI.ChatCompletionCreateParamsStreaming) => {
       order.push(params.model);
       if (params.model === 'test-model') {
-        // z.ai unreachable (connection-type failure the breaker counts).
+        // z.ai unreachable (connection-type failure the circuit counts).
         throw Object.assign(new Error('connection refused'), { code: 'ECONNREFUSED' });
       }
       return {
@@ -1465,21 +1481,21 @@ describe('aiStreamRound fallback chain', () => {
       expect(order[0]).toBe('test-model'); // still tried first while it has < 3 failures
     }
 
-    // 4th round: z.ai is now demoted → Claude is tried first, z.ai is not the head of the chain.
+    // 4th round: z.ai is now skipped → Claude is tried first, z.ai is not the head of the chain.
     order.length = 0;
     const result = await round();
     expect(order[0]).toBe('claude-smart');
-    expect(order).not.toContain('test-model'); // Claude answered, so the demoted z.ai isn't reached
+    expect(order).not.toContain('test-model'); // Claude answered, so the skipped z.ai isn't reached
     expect(result.text).toBe('ok');
   });
 
-  it('does not demote a provider for response-level (4xx) failures', async () => {
+  it('does not skip a provider for response-level (4xx) failures', async () => {
     const clientsMod = await import('./clients');
     const order: string[] = [];
     const create = mock(async (params: OpenAI.ChatCompletionCreateParamsStreaming) => {
       order.push(params.model);
       if (params.model === 'test-model') {
-        // A 4xx is a response, not a connection failure — the breaker must NOT count it.
+        // A 4xx is a response, not a connection failure — the circuit must NOT count it.
         throw new OpenAI.APIError(400, { message: 'bad' }, 'bad', new Headers());
       }
       return {
@@ -1502,7 +1518,7 @@ describe('aiStreamRound fallback chain', () => {
     for (let i = 0; i < 4; i++) {
       order.length = 0;
       await round();
-      expect(order[0]).toBe('test-model'); // never demoted for 4xx — always tried first
+      expect(order[0]).toBe('test-model'); // never skipped for 4xx — always tried first
     }
   });
 
@@ -1514,7 +1530,7 @@ describe('aiStreamRound fallback chain', () => {
   const noCredits = () =>
     new OpenAI.APIError(402, { message: NO_CREDITS }, NO_CREDITS, new Headers());
 
-  it('a 402 (no credits) demotes the provider for an hour, so the next round skips past it', async () => {
+  it('a 402 (no credits) opens the provider circuit, so the next round does not pay for it again', async () => {
     const clientsMod = await import('./clients');
     const order: string[] = [];
     const create = mock(async (params: OpenAI.ChatCompletionCreateParamsStreaming) => {
@@ -1544,11 +1560,12 @@ describe('aiStreamRound fallback chain', () => {
     order.length = 0;
     await round();
     expect(order).toEqual(['claude-smart']); // the out-of-credits z.ai is not paid for again
-    expect(isProviderDemoted('zai', Date.now() + 59 * 60_000)).toBe(true);
-    expect(isProviderDemoted('zai', Date.now() + 61 * 60_000)).toBe(false);
+    // No stated reset: a backoff of 5 minutes, then one probe is allowed (it closes only on an answer).
+    expect(isProviderSkipped('zai', 4 * 60_000)).toBe(true);
+    expect(isProviderSkipped('zai', 6 * 60_000)).toBe(false);
   });
 
-  it('a 402 from the HF fallback slot demotes HF for an hour', async () => {
+  it('a 402 from the HF fallback slot opens the HF circuit', async () => {
     const clientsMod = await import('./clients');
     const create = mock(async (params: OpenAI.ChatCompletionCreateParamsStreaming) => {
       if (params.model === 'hf-test') throw noCredits();
@@ -1567,17 +1584,175 @@ describe('aiStreamRound fallback chain', () => {
         chain: 'smart',
       }),
     ).rejects.toThrow('All 3 providers in smart chain failed');
-    expect(isProviderDemoted('hf', Date.now() + 59 * 60_000)).toBe(true);
+    expect(isProviderSkipped('hf', 4 * 60_000)).toBe(true);
   });
 
-  it('does not demote a provider for a 4xx whose message mentions "connection"', async () => {
+  // z.ai's weekly limit, exactly as it answered on 2026-10-23 (HTTP 429, code 1310, no Retry-After).
+  // The stamp has no zone; z.ai writes Beijing time, so the reset is 2026-10-25 21:58:34 UTC.
+  const ZAI_1310_TEXT =
+    'Weekly/Monthly Limit Exhausted. Your limit will reset at 2026-10-26 05:58:34';
+  const ZAI_1310_RESET_AT = Date.parse('2026-10-25T21:58:34Z');
+  const zaiWeeklyLimit = () =>
+    new OpenAI.APIError(
+      429,
+      { code: '1310', message: ZAI_1310_TEXT },
+      `429 ${ZAI_1310_TEXT}`,
+      new Headers(),
+    );
+  const okStream = () => ({
+    [Symbol.asyncIterator]: async function* () {
+      yield { choices: [{ delta: { content: 'ok' }, finish_reason: 'stop' }] };
+    },
+  });
+
+  it('a z.ai weekly limit is skipped without a request until the stated reset (UTC+8), then probed once', async () => {
+    const clientsMod = await import('./clients');
+    const called: string[] = [];
+    const create = mock(async (params: OpenAI.ChatCompletionCreateParamsStreaming) => {
+      called.push(params.model);
+      if (params.model === 'test-model') throw zaiWeeklyLimit();
+      return okStream();
+    });
+    for (const fn of ['zaiClient', 'claudeClient', 'hfClient'] as const) {
+      spyOn(clientsMod, fn).mockReturnValue({
+        chat: { completions: { create } },
+      } as unknown as OpenAI);
+    }
+    const round = () =>
+      streamingModule.aiStreamRound({
+        messages: [{ role: 'user', content: 'hi' }],
+        maxTokens: 50,
+        chain: 'smart',
+      });
+    providerCircuitClock.now = () => Date.parse('2026-10-23T20:04:11Z');
+
+    await round();
+    expect(called).toEqual(['test-model', 'claude-smart']); // the one failing request
+
+    // Every later round, hours and days on, until the reset: z.ai is not even attempted.
+    for (const at of ['2026-10-23T20:04:12Z', '2026-10-24T12:00:00Z', '2026-10-25T21:58:33Z']) {
+      providerCircuitClock.now = () => Date.parse(at);
+      called.length = 0;
+      await round();
+      expect(called).toEqual(['claude-smart']);
+    }
+
+    // At the reset instant exactly one request probes z.ai; it is refused again, so it stays open.
+    providerCircuitClock.now = () => ZAI_1310_RESET_AT;
+    called.length = 0;
+    await round();
+    expect(called).toEqual(['test-model', 'claude-smart']);
+    called.length = 0;
+    await round();
+    expect(called).toEqual(['claude-smart']);
+  });
+
+  it('a z.ai weekly limit on the premium model leaves the flash model of the fast chain in use', async () => {
+    const clientsMod = await import('./clients');
+    const called: string[] = [];
+    const create = mock(async (params: OpenAI.ChatCompletionCreateParamsStreaming) => {
+      called.push(params.model);
+      if (params.model === 'test-model') throw zaiWeeklyLimit();
+      return okStream();
+    });
+    for (const fn of ['zaiClient', 'claudeClient', 'hfClient'] as const) {
+      spyOn(clientsMod, fn).mockReturnValue({
+        chat: { completions: { create } },
+      } as unknown as OpenAI);
+    }
+    providerCircuitClock.now = () => Date.parse('2026-10-23T20:04:11Z');
+    await streamingModule.aiStreamRound({
+      messages: [{ role: 'user', content: 'hi' }],
+      maxTokens: 50,
+      chain: 'smart',
+    });
+    called.length = 0;
+    await streamingModule.aiStreamRound({
+      messages: [{ role: 'user', content: 'hi' }],
+      maxTokens: 50,
+      chain: 'fast',
+    });
+    expect(called).toEqual(['test-fast']);
+  });
+
+  it('a chain whose every slot is skipped fails without any request', async () => {
+    const clientsMod = await import('./clients');
+    mockEnv.AI_SMART_CHAIN = { order: ['zai'], fromEnv: true, fallback: ['zai'] };
+    const create = mock(async () => {
+      throw zaiWeeklyLimit();
+    });
+    spyOn(clientsMod, 'zaiClient').mockReturnValue({
+      chat: { completions: { create } },
+    } as unknown as OpenAI);
+    const round = () =>
+      streamingModule.aiStreamRound({
+        messages: [{ role: 'user', content: 'hi' }],
+        maxTokens: 50,
+        chain: 'smart',
+      });
+    providerCircuitClock.now = () => Date.parse('2026-10-23T20:04:11Z');
+    await expect(round()).rejects.toThrow('All 1 providers in smart chain failed');
+    expect(create).toHaveBeenCalledTimes(1);
+
+    let thrown: unknown;
+    try {
+      await round();
+    } catch (error) {
+      thrown = error;
+    }
+    expect(create).toHaveBeenCalledTimes(1); // no forced call
+    expect((thrown as Error).message).toBe(
+      'All 1 providers in smart chain failed: z.ai (test-model): skipped, circuit open until 2026-10-25T21:58:34.000Z',
+    );
+    expect(classifyAiError(thrown)?.kind).toBe('generic');
+    expect(isRetryableError(thrown)).toBe(false);
+  });
+
+  it.each([
+    ['string', '1305'],
+    ['number', 1305],
+  ])('a 429 for overload (z.ai code 1305 as a %s) opens no circuit', async (_kind, code) => {
+    const clientsMod = await import('./clients');
+    const called: string[] = [];
+    const create = mock(async (params: OpenAI.ChatCompletionCreateParamsStreaming) => {
+      called.push(params.model);
+      if (params.model === 'test-model') {
+        throw new OpenAI.APIError(
+          429,
+          {
+            code,
+            message: 'The service may be temporarily overloaded, please try again later',
+          },
+          '429 The service may be temporarily overloaded, please try again later',
+          new Headers(),
+        );
+      }
+      return okStream();
+    });
+    for (const fn of ['zaiClient', 'claudeClient', 'hfClient'] as const) {
+      spyOn(clientsMod, fn).mockReturnValue({
+        chat: { completions: { create } },
+      } as unknown as OpenAI);
+    }
+    for (let i = 0; i < 3; i++) {
+      called.length = 0;
+      await streamingModule.aiStreamRound({
+        messages: [{ role: 'user', content: 'hi' }],
+        maxTokens: 50,
+        chain: 'smart',
+      });
+      expect(called).toEqual(['test-model', 'claude-smart']); // z.ai is asked every time
+    }
+  });
+
+  it('does not skip a provider for a 4xx whose message mentions "connection"', async () => {
     const clientsMod = await import('./clients');
     const order: string[] = [];
     const create = mock(async (params: OpenAI.ChatCompletionCreateParamsStreaming) => {
       order.push(params.model);
       if (params.model === 'test-model') {
         // A real response (status 400) whose text mentions "connection" — provider WAS reachable,
-        // so the breaker must not count it (status defined → not an unreachable failure).
+        // so the circuit must not count it (status defined → not an unreachable failure).
         throw new OpenAI.APIError(
           400,
           { message: 'connection error' },
@@ -1605,13 +1780,13 @@ describe('aiStreamRound fallback chain', () => {
     for (let i = 0; i < 4; i++) {
       order.length = 0;
       await round();
-      expect(order[0]).toBe('test-model'); // 400 response never demotes — always tried first
+      expect(order[0]).toBe('test-model'); // 400 response never skips — always tried first
     }
   });
 
-  it('does not demote a provider when the connection failure happens mid-stream', async () => {
+  it('does not skip a provider when the connection failure happens mid-stream', async () => {
     // Text already emitted means the connection was fine up to that point — a later drop must NOT
-    // count toward the breaker, or a flaky-late provider would wrongly get demoted.
+    // count toward the circuit, or a flaky-late provider would wrongly get skipped.
     const clientsMod = await import('./clients');
     const create = mock(async () => ({
       [Symbol.asyncIterator]: async function* () {
@@ -1630,12 +1805,12 @@ describe('aiStreamRound fallback chain', () => {
         ),
       ).rejects.toThrow();
     }
-    expect(isProviderDemoted('zai', Date.now())).toBe(false);
+    expect(isProviderSkipped('zai')).toBe(false);
   });
 
-  it('does not demote a provider that streamed a tool-call before dropping mid-stream', async () => {
+  it('does not skip a provider that streamed a tool-call before dropping mid-stream', async () => {
     // The provider emitted a tool-call (proof of reachability), then dropped with ECONNRESET — that
-    // late drop must NOT count toward the breaker even though no TEXT was emitted.
+    // late drop must NOT count toward the circuit even though no TEXT was emitted.
     const clientsMod = await import('./clients');
     const create = mock(async (params: OpenAI.ChatCompletionCreateParamsStreaming) => {
       if (params.model === 'test-model') {
@@ -1675,12 +1850,12 @@ describe('aiStreamRound fallback chain', () => {
         chain: 'smart',
       });
     }
-    expect(isProviderDemoted('zai', Date.now())).toBe(false);
+    expect(isProviderSkipped('zai')).toBe(false);
   });
 
-  it('does not demote a provider that streamed a nameless tool-call chunk before dropping', async () => {
+  it('does not skip a provider that streamed a nameless tool-call chunk before dropping', async () => {
     // Tool-call id/arguments can arrive before the function name; that chunk is still proof of
-    // reachability. A subsequent ECONNRESET must not demote (the breaker reads the error tag, not
+    // reachability. A subsequent ECONNRESET must not skip (the circuit reads the error tag, not
     // onToolCallStart which only fires once a name is present).
     const clientsMod = await import('./clients');
     const create = mock(async (params: OpenAI.ChatCompletionCreateParamsStreaming) => {
@@ -1719,12 +1894,12 @@ describe('aiStreamRound fallback chain', () => {
         chain: 'smart',
       });
     }
-    expect(isProviderDemoted('zai', Date.now())).toBe(false);
+    expect(isProviderSkipped('zai')).toBe(false);
   });
 
-  it('an abort does not mutate breaker state (does not reset accrued connection failures)', async () => {
+  it('an abort does not mutate circuit state (does not reset accrued connection failures)', async () => {
     // An abort (the agent's 60s timeout / caller cancellation) is not evidence about the provider —
-    // it must neither demote nor clear accrued connection failures.
+    // it must neither skip nor clear accrued connection failures.
     const clientsMod = await import('./clients');
     let round = 0;
     const create = mock(async (params: OpenAI.ChatCompletionCreateParamsStreaming) => {
@@ -1747,7 +1922,7 @@ describe('aiStreamRound fallback chain', () => {
         chat: { completions: { create } },
       } as unknown as OpenAI);
     }
-    // conn(1), conn(2), abort(ignored), conn(3) — the abort must not reset, so the 3rd demotes.
+    // conn(1), conn(2), abort(ignored), conn(3) — the abort must not reset, so the 3rd skips.
     for (round = 0; round < 4; round++) {
       await streamingModule.aiStreamRound({
         messages: [{ role: 'user', content: 'hi' }],
@@ -1755,7 +1930,7 @@ describe('aiStreamRound fallback chain', () => {
         chain: 'smart',
       });
     }
-    expect(isProviderDemoted('zai', Date.now())).toBe(true);
+    expect(isProviderSkipped('zai')).toBe(true);
   });
 
   it('text-then-drop resets the accrued connection-failure cluster', async () => {
@@ -1799,7 +1974,7 @@ describe('aiStreamRound fallback chain', () => {
         await pending;
       }
     }
-    expect(isProviderDemoted('zai', Date.now())).toBe(false);
+    expect(isProviderSkipped('zai')).toBe(false);
   });
 
   it('an all-provider connection outage yields a retryable aggregate', async () => {
@@ -1827,9 +2002,9 @@ describe('aiStreamRound fallback chain', () => {
     expect(isRetryableError(thrown)).toBe(true);
   });
 
-  it('demotes a provider after 3 real APIConnectionError outages', async () => {
+  it('skips a provider after 3 real APIConnectionError outages', async () => {
     // APIConnectionError has status undefined and no code — it must still count as unreachable (and
-    // must NOT be mistaken for an abort, which would skip the breaker).
+    // must NOT be mistaken for an abort, which would skip the circuit).
     const clientsMod = await import('./clients');
     const create = mock(async (params: OpenAI.ChatCompletionCreateParamsStreaming) => {
       if (params.model === 'test-model') {
@@ -1853,10 +2028,10 @@ describe('aiStreamRound fallback chain', () => {
         chain: 'smart',
       });
     }
-    expect(isProviderDemoted('zai', Date.now())).toBe(true);
+    expect(isProviderSkipped('zai')).toBe(true);
   });
 
-  it('an APIUserAbortError does not mutate breaker state', async () => {
+  it('an APIUserAbortError does not mutate circuit state', async () => {
     // The SDK abort error has status undefined and name "Error" (matched only by its "was aborted"
     // message) — it must be treated as an abort and leave accrued connection failures intact.
     const clientsMod = await import('./clients');
@@ -1877,7 +2052,7 @@ describe('aiStreamRound fallback chain', () => {
         chat: { completions: { create } },
       } as unknown as OpenAI);
     }
-    // conn(1), conn(2), abort(ignored), conn(3) — the abort must not reset, so the 3rd demotes.
+    // conn(1), conn(2), abort(ignored), conn(3) — the abort must not reset, so the 3rd skips.
     for (round = 0; round < 4; round++) {
       await streamingModule.aiStreamRound({
         messages: [{ role: 'user', content: 'hi' }],
@@ -1885,7 +2060,7 @@ describe('aiStreamRound fallback chain', () => {
         chain: 'smart',
       });
     }
-    expect(isProviderDemoted('zai', Date.now())).toBe(true);
+    expect(isProviderSkipped('zai')).toBe(true);
   });
 
   it('a mixed transient+4xx chain intentionally retries and reads as provider_down', async () => {
@@ -1917,7 +2092,7 @@ describe('aiStreamRound fallback chain', () => {
     expect(classifyAiError(thrown)?.kind).toBe('provider_down');
   });
 
-  it('a 5xx response does not lift an existing connection-demotion', async () => {
+  it('an open availability circuit keeps the provider out of a chain that fails for other reasons', async () => {
     const clientsMod = await import('./clients');
     const conn = () => Object.assign(new Error('refused'), { code: 'ECONNREFUSED' });
     const ok = () => ({
@@ -1926,16 +2101,15 @@ describe('aiStreamRound fallback chain', () => {
       },
     });
     let round = 0;
+    const called: string[] = [];
     const create = mock(async (params: OpenAI.ChatCompletionCreateParamsStreaming) => {
+      called.push(params.model);
       if (round < 3) {
-        if (params.model === 'test-model') throw conn(); // z.ai unreachable → accrues toward demotion
+        if (params.model === 'test-model') throw conn(); // z.ai unreachable → accrues toward the circuit
         return ok(); // Claude answers
       }
-      // Final round: the whole chain fails and the demoted z.ai is reached, returning a 503.
-      if (params.model === 'test-model') {
-        throw new OpenAI.APIError(503, { message: 'down' }, 'down', new Headers());
-      }
-      throw conn();
+      // Final round: the rest of the chain is down, z.ai's circuit is open.
+      throw new OpenAI.APIError(503, { message: 'down' }, 'down', new Headers());
     });
     for (const fn of ['zaiClient', 'claudeClient', 'hfClient'] as const) {
       spyOn(clientsMod, fn).mockReturnValue({
@@ -1949,13 +2123,17 @@ describe('aiStreamRound fallback chain', () => {
         chain: 'smart',
       });
     for (round = 0; round < 3; round++) await runRound();
-    expect(isProviderDemoted('zai', Date.now())).toBe(true); // demoted after 3 connection failures
-    await expect(runRound()).rejects.toThrow(); // round 3: z.ai returns a 503 (reachable)
-    // The 503 only reset the connection counter — it did NOT rehabilitate the demoted provider.
-    expect(isProviderDemoted('zai', Date.now())).toBe(true);
+    expect(isProviderSkipped('zai')).toBe(true); // opened after 3 connection failures
+    called.length = 0;
+    await expect(runRound()).rejects.toThrow(
+      /skipped, circuit open until .* after repeated connection error/,
+    );
+    // Not one request went to z.ai, and a 503 from the others does not close its circuit.
+    expect(called).toEqual(['claude-smart', 'hf-test']);
+    expect(isProviderSkipped('zai')).toBe(true);
   });
 
-  it('a reachable empty-response between connection failures resets the breaker streak', async () => {
+  it('a reachable empty-response between connection failures resets the circuit streak', async () => {
     // The empty-response fallback throws a plain Error (no status, not connection-like) — it proves
     // the provider was reachable, so it must break the connection streak, not be ignored.
     const clientsMod = await import('./clients');
@@ -1991,7 +2169,7 @@ describe('aiStreamRound fallback chain', () => {
         chain: 'smart',
       });
     }
-    expect(isProviderDemoted('zai', Date.now())).toBe(false);
+    expect(isProviderSkipped('zai')).toBe(false);
   });
 
   it('aggregate error prefers a transient (5xx) signal over a co-occurring 4xx (keeps retry)', async () => {
@@ -2073,7 +2251,7 @@ describe('pickRepresentativeError', () => {
   });
 
   // Locks the docstring assumption: every member of the transient tier classifies identically, so
-  // which one the breaker's reordering surfaces never changes the user-facing message.
+  // which one the circuit's skipping surfaces never changes the user-facing message.
   it('every transient-tier error (5xx / connection) classifies as provider_down', () => {
     expect(classifyAiError(api(500))?.kind).toBe('provider_down');
     expect(classifyAiError(api(503))?.kind).toBe('provider_down');

@@ -1528,6 +1528,19 @@ export function runMigrations(db: Database): void {
         logger.info('✓ Added timing and prompt-size columns to ai_usage_events');
       },
     },
+    {
+      // Why a `skipped` attempt sent no request: 'circuit_open' (the provider's circuit was open) or
+      // 'handoff' (the agent handed the run away from its model). NULL on every other row and on
+      // skipped rows written before this migration. Same column name as HyperCalendarBot.
+      name: '056_add_skip_reason_to_ai_usage_events',
+      up: () => {
+        db.exec(`
+          ALTER TABLE ai_usage_events
+          ADD COLUMN skip_reason TEXT CHECK (skip_reason IS NULL OR skip_reason IN ('circuit_open', 'handoff'))
+        `);
+        logger.info('✓ Added skip_reason to ai_usage_events');
+      },
+    },
   ];
 
   // Check and run migrations

@@ -206,8 +206,9 @@ const MIN_GENERATION_MS = 50;
 /**
  * Visible output tokens per second of one attempt: (completion − reasoning) × 1000 / generationMs.
  * Reasoning tokens are billed inside completion_tokens but are not streamed in the generation
- * window, so they are left out when reported. NULL when the window or the completion count is
- * unknown, the window is under 50 ms, or nothing visible is left — unknown is never 0.
+ * window, so they are left out when reported; a provider that reports none leaves every completion
+ * token counted (an upper bound). NULL when the window or the completion count is unknown, the
+ * window is under 50 ms, or nothing visible is left — unknown is never 0.
  */
 export function outputTokensPerS(
   row: Pick<AiUsageEvent, 'generationMs' | 'completionTokens' | 'reasoningTokens'>,
@@ -240,7 +241,7 @@ interface SpeedStats {
 }
 
 /**
- * Estimated request size of the attempts that sent a request (ok and error, never skipped), from
+ * Estimated request size of the attempts made (ok and error, never skipped; an error may predate the send), from
  * character-based estimates — the provider's promptTokens stays the truth. `p50`/`p95Tokens` are
  * over the sum of the four components; `toolCatalogShare` is sum(tool catalog) / sum(total).
  */
@@ -576,8 +577,8 @@ export function formatUsageText(report: UsageReport): string {
     'Legend',
     '  attempts = requests really sent (ok + err); skipped are not attempts. success = ok / attempts.',
     '  latency percentiles (nearest-rank) cover ok attempts only.',
-    '  first token = request start to the first content/tool delta; speed = (completion - reasoning tokens) x 1000 / generation ms (first to last delta, windows < 50 ms not counted); n = ok rows with a value, unknown is not zero.',
-    '  prompt est. = character-based ESTIMATES of the request (system + tool catalog + history + user) over attempts that sent one; promptTokens from the provider stays the truth. tools = share of the tool catalog in it.',
+    '  first token = request start to the first content/tool delta; speed = (completion - reasoning tokens) x 1000 / generation ms (first to last delta, windows < 50 ms not counted); a provider that reports no reasoning tokens counts all completion tokens as visible, so its speed is an upper bound; n = ok rows with a value, unknown is not zero.',
+    '  prompt est. = character-based ESTIMATES of the request (system + tool catalog + history + user) over attempts made (ok + err, not skipped; an error may predate the send); promptTokens from the provider stays the truth. tools = share of the tool catalog in it.',
     '  n/a = provider reported no usage; (?N) = N successful calls without usage, not counted in the sum.',
     '  cost = tokens x list price of a priced route (a known upper bound); n/a = no price or no usage, never zero.',
     '  legacy = attempts on the AI_SMART_CHAIN / AI_FAST_CHAIN chains, not role-routed.',

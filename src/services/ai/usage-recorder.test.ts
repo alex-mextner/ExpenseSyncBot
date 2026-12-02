@@ -55,8 +55,8 @@ const repo = new AiUsageEventsRepository(db);
 const mockDatabase = { aiUsageEvents: repo };
 mock.module('../../database', () => ({ database: mockDatabase }));
 
-import type OpenAI from 'openai';
-import { resetProviderBreaker } from './provider-breaker';
+import OpenAI from 'openai';
+import { providerCircuitClock, resetProviderCircuit } from './provider-circuit';
 
 // Both modules bind their logger when they load: import them only after mock.module has run.
 const { flushAiUsageRecording, recordAiUsage } = await import('./usage-recorder');
@@ -131,7 +131,7 @@ async function useWorkingProvider(): Promise<() => void> {
 beforeEach(() => {
   db.exec('DELETE FROM ai_usage_events');
   mockDatabase.aiUsageEvents = repo;
-  resetProviderBreaker();
+  resetProviderCircuit();
   logMock.warn.mockClear();
   logMock.error.mockClear();
 });
@@ -218,6 +218,61 @@ describe('aiStreamRound with the real recorder', () => {
         completion_tokens: 4,
         request_id: expect.any(String),
       },
+    ]);
+  });
+
+  it('stores the skipped/circuit_open row of a slot whose provider stated its reset', async () => {
+    const clientsMod = await import('./clients');
+    const create = mock(async () => {
+      throw new OpenAI.APIError(
+        429,
+        {
+          code: '1310',
+          message: 'Weekly/Monthly Limit Exhausted. Your limit will reset at 2026-10-26 05:58:34',
+        },
+        '429 Weekly/Monthly Limit Exhausted. Your limit will reset at 2026-10-26 05:58:34',
+        new Headers(),
+      );
+    });
+    const spy = spyOn(clientsMod, 'zaiClient').mockReturnValue({
+      chat: { completions: { create } },
+    } as unknown as OpenAI);
+    // z.ai alone in the chain, at the moment of the real failure (2026-10-23 20:04 UTC).
+    mockEnv.AI_SMART_CHAIN = { order: ['zai'], fromEnv: true, fallback: ['zai'] };
+    providerCircuitClock.now = () => Date.parse('2026-10-23T20:04:11Z');
+    const round = () =>
+      aiStreamRound({
+        messages: [{ role: 'user', content: 'hi' }],
+        maxTokens: 100,
+        chain: 'smart',
+        purpose: 'agent',
+      });
+    try {
+      await expect(round()).rejects.toThrow('All 1 providers in smart chain failed');
+      await expect(round()).rejects.toThrow('skipped, circuit open until');
+    } finally {
+      mockEnv.AI_SMART_CHAIN = defaultOrder();
+      providerCircuitClock.now = () => Date.now();
+      spy.mockRestore();
+    }
+    await flushAiUsageRecording();
+
+    expect(create).toHaveBeenCalledTimes(1);
+    expect(
+      db
+        .query<
+          {
+            outcome: string;
+            error_class: string | null;
+            http_status: number | null;
+            skip_reason: string | null;
+          },
+          []
+        >('SELECT outcome, error_class, http_status, skip_reason FROM ai_usage_events ORDER BY id')
+        .all(),
+    ).toEqual([
+      { outcome: 'error', error_class: 'quota', http_status: 429, skip_reason: null },
+      { outcome: 'skipped', error_class: null, http_status: null, skip_reason: 'circuit_open' },
     ]);
   });
 

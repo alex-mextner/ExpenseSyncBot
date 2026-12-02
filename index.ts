@@ -1,6 +1,8 @@
 // Application entry point — initializes database, OAuth server, exchange rates, and starts the Telegram bot
 import { createStartupMigration, startBot } from './src/bot';
+import { env } from './src/config/env';
 import { database } from './src/database';
+import { configureProviderCircuit } from './src/services/ai/provider-circuit';
 import { startSyncService } from './src/services/bank/sync-service';
 import { scheduleNewsBroadcast } from './src/services/broadcast';
 import { updateExchangeRates } from './src/services/currency/converter';
@@ -8,6 +10,9 @@ import { createLogger } from './src/utils/logger';
 import { startOAuthServer } from './src/web/oauth-callback';
 
 const logger = createLogger('main');
+
+// Which AI provider slots are out until their stated reset survives a restart: it lives beside the database.
+configureProviderCircuit(`${env.DATABASE_PATH}.provider-state.sqlite`);
 
 // Module-level ref so shutdown handler can stop the bot.
 let stopBotFn: (() => Promise<void>) | null = null;

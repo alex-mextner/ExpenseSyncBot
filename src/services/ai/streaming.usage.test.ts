@@ -67,7 +67,7 @@ mock.module('./usage-recorder', () => ({
 }));
 
 import OpenAI from 'openai';
-import { resetProviderBreaker } from './provider-breaker';
+import { providerCircuitClock, resetProviderCircuit } from './provider-circuit';
 import type { StreamRoundOptions, StreamRoundResult } from './streaming';
 
 // streaming.ts binds its logger when it loads: import it only now, after mock.module has
@@ -139,7 +139,7 @@ async function run(overrides: Partial<StreamRoundOptions> = {}): Promise<StreamR
 }
 
 beforeEach(() => {
-  resetProviderBreaker();
+  resetProviderCircuit();
   resetStreamingUsageCompatibility();
   recorded.length = 0;
   logMock.warn.mockClear();
@@ -609,6 +609,7 @@ describe('aiStreamRound usage events', () => {
       ['zai', 'test-model', 'ok', null, expect.any(Number)],
     ]);
     expect(recorded[0]).toMatchObject({
+      skipReason: 'handoff',
       httpStatus: null,
       promptTokens: null,
       completionTokens: null,
@@ -616,6 +617,64 @@ describe('aiStreamRound usage events', () => {
       cachedTokens: null,
     });
     expect(recorded[0]?.requestId).toBe(recorded[1]?.requestId ?? 'missing');
+  });
+
+  it('records a slot skipped by its open circuit as skipped/circuit_open and logs no request line', async () => {
+    mockEnv.CLAUDE_API_TOKEN = 'test-claude';
+    const zaiLimit = new OpenAI.APIError(
+      429,
+      {
+        code: '1310',
+        message: 'Weekly/Monthly Limit Exhausted. Your limit will reset at 2026-10-26 05:58:34',
+      },
+      '429 Weekly/Monthly Limit Exhausted. Your limit will reset at 2026-10-26 05:58:34',
+      new Headers(),
+    );
+    const requested: string[] = [];
+    const restore = await useCreate(async (params) => {
+      requested.push(params.model);
+      if (params.model === 'test-model') throw zaiLimit;
+      return streamOf(textChunks('from claude'));
+    });
+    const attemptLines = () =>
+      logMock.info.mock.calls.filter(
+        ([line]) => typeof line === 'string' && line.includes('Trying smart → z.ai'),
+      ).length;
+    try {
+      providerCircuitClock.now = () => Date.parse('2026-10-23T20:04:11Z');
+      logMock.info.mockClear();
+      await run();
+      expect(attemptLines()).toBe(1);
+
+      recorded.length = 0;
+      providerCircuitClock.now = () => Date.parse('2026-10-24T20:04:11Z');
+      const result = await run();
+      expect(result.providerUsed).toBe('Claude (claude-smart)');
+    } finally {
+      providerCircuitClock.now = () => Date.now();
+      restore();
+    }
+
+    expect(requested).toEqual(['test-model', 'claude-smart', 'claude-smart']);
+    expect(attemptLines()).toBe(1); // the second round never says "Trying smart → z.ai"
+    expect(
+      recorded.map((e) => [
+        e.provider,
+        e.model,
+        e.outcome,
+        e.errorClass,
+        e.httpStatus,
+        e.skipReason,
+      ]),
+    ).toEqual([
+      ['zai', 'test-model', 'skipped', null, null, 'circuit_open'],
+      ['claude', 'claude-smart', 'ok', null, null, undefined],
+    ]);
+    expect(recorded[0]?.durationMs).toBeNull();
+    expect(logMock.info).toHaveBeenCalledWith(
+      expect.objectContaining({ provider: 'zai', failureClass: 'quota_exhausted', status: 429 }),
+      '[AI_STREAM] smart → z.ai (test-model) skipped: circuit open until 2026-10-25T21:58:34.000Z',
+    );
   });
 
   it.each([

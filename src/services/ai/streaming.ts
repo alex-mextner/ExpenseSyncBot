@@ -16,8 +16,10 @@
  *  - All providers exhausted               → throw an aggregated error (status/code chosen
  *                                            order-independently, see pickRepresentativeError)
  *
- * A circuit breaker (provider-breaker.ts) demotes a provider that hits repeated connection-type
- * failures to the back of the chain for a cooldown, so a flapping endpoint stops being tried first.
+ * A durable circuit (provider-circuit.ts) skips a provider slot whose account or model reported it
+ * cannot serve requests (quota or credits spent, key rejected, repeated connection failures) without
+ * sending a request, until the time the provider itself stated (Retry-After, a reset timestamp) or a
+ * backoff has passed; a single probe then decides. The state survives restarts.
  * The agent's stall handoff (stall-guard.ts) passes `excludeProviders` to keep a stalled model out
  * of the rest of a run; `nextProvider` names the slot such a round would try first.
  */
@@ -41,12 +43,16 @@ import {
 } from './model-presets';
 import { estimatePromptSize } from './prompt-size';
 import {
-  orderByHealth,
-  recordProviderConnectionFailure,
-  recordProviderRateLimit,
-  recordProviderReachable,
-  recordProviderResponded,
-} from './provider-breaker';
+  admitProvider,
+  type CircuitContext,
+  type CircuitFailureClass,
+  peekProvider,
+  providerCircuitKey,
+  settleAnswered,
+  settleFailure,
+  settleInconclusive,
+  settleResponded,
+} from './provider-circuit';
 import type { ProviderId } from './provider-ids';
 import { recordAiUsage } from './usage-recorder';
 
@@ -340,41 +346,6 @@ export function getBackoffDelay(attempt: number, error: unknown): number {
   return Math.min(2000 * 3 ** attempt, 30_000);
 }
 
-/**
- * Cooldown used to move a rate-limited provider to the back of subsequent chains.
- * Prefer Retry-After. For quota messages that include an ISO reset timestamp, honor that reset.
- * Otherwise use five minutes so a quota-limited head provider does not penalize every request.
- */
-export function getRateLimitCooldownMs(error: unknown, now = Date.now()): number {
-  const retryAfter = readErrorHeader(error, 'retry-after');
-  if (retryAfter) {
-    const seconds = Number.parseFloat(retryAfter);
-    if (!Number.isNaN(seconds) && seconds > 0) return Math.max(1_000, seconds * 1000);
-  }
-
-  const text = errorText(error);
-  if (/reset|quota|limit/i.test(text)) {
-    const iso = text.match(
-      /20\d{2}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?/i,
-    )?.[0];
-    if (iso) {
-      const resetAt = Date.parse(iso);
-      if (Number.isFinite(resetAt) && resetAt > now) {
-        return Math.max(1_000, resetAt - now + 1_000);
-      }
-    }
-  }
-
-  return 5 * 60_000;
-}
-
-/**
- * Cooldown for a provider that answered 402 (out of prepaid credits, e.g. the HF router). Credits
- * come back only on a manual top-up; a demoted slot is still tried at the back of the chain, and a
- * clean round there lifts the demotion, so a top-up is picked up without waiting this out.
- */
-const CREDITS_EXHAUSTED_COOLDOWN_MS = 60 * 60_000;
-
 // ── Provider slots ──────────────────────────────────────────────────────────
 
 /**
@@ -400,8 +371,8 @@ interface SlotOutput {
 interface ProviderSlot {
   /** Human-readable, per-model label for logs/errors, e.g. "z.ai (glm-5.3)". */
   name: string;
-  /** Stable endpoint id shared across chains/models ('zai'/'claude'/'hf'/'openrouter') — the breaker key. */
-  key: string;
+  /** Stable endpoint id shared across chains/models — with the model, it names the slot's circuit. */
+  key: ProviderId;
   /** Model id the slot sends, e.g. "glm-5.3". */
   model: string;
   /** Registry preset the slot runs (role-routed slots only). */
@@ -473,7 +444,7 @@ export function chatRequestParams(
 /**
  * Endpoint+model pairs (`key:model`) that answered 400/422 to `stream_options`. They are asked
  * without it from then on; their usage rows carry NULL tokens. Per model, not per endpoint: HF
- * Router fronts different backends per model. Module state, like the provider breaker.
+ * Router fronts different backends per model. Module state, like the provider circuit's in-memory fallback.
  */
 const providersWithoutStreamingUsage = new Set<string>();
 
@@ -500,7 +471,7 @@ function rejectsUsageStreamOption(error: unknown): boolean {
  */
 function streamingSlot(
   name: string,
-  key: string,
+  key: ProviderId,
   getClient: () => OpenAI,
   model: string,
   slotOptions: SlotOptions = {},
@@ -626,7 +597,7 @@ function streamingSlot(
         }
       } catch (streamError) {
         // Tag whether ANY output (text or a tool-call chunk — even before a tool name arrives) was
-        // received before the drop. The chain uses this so the breaker doesn't treat a late drop
+        // received before the drop. The chain uses this so the circuit doesn't treat a late drop
         // after a real response as "provider unreachable".
         markProviderResponded(streamError, text.length > 0 || toolCalls.size > 0);
         if (usage) tagAttemptUsage(streamError, normalizeUsage(usage));
@@ -904,17 +875,34 @@ function buildChain(chain: ChainName, role?: Role): ProviderSlot[] {
   }
 }
 
-/** The chain's slots minus the excluded names, in breaker order (demoted slots last). */
-function availableSlots(
-  chain: ChainName,
-  exclude: readonly string[],
-  now: number,
-  role?: Role,
-): ProviderSlot[] {
-  return orderByHealth(
-    buildChain(chain, role).filter((slot) => !exclude.includes(slot.name)),
-    now,
-  );
+/** Endpoint and credential a provider's requests go out with — the circuit keys fingerprint them. */
+const PROVIDER_CREDENTIALS: Record<ProviderId, () => { baseUrl: string; apiKey: string }> = {
+  zai: () => ({ baseUrl: env.AI_BASE_URL, apiKey: env.ANTHROPIC_API_KEY }),
+  claude: () => ({ baseUrl: env.CLAUDE_BASE_URL, apiKey: env.CLAUDE_API_TOKEN }),
+  hf: () => ({ baseUrl: env.HF_BASE_URL, apiKey: env.HF_TOKEN }),
+  openrouter: () => ({ baseUrl: env.OPENROUTER_BASE_URL, apiKey: env.OPENROUTER_API_KEY }),
+};
+
+/**
+ * Providers whose quota/rate limits belong to one MODEL behind a shared credential: z.ai's weekly limit
+ * (code 1310) covers its premium models while its flash model still answers (checked live 2026-10-24),
+ * and OpenRouter serves many models per key. Their slots get a circuit per model plus one for the whole
+ * key; every other provider has a single circuit per key. Same set as HyperCalendarBot.
+ */
+const MODEL_SCOPED_CIRCUIT_PROVIDERS: readonly ProviderId[] = ['zai', 'openrouter'];
+
+function circuitContextOf(slot: ProviderSlot): CircuitContext {
+  const { baseUrl, apiKey } = PROVIDER_CREDENTIALS[slot.key]();
+  const accountKey = providerCircuitKey(slot.key, baseUrl, apiKey);
+  const key = MODEL_SCOPED_CIRCUIT_PROVIDERS.includes(slot.key)
+    ? providerCircuitKey(slot.key, `${baseUrl}#${slot.model}`, apiKey)
+    : accountKey;
+  return { provider: slot.key, key, accountKey, label: slot.name };
+}
+
+/** The chain's slots minus the excluded names, in configured order. */
+function availableSlots(chain: ChainName, exclude: readonly string[], role?: Role): ProviderSlot[] {
+  return buildChain(chain, role).filter((slot) => !exclude.includes(slot.name));
 }
 
 /** The chain's slots named in `exclude` — a round skips them without requesting. */
@@ -923,15 +911,19 @@ function excludedSlots(chain: ChainName, exclude: readonly string[], role?: Role
 }
 
 /**
- * Name of the slot a round on `chain` would try first with `exclude` left out, or null when none
- * is left — the agent's handoff target.
+ * Name of the slot a round on `chain` would try first with `exclude` left out and every slot whose
+ * circuit is open skipped, or null when none is left — the agent's handoff target.
  */
 export function nextProvider(
   chain: ChainName,
   exclude: readonly string[],
   role?: Role,
 ): string | null {
-  return availableSlots(chain, exclude, Date.now(), role)[0]?.name ?? null;
+  return (
+    availableSlots(chain, exclude, role).find(
+      (slot) => peekProvider(circuitContextOf(slot)) !== 'skip',
+    )?.name ?? null
+  );
 }
 
 function numericStatus(error: unknown): number | undefined {
@@ -951,8 +943,8 @@ function numericStatus(error: unknown): number | undefined {
  *   3. otherwise a 4xx response — the request itself is the problem (generic, not retryable).
  *   4. fallback (the last error) when nothing else matched.
  *
- * The resulting CATEGORY is independent of the order providers were tried (the breaker can reorder
- * the chain). The exact status WITHIN a tier follows try order — but every error in a tier maps to
+ * The resulting CATEGORY is independent of the order providers were tried (the circuit can skip slots
+ * of the chain). The exact status WITHIN a tier follows try order — but every error in a tier maps to
  * the same classifyAiError/isRetryableError category, so the user-facing outcome is stable.
  */
 export function pickRepresentativeError(errors: Error[], fallback: Error | null): Error | null {
@@ -972,10 +964,10 @@ export function pickRepresentativeError(errors: Error[], fallback: Error | null)
 }
 
 /**
- * Breaker-specific: only a STATUS-less connection error is a true "provider unreachable" event.
+ * Circuit-specific: only a STATUS-less connection error is a true "provider unreachable" event.
  * A 4xx/5xx response — even one whose message happens to mention "connection" / "timed out" — means
- * the provider WAS reachable, so it must not demote it (isConnectionLike also matches by message and
- * would otherwise count such responses).
+ * the provider WAS reachable, so it does not count toward an availability circuit (isConnectionLike
+ * also matches by message and would otherwise count such responses).
  */
 function isUnreachableFailure(error: unknown): boolean {
   if (numericStatus(error) !== undefined) return false;
@@ -1005,15 +997,17 @@ type AttemptResult = Pick<
   | 'completionTokens'
   | 'reasoningTokens'
   | 'cachedTokens'
+  | 'skipReason'
 >;
 
-/** A slot the round never requested (excluded by an agent handoff). */
+/** A slot the round never requested because the agent handed the run away from its model. */
 const SKIPPED_ATTEMPT: AttemptResult = {
   outcome: 'skipped',
   errorClass: null,
   httpStatus: null,
   durationMs: null,
   ...UNKNOWN_TIMING,
+  skipReason: 'handoff',
   ...UNKNOWN_USAGE,
 };
 
@@ -1057,13 +1051,9 @@ export async function aiStreamRound(
   callbacks: StreamCallbacks = {},
 ): Promise<StreamRoundResult> {
   const chainName: ChainName = options.chain ?? 'smart';
-  // Round-start snapshot used ONLY to order the chain: demoted providers (repeated connection
-  // failures) drop to the back instead of being tried first; they're never removed. Breaker
-  // mutations below read a fresh `Date.now()` at failure time so a cooldown that expires mid-round
-  // is honored (the boundary check `demotedUntil <= now` must not use a stale anchor).
   const now = Date.now();
   const excludeProviders = options.excludeProviders ?? [];
-  const chain = availableSlots(chainName, excludeProviders, now, options.role);
+  const chain = availableSlots(chainName, excludeProviders, options.role);
   const round: UsageRound = {
     chain: chainName,
     purpose: options.purpose,
@@ -1093,6 +1083,9 @@ export async function aiStreamRound(
   }
 
   const providerErrors: Array<{ name: string; error: Error }> = [];
+  // Slots whose circuit was open: no request was sent, so they say nothing about the chain's health.
+  const skippedSlots: Array<{ name: string; readyAt: number; failureClass: CircuitFailureClass }> =
+    [];
   const perProviderTimeoutMs = options.perProviderTimeoutMs ?? PER_PROVIDER_TIMEOUT_MS;
 
   for (const slot of chain) {
@@ -1100,6 +1093,33 @@ export async function aiStreamRound(
     if (options.signal?.aborted) {
       logger.warn('[AI_STREAM] Overall deadline exceeded, stopping fallback chain');
       throw makeAbortError('AI overall deadline exceeded');
+    }
+
+    // The last gate before the request: a slot skipped earlier (excluded) never spends the half-open probe.
+    const circuit = circuitContextOf(slot);
+    const admission = admitProvider(circuit);
+    if (admission.kind === 'skip') {
+      skippedSlots.push({
+        name: slot.name,
+        readyAt: admission.readyAt,
+        failureClass: admission.failureClass,
+      });
+      logger.info(
+        {
+          provider: slot.key,
+          model: slot.model,
+          failureClass: admission.failureClass,
+          status: admission.status,
+        },
+        `[AI_STREAM] ${chainName} → ${slot.name} skipped: circuit open until ${new Date(admission.readyAt).toISOString()}`,
+      );
+      recordAiUsage([
+        usageEvent(round, slot, Date.now(), {
+          ...SKIPPED_ATTEMPT,
+          skipReason: 'circuit_open',
+        }),
+      ]);
+      continue;
     }
 
     // Each provider gets its own fresh timeout combined with the overall signal.
@@ -1121,7 +1141,7 @@ export async function aiStreamRound(
         { ...options, signal: combinedSignal },
         wrappedCallbacks,
       );
-      recordProviderReachable(slot.key); // a clean round rehabilitates a previously-demoted slot
+      settleAnswered(circuit); // an answer closes the incident of a slot that was open
       recordAiUsage([
         usageEvent(round, slot, attemptStartedAt, {
           outcome: 'ok',
@@ -1134,10 +1154,6 @@ export async function aiStreamRound(
       ]);
       return result;
     } catch (error) {
-      // A fresh read at FAILURE time — the round-start `now` (used only for orderByHealth) can
-      // predate a cooldown that expires mid-round, which would wrongly skip clearing an expired
-      // half-open demotion or extend a cooldown from a stale anchor.
-      const failedAt = Date.now();
       lastError = error instanceof Error ? error : new Error(String(error));
       providerErrors.push({ name: slot.name, error: lastError });
       recordAiUsage([
@@ -1156,40 +1172,34 @@ export async function aiStreamRound(
       logger.error({ err: lastError }, `[AI_STREAM] ${slot.name} failed: ${lastError.message}`);
 
       // Text already sent to user — can't splice another model's output. The provider proved it was
-      // reachable (it streamed text), so reset its connection-failure cluster before bailing out.
+      // reachable (it streamed text), so its connection-failure streak is over before bailing out.
       if (textEmitted) {
-        if (!isAbortLike(lastError)) recordProviderResponded(slot.key, failedAt);
+        if (isAbortLike(lastError)) settleInconclusive(admission, { pushBack: false });
+        else settleResponded(circuit, admission);
         logger.error(
           `[AI_STREAM] ${slot.name} died mid-stream after text was emitted — cannot fallback`,
         );
         throw error;
       }
 
-      // An abort (the agent's 60s timeout / caller cancellation) is not evidence about the provider
-      // — it neither proves nor disproves reachability — so it must leave the breaker untouched.
-      // Otherwise: a truly unreachable failure (no status, connection-like, AND no output this
-      // attempt) demotes; anything else means the provider answered (a 4xx/5xx status, a plain
-      // reachable error like the empty-response above, or a late drop AFTER it streamed text/
-      // tool-calls), so it only resets the connection-failure counter (recordProviderResponded —
-      // does NOT lift an active demotion; only a clean round does).
+      // An abort (the agent's 60s timeout / caller cancellation) is not evidence about the provider,
+      // so it only hands a probe lease back. Anything else goes to the circuit, which decides from
+      // the status, code, headers and message whether the slot is out (quota, credits, key) and until
+      // when; a truly unreachable failure (no status, connection-like, AND no output this attempt)
+      // counts toward an availability streak, and a plain answer (a 5xx, an empty reply, a late drop
+      // after streamed text/tool-calls) breaks that streak.
       // Read the responded tag off the ORIGINAL thrown value — it's set on `error`, while `lastError`
       // may be a fresh wrapper Error (for a non-Error throw) that never carried the tag.
-      if (!isAbortLike(lastError)) {
-        const status = numericStatus(lastError);
-        if (status === 429 || status === 402) {
-          // 402 = out of prepaid credits (HF router): back only after a manual top-up, so it
-          // cools down far longer than a rate limit. It still sits at the back of the chain.
-          const cooldownMs =
-            status === 402
-              ? CREDITS_EXHAUSTED_COOLDOWN_MS
-              : getRateLimitCooldownMs(lastError, failedAt);
-          recordProviderResponded(slot.key, failedAt);
-          recordProviderRateLimit(slot.key, failedAt, cooldownMs);
-        } else if (isUnreachableFailure(lastError) && !providerResponded(error)) {
-          recordProviderConnectionFailure(slot.key, failedAt);
-        } else {
-          recordProviderResponded(slot.key, failedAt);
-        }
+      if (isAbortLike(lastError)) {
+        settleInconclusive(admission, { pushBack: false });
+      } else {
+        settleFailure(circuit, admission, {
+          status: numericStatus(lastError),
+          code: errorCode(lastError),
+          message: errorText(lastError),
+          headers: (error as { headers?: unknown } | null)?.headers,
+          providerDown: isUnreachableFailure(lastError) && !providerResponded(error),
+        });
       }
 
       // Overall deadline fired (not just this provider's timeout) — stop the chain
@@ -1211,15 +1221,23 @@ export async function aiStreamRound(
   // Aggregate all provider errors so the caller (and logs) see the full picture,
   // not just the last provider's error. The message lists each provider and its
   // failure reason — much more useful for debugging than "400 (no body)".
-  const summary = providerErrors
-    .map((e) => `${e.name}: ${e.error.message.slice(0, 120)}`)
-    .join('; ');
+  // A slot skipped for repeated connection errors says so in the same words as a real one, so a chain
+  // that is down only for that reason still reads as a retryable provider_down (isConnectionLike).
+  const summary = [
+    ...providerErrors.map((e) => `${e.name}: ${e.error.message.slice(0, 120)}`),
+    ...skippedSlots.map(
+      (s) =>
+        `${s.name}: skipped, circuit open until ${new Date(s.readyAt).toISOString()}${
+          s.failureClass === 'unavailable' ? ' after repeated connection error' : ''
+        }`,
+    ),
+  ].join('; ');
   const aggregated = new Error(
-    `All ${providerErrors.length} providers in ${chainName} chain failed: ${summary}`,
+    `All ${providerErrors.length + skippedSlots.length} providers in ${chainName} chain failed: ${summary}`,
   );
   // Carry status/code for upstream classification (classifyAiError) and retry (isRetryableError),
   // both of which read error.status/code. The choice must NOT depend on which provider failed LAST
-  // — the breaker can reorder the chain, so "last error" is unstable. pickRepresentativeError
+  // — the chain's health can change between rounds, so "last error" is unstable. pickRepresentativeError
   // prefers a transient signal (429/529/5xx/connection → retryable provider_down) over a co-occurring
   // 4xx, so a chain where one provider 400s and the rest are down still reads as "try later".
   const representative = pickRepresentativeError(
@@ -1279,6 +1297,7 @@ function errorStatus(error: unknown): number | undefined {
 function errorCode(error: unknown): string | undefined {
   if (error && typeof error === 'object' && 'code' in error) {
     const value = (error as { code?: unknown }).code;
+    if (typeof value === 'number') return String(value);
     return typeof value === 'string' ? value : undefined;
   }
   return undefined;
@@ -1289,11 +1308,11 @@ function errorText(error: unknown): string {
 }
 
 /** The agent's abort timer fired (or a user/SDK abort) — distinct from a provider being down. */
-// INVARIANT (the provider breaker depends on this): this must distinguish APIUserAbortError (an
-// abort → skip the breaker) from APIConnectionError (a real outage → must demote). Both are
+// INVARIANT (the provider circuit depends on this): this must distinguish APIUserAbortError (an
+// abort → leave the circuit alone) from APIConnectionError (a real outage → counts toward opening it). Both are
 // `APIError` with `status === undefined`, so the match is by name/message ("aborted"), NEVER by
-// `status === undefined` — broadening it that way would silently stop demoting real connection
-// outages, the main case the breaker exists for.
+// `status === undefined` — broadening it that way would silently stop counting real connection
+// outages, the main case the availability circuit exists for.
 function isAbortLike(error: unknown): boolean {
   if (
     error instanceof Error &&

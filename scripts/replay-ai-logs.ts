@@ -14,7 +14,7 @@
  *                 user confirmed.
  *   --limit <n>   max agent runs and max transactions to replay (default 30).
  *
- * Every other provider is demoted via the circuit breaker so Claude is tried first, and a wrapped
+ * Claude is first in both chain orders (the other providers sit behind it), and a wrapped
  * fetch records which host/model actually answered each request — a step only counts as OK when
  * Anthropic answered it.
  *
@@ -68,7 +68,7 @@ if (LOGS_DIR && !existsSync(LOGS_DIR)) {
 // ── Env bootstrap ───────────────────────────────────────────────────────────
 // env.ts validates required vars at import time. Locally only the Claude key may exist, so fill the
 // rest with placeholders pointing at a closed port: a non-Claude attempt then fails fast instead of
-// silently answering. On the server the real values are kept (and those providers are demoted).
+// silently answering. On the server the real values are kept (and those providers stay behind Claude).
 
 const DEAD_URL = 'http://127.0.0.1:9/v1';
 const PLACEHOLDERS: Record<string, string> = {
@@ -93,11 +93,14 @@ process.env['LOG_LEVEL'] ??= 'silent';
 // The tool registry imports the database, which runs migrations on load: without --db use an
 // in-memory DB so a logs-only run never touches ./data/expenses.db (the prod DB on the server).
 process.env['DATABASE_PATH'] = DB_PATH ?? ':memory:';
+// Claude first, the dead placeholder endpoints behind it, for the whole run (the chain order is
+// configuration; the provider circuit is in memory here and starts closed).
+process.env['AI_SMART_CHAIN'] = 'claude,zai,hf';
+process.env['AI_FAST_CHAIN'] = 'claude,zai,hf';
 
 // Dynamic imports: env.ts / database read process.env at module load, so they must load AFTER the
 // bootstrap above — static imports are hoisted and would run first.
 const { env } = await import('../src/config/env');
-const { recordProviderRateLimit } = await import('../src/services/ai/provider-breaker');
 const { aiStreamRound } = await import('../src/services/ai/streaming');
 const { TOOL_DEFINITIONS } = await import('../src/services/ai/tools');
 const { validateResponse } = await import('../src/services/ai/response-validator');
@@ -109,10 +112,6 @@ if (!env.CLAUDE_API_TOKEN) {
 
 const CLAUDE_HOST = new URL(env.CLAUDE_BASE_URL).host;
 
-// Claude first: push every other endpoint to the back of the chain for the whole run.
-for (const key of ['zai', 'hf']) {
-  recordProviderRateLimit(key, Date.now(), 24 * 60 * 60_000);
-}
 
 // ── Fetch provenance ────────────────────────────────────────────────────────
 

@@ -5,6 +5,7 @@ import { rateLimitOnResponseError, rateLimitPreRequest } from './src/bot/rate-li
 import { sanitizeOutgoingMessages } from './src/bot/sanitize-outgoing.hook';
 import { registerTopicMiddleware } from './src/bot/topic-middleware';
 import { env } from './src/config/env';
+import { configureProviderCircuit } from './src/services/ai/provider-circuit';
 import { processMerchantRequests } from './src/services/bank/merchant-agent';
 import { installPluginConsoleFilter } from './src/services/bank/plugin-console-filter';
 import { startSyncService } from './src/services/bank/sync-service';
@@ -14,6 +15,9 @@ import { createLogger } from './src/utils/logger.ts';
 // Must run before any plugin code executes. Routes console.* through pino
 // (silent at debug level in prod) and scrubs PAN/IBAN/phone/token patterns.
 installPluginConsoleFilter();
+
+// The merchant agent calls the same AI chain as the bot: share its provider circuit file.
+configureProviderCircuit(`${env.DATABASE_PATH}.provider-state.sqlite`);
 
 // Create a Bot instance for outbound API calls (transaction cards, panel
 // updates) — this process never calls bot.start() because only the main
