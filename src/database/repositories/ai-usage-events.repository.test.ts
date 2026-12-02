@@ -82,7 +82,7 @@ beforeEach(() => {
 });
 
 describe('migration 053_create_ai_usage_events', () => {
-  it('is recorded as applied, followed by 054 and 055 — migrations are only ever appended', () => {
+  it('is recorded as applied, followed by 054, 055 and 056 — migrations are only ever appended', () => {
     const names = db
       .query<{ name: string }, []>('SELECT name FROM migrations ORDER BY id')
       .all()
@@ -91,7 +91,7 @@ describe('migration 053_create_ai_usage_events', () => {
     expect(at).toBeGreaterThanOrEqual(0);
     expect(names[at + 1]).toBe('054_add_role_preset_cost_to_ai_usage_events');
     expect(names[at + 2]).toBe('055_add_timing_and_prompt_size_to_ai_usage_events');
-    expect(names.at(-1)).toBe('055_add_timing_and_prompt_size_to_ai_usage_events');
+    expect(names.at(-1)).toBe('056_add_skip_reason_to_ai_usage_events');
   });
 
   it('creates the table with exactly the usage columns and no user-identifying column', () => {
@@ -126,6 +126,7 @@ describe('migration 053_create_ai_usage_events', () => {
       'user_tokens',
       'tool_count',
       'message_count',
+      'skip_reason',
     ]);
   });
 
@@ -354,6 +355,30 @@ describe('AiUsageEventsRepository', () => {
         firstTokenMs: null,
         generationMs: null,
       });
+    });
+
+    it('reads the skip reason of a skipped row back, NULL elsewhere', () => {
+      repo.recordMany([
+        okEvent({ requestId: 'ok' }),
+        okEvent({
+          requestId: 'skip',
+          outcome: 'skipped',
+          durationMs: null,
+          promptTokens: null,
+          completionTokens: null,
+          skipReason: 'circuit_open',
+        }),
+      ]);
+      expect(repo.listSince(0).map((r) => [r.requestId, r.skipReason])).toEqual([
+        ['ok', null],
+        ['skip', 'circuit_open'],
+      ]);
+    });
+
+    it('rejects a skip reason outside the known ones', () => {
+      const bad = okEvent({ outcome: 'skipped' });
+      Object.assign(bad, { skipReason: 'bored' });
+      expect(() => repo.recordMany([bad])).toThrow();
     });
 
     it('reads role, preset and cost back', () => {

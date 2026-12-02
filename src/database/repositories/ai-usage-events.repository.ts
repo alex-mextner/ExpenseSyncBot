@@ -6,6 +6,14 @@ export const AI_USAGE_RETENTION_DAYS = 180;
 
 export type AiUsageOutcome = 'ok' | 'error' | 'skipped';
 
+/**
+ * Why a `skipped` attempt sent no request: its provider's circuit was open (`circuit_open`; the status
+ * that opened it is in the log — `http_status` stays NULL, the table allows it only on `error` rows) or
+ * the agent handed the run away from its model (`handoff`). NULL on every other row and on skipped rows
+ * written before migration 056.
+ */
+export type AiSkipReason = 'circuit_open' | 'handoff';
+
 /** What went wrong in an `error` attempt, derived from the SDK error's status/code/name — never its body. */
 export type AiUsageErrorClass =
   | 'timeout'
@@ -79,6 +87,8 @@ export interface AiUsageEventInput {
    * route, or tokens not reported — never 0 for "don't know".
    */
   costMicroUsd: number | null;
+  /** Set only on `skipped` rows. Absent reads as NULL. */
+  skipReason?: AiSkipReason | null;
 }
 
 export interface AiUsageEvent extends AiUsageEventInput {
@@ -113,6 +123,8 @@ interface AiUsageEventRow {
   user_tokens?: number | null;
   tool_count?: number | null;
   message_count?: number | null;
+  /** Absent on a database older than migration 056 (read as NULL). */
+  skip_reason?: AiSkipReason | null;
 }
 
 export class AiUsageEventsRepository {
@@ -149,15 +161,16 @@ export class AiUsageEventsRepository {
         number | null,
         number | null,
         number | null,
+        AiSkipReason | null,
       ]
     >(`
       INSERT INTO ai_usage_events (
         at, provider, model, chain, purpose, outcome, error_class, http_status, duration_ms,
         first_token_ms, generation_ms, prompt_tokens, completion_tokens, reasoning_tokens,
         cached_tokens, request_id, role, preset, cost_micro_usd, system_prompt_tokens,
-        tool_catalog_tokens, history_tokens, user_tokens, tool_count, message_count
+        tool_catalog_tokens, history_tokens, user_tokens, tool_count, message_count, skip_reason
       )
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `);
     this.db.transaction(() => {
       for (const e of events) {
@@ -187,6 +200,7 @@ export class AiUsageEventsRepository {
           e.promptSize?.userTokens ?? null,
           e.promptSize?.toolCount ?? null,
           e.promptSize?.messageCount ?? null,
+          e.skipReason ?? null,
         );
       }
     })();
@@ -236,6 +250,7 @@ export class AiUsageEventsRepository {
                 toolCount: r.tool_count,
                 messageCount: r.message_count,
               },
+        skipReason: r.skip_reason ?? null,
       }));
   }
 
