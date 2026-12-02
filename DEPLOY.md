@@ -121,6 +121,10 @@ systemctl reload caddy
 The repo `Caddyfile` uses `http://` site addresses: TLS lives at Cloudflare. Deploys run
 `caddy reload --config /etc/caddy/Caddyfile`, so Caddyfile changes ship with the code.
 
+The Caddyfile imports `/etc/caddy/conf.d/*.caddy` first: a service that needs one extra route on this host
+drops a snippet there and reloads Caddy. The directory may be empty or absent; do not replace the symlink
+with a wrapper file, the next `ln -sf` above would drop it (`src/tooling/caddyfile.test.ts` covers both cases).
+
 ### 6. Cron (as www-data, `crontab -e`)
 
 ```cron

@@ -26,6 +26,8 @@ jobs:
       - run: bun install
       - run: bun run type-check
       - run: bun run lint
+      - name: Install Caddy (the Caddyfile test runs the real binary)
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends caddy && sudo systemctl disable --now caddy
       - name: Run tests
         run: bun run test
       - name: Build Mini App
