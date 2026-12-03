@@ -3,8 +3,11 @@
  * Separate from response-validator.ts which handles interactive Q&A validation.
  * Routes through the shared `aiStreamRound` (fast chain) — no direct SDK access.
  */
+import { env } from '../../config/env';
 import { createLogger } from '../../utils/logger.ts';
 import type { AdviceTier, TriggerResult } from '../analytics/types';
+import { checkFinancialResponse } from './financial-evidence';
+import { classifyFinancialResponse } from './financial-response-classifier';
 import { aiStreamRound } from './streaming';
 
 const logger = createLogger('advice-validator');
@@ -38,16 +41,53 @@ interface AdviceValidationInput {
   tier: AdviceTier;
   trigger: TriggerResult;
   advice: string;
+  /** Actual deterministic analytics output, never model-written context. */
+  snapshotText?: string;
 }
 
 export type ValidationResult = { approved: true } | { approved: false; reason: string };
 
 export async function validateAdvice(input: AdviceValidationInput): Promise<ValidationResult> {
+  const evidence = [
+    {
+      name: 'get_technical_analysis',
+      input: '{}',
+      output: input.snapshotText ?? '',
+      success: true,
+    },
+  ];
+  const financial = checkFinancialResponse(input.advice, evidence);
+  if (!financial.approved) return { approved: false, reason: financial.reason };
+  if (financial.financial) {
+    const semantic = await classifyFinancialResponse(
+      {
+        userMessage: 'Validate proactive advice against the supplied analytics source.',
+        response: input.advice,
+        evidence,
+        evidenceComplete: Boolean(input.snapshotText),
+        // Advice generation has no tools or writes. Its deterministic snapshot is evidence,
+        // not an invented get_technical_analysis tool execution.
+        executionTrace: [],
+        executionTraceComplete: true,
+      },
+      { apiKey: env.JEV_API_KEY || env.AI_GATEWAY_API_KEY },
+    );
+    if (semantic.status === 'reject') return { approved: false, reason: semantic.reason };
+    if (financial.ambiguous && semantic.status !== 'approve') {
+      return {
+        approved: false,
+        reason: 'Financial advice could not be verified against its analytics source.',
+      };
+    }
+  }
   const userContent = `TIER: ${input.tier}
 TRIGGER: ${input.trigger.type} — ${JSON.stringify(input.trigger.data)}
 
-ADVICE TEXT (first 2000 chars):
-${input.advice.substring(0, 2000)}`;
+ANALYTICS SOURCE:
+${input.snapshotText ?? '(none)'}
+
+ADVICE TEXT:
+${input.advice}`;
 
   try {
     const result = await aiStreamRound({
@@ -72,7 +112,7 @@ ${input.advice.substring(0, 2000)}`;
     return { approved: false, reason };
   } catch (error) {
     logger.error({ err: error }, '[ADVICE-VALIDATOR] Validation pass failed');
-    // Agent used tools → data is probably real, approve by default on validator failure
-    return { approved: true };
+    // Missing validation must not authorize model-written financial advice.
+    return { approved: false, reason: 'Advice validator unavailable' };
   }
 }

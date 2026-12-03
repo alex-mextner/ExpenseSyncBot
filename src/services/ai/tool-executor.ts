@@ -31,6 +31,7 @@ import { executeBatchItems, isBatchInput } from './batch';
 import { executeGetBudgets } from './tool-executor/budgets-report';
 import { executeGetExpenses } from './tool-executor/expenses-report';
 import { executeGetTechnicalAnalysis } from './tool-executor/technical-analysis';
+import { SYNCING_READ_TOOL_NAMES } from './tools';
 import type { AgentContext, ToolResult } from './types';
 
 const logger = createLogger('tool-executor');
@@ -74,15 +75,16 @@ const BUDGET_SYNC_TOOLS = ['get_budgets', 'set_budget', 'delete_budget'];
 
 // The sync modules are imported lazily so the bot command layer stays out of this module's
 // static import graph.
-async function syncBeforeTool(name: string, groupId: number): Promise<void> {
+async function syncBeforeTool(name: string, groupId: number): Promise<boolean | undefined> {
   if (EXPENSE_SYNC_TOOLS.includes(name)) {
     const { ensureFreshExpenses } = await import('../../bot/commands/sync');
-    await ensureFreshExpenses(groupId);
+    return ensureFreshExpenses(groupId);
   }
   if (BUDGET_SYNC_TOOLS.includes(name)) {
     const { ensureFreshBudgets } = await import('../../bot/services/budget-sync');
-    await ensureFreshBudgets(groupId);
+    return ensureFreshBudgets(groupId);
   }
+  return false;
 }
 
 /**
@@ -94,13 +96,16 @@ export async function executeTool(
   ctx: AgentContext,
 ): Promise<ToolResult> {
   try {
-    await syncBeforeTool(name, ctx.groupId);
+    const dataChanged = await syncBeforeTool(name, ctx.groupId);
 
     // hasOwn: a tool named "constructor" or "toString" must stay unknown, not hit Object.prototype.
     if (!Object.hasOwn(TOOL_HANDLERS, name)) {
       return { success: false, error: `Unknown tool: ${name}` };
     }
-    return await (TOOL_HANDLERS[name] as ToolHandler)({ input, ctx });
+    const result = await (TOOL_HANDLERS[name] as ToolHandler)({ input, ctx });
+    return SYNCING_READ_TOOL_NAMES[name] && typeof dataChanged === 'boolean'
+      ? { ...result, dataChanged }
+      : result;
   } catch (error) {
     logger.error({ err: error }, `[TOOL] Error executing ${name}`);
     return {
