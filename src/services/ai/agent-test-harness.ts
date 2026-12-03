@@ -8,7 +8,7 @@
 import { mock } from 'bun:test';
 import { createMockLogger } from '../../test-utils/mocks/logger';
 import type { Role } from './model-presets';
-import type { ChainName, StreamRoundResult } from './streaming';
+import { type ChainName, type StreamRoundResult, stripThinkingTags } from './streaming';
 import type { AgentContext } from './types';
 
 export const logMock = createMockLogger();
@@ -34,6 +34,7 @@ export const mockNextProvider =
   mock<(chain: ChainName, exclude: readonly string[], role?: Role) => string | null>();
 
 mock.module('./streaming', () => ({
+  stripThinkingTags,
   aiStreamRound: mockAiStreamRound,
   isRetryableError: mockIsRetryableError,
   getBackoffDelay: mockGetBackoffDelay,

@@ -294,6 +294,28 @@ describe('AdviceLogRepository', () => {
   });
 
   describe('hasTopicThisMonth', () => {
+    it('includes production SQLite timestamps from the first day with ISO month bounds', () => {
+      const entry = repo.create({
+        group_id: groupId,
+        tier: 'alert',
+        trigger_type: 'budget_threshold',
+        topic: 'budget_threshold:Food:100',
+        advice_text: 'Synthetic delivered source fact',
+      });
+      expect(entry.created_at).toMatch(/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/);
+      db.run('UPDATE advice_log SET created_at = ? WHERE id = ?', [
+        '2026-03-01 08:00:00',
+        entry.id,
+      ]);
+      expect(
+        repo.hasTopicThisMonth(groupId, 'budget_threshold:Food:100', '2026-03-01T00:00:00'),
+      ).toBe(true);
+      expect(repo.hasTopicThisMonth(groupId, 'budget_threshold:Food:100', '2026-03-01')).toBe(true);
+      expect(
+        repo.hasTopicThisMonth(groupId, 'budget_threshold:Food:100', '2026-04-01T00:00:00'),
+      ).toBe(false);
+    });
+
     it('returns true when topic was created this month', () => {
       repo.create({
         group_id: groupId,
@@ -336,5 +358,105 @@ describe('AdviceLogRepository', () => {
       const result = repo.hasTopicThisMonth(groupId, 'budget_transport', monthStartStr);
       expect(result).toBe(false);
     });
+  });
+
+  it('attempted, suppressed and deferred entries neither consume the daily quota nor crowd delivered topics', () => {
+    for (const topic of [
+      'weekly_check:synthetic',
+      'suppressed:anomaly:Food:hash',
+      'deferred:anomaly:Food:hash',
+      'attempted:alert:synthetic',
+    ]) {
+      const entry = repo.create({
+        group_id: groupId,
+        tier: 'quick',
+        trigger_type: 'weekly_check',
+        topic,
+        advice_text: 'synthetic outcome',
+      });
+      const timestamp = topic.startsWith('weekly')
+        ? '2026-03-23T10:00:00Z'
+        : '2026-03-23T11:00:00Z';
+      db.run('UPDATE advice_log SET created_at = ? WHERE id = ?', [timestamp, entry.id]);
+    }
+    expect(repo.countToday(groupId, '2026-03-23')).toBe(1);
+    expect(repo.getRecentTopics(groupId, 1)).toEqual(['weekly_check:synthetic']);
+    expect(repo.getRecent(groupId)).toHaveLength(4);
+  });
+
+  it('hasTopicSince gives deferred outcomes a bounded retry window', () => {
+    const entry = repo.create({
+      group_id: groupId,
+      tier: 'alert',
+      trigger_type: 'anomaly',
+      topic: 'deferred:synthetic',
+      advice_text: 'provider unavailable',
+    });
+    db.run('UPDATE advice_log SET created_at = ? WHERE id = ?', ['2026-03-23T10:00:00Z', entry.id]);
+    expect(repo.hasTopicSince(groupId, 'deferred:synthetic', '2026-03-23T09:59:00Z')).toBe(true);
+    expect(repo.hasTopicSince(groupId, 'deferred:synthetic', '2026-03-23T10:01:00Z')).toBe(false);
+    expect(repo.hasTopicSince(groupId, 'different', '2026-03-23T09:59:00Z')).toBe(false);
+    expect(repo.hasTopicSince(groupId + 1, 'deferred:synthetic', '2026-03-23T09:59:00Z')).toBe(
+      false,
+    );
+  });
+});
+
+describe('provider failure backoff lookup', () => {
+  it('finds a same-tier provider failure despite later unrelated attempts and suppressions', () => {
+    const failure = repo.create({
+      group_id: groupId,
+      tier: 'alert',
+      trigger_type: 'anomaly',
+      topic: 'deferred:attempted:alert:synthetic-a',
+      trigger_data: JSON.stringify({ status: 'deferred', reason: 'provider_unavailable' }),
+      advice_text: 'synthetic deferred outcome',
+    });
+    db.run('UPDATE advice_log SET created_at = ? WHERE id = ?', [
+      '2026-03-23 10:00:00',
+      failure.id,
+    ]);
+    for (const topic of ['attempted:alert:synthetic-b', 'suppressed:anomaly:synthetic-b']) {
+      const later = repo.create({
+        group_id: groupId,
+        tier: 'alert',
+        trigger_type: 'anomaly',
+        topic,
+        trigger_data: JSON.stringify({ status: 'suppressed', reason: 'unverified' }),
+        advice_text: 'synthetic later outcome',
+      });
+      db.run('UPDATE advice_log SET created_at = ? WHERE id = ?', [
+        '2026-03-23 10:04:00',
+        later.id,
+      ]);
+    }
+
+    expect(repo.hasProviderFailureSince(groupId, 'alert', '2026-03-23T09:59:00Z')).toBe(true);
+    expect(repo.hasProviderFailureSince(groupId, 'alert', '2026-03-23T10:00:00Z')).toBe(true);
+    expect(repo.hasProviderFailureSince(groupId, 'alert', '2026-03-23T10:01:00Z')).toBe(false);
+    expect(repo.hasProviderFailureSince(groupId, 'quick', '2026-03-23T09:59:00Z')).toBe(false);
+    expect(repo.hasProviderFailureSince(groupId + 1, 'alert', '2026-03-23T09:59:00Z')).toBe(false);
+    expect(repo.countToday(groupId, '2026-03-23')).toBe(0);
+    expect(repo.getRecentTopics(groupId)).toEqual([]);
+  });
+
+  it.each([
+    ['deferred:synthetic', JSON.stringify({ status: 'deferred', reason: 'unverified' })],
+    ['deferred:synthetic', JSON.stringify({ status: 'suppressed', reason: 'disabled' })],
+    ['deferred:synthetic', '{invalid legacy json'],
+    ['deferred:synthetic', null],
+    ['anomaly:synthetic', JSON.stringify({ reason: 'provider_unavailable' })],
+  ] as const)('ignores non-provider or malformed outcomes at %s with %s', (topic, triggerData) => {
+    const entry = repo.create({
+      group_id: groupId,
+      tier: 'alert',
+      trigger_type: 'anomaly',
+      topic,
+      ...(triggerData === null ? {} : { trigger_data: triggerData }),
+      advice_text: 'synthetic non-provider outcome',
+    });
+    db.run('UPDATE advice_log SET created_at = ? WHERE id = ?', ['2026-03-23 10:00:00', entry.id]);
+
+    expect(repo.hasProviderFailureSince(groupId, 'alert', '2026-03-23T09:59:00Z')).toBe(false);
   });
 });
