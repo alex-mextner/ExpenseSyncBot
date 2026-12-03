@@ -1,0 +1,1330 @@
+/** Current-run financial evidence distinguishes complete source quotes from ambiguous rewrites. */
+import Big from 'big.js';
+import { SUPPORTED_CURRENCIES } from '../../config/constants';
+import { neutralizeHtml, sanitizeHtmlForTelegram, stripAllHtml } from '../../utils/html';
+import { canonicalJson, parseToolInput, toolResultContent } from './agent-helpers';
+import {
+  clarificationReply,
+  clarifiedCurrency,
+  financialClarification,
+  isBudgetSyntaxExample,
+  isCurrentDateReply,
+  FINANCIAL_NUMBER_PATTERN as NUMBER,
+  requestsBudgetDisable,
+} from './financial-conversation';
+import { normalizeUserNumberText, userScaleOperands } from './financial-user-numbers';
+import { operationItemInput, operationItems } from './tool-operation-input';
+import { READ_ONLY_TOOL_NAMES, SYNCING_READ_TOOL_NAMES } from './tools';
+import type { ToolResult } from './types';
+
+export interface FinancialToolEvidence {
+  name: string;
+  input: string;
+  output: string;
+  success: boolean;
+  /** Monetary fields copied by the executor adapter from structured bank debit records. */
+  amounts?: readonly { value: string; currency: string }[];
+}
+
+type ClaimRole =
+  | 'record'
+  | 'spent'
+  | 'limit'
+  | 'remaining'
+  | 'total'
+  | 'percentage'
+  | 'burn'
+  | 'projected'
+  | 'runway'
+  | 'calculated'
+  | 'copy'
+  | 'source_amount';
+interface NumberClaim {
+  value: string;
+  unit: string;
+  start: number;
+  end: number;
+}
+interface Fact extends NumberClaim {
+  source: string;
+  role: ClaimRole;
+  categories: string[];
+  periods: string[];
+}
+export interface FinancialEvidenceVerdict {
+  approved: boolean;
+  financial: boolean;
+  ambiguous: boolean;
+  reason: string;
+}
+
+const UNIT = `(?:${SUPPORTED_CURRENCIES.join('|')}|EUR|USD|RSD|€|\\$|₽|%|days?|дней|дня|день|суток|d)`;
+const CURRENCY_NAMES = `(?:${SUPPORTED_CURRENCIES.join('|')}|€|\\$|₽)`;
+const SYMBOL_UNITS: Readonly<Record<string, string>> = { '€': 'EUR', $: 'USD', '₽': 'RUB' };
+const FINANCIAL_TOOLS = new Set([
+  'calculate',
+  'get_expenses',
+  'get_budgets',
+  'get_bank_balances',
+  'get_bank_transactions',
+  'get_technical_analysis',
+  'get_recurring_patterns',
+  'add_expense',
+  'set_budget',
+  'delete_expense',
+  'delete_budget',
+  ...Object.keys(READ_ONLY_TOOL_NAMES),
+  'sync_from_sheets',
+  'sync_budgets',
+  'set_custom_prompt',
+  'update_group_setting',
+  'manage_category',
+  'manage_recurring_pattern',
+  'render_table',
+]);
+const DERIVED_WORDS =
+  /остал|остат|потрачен|итог|всего|лимит|бюджет|процент|прогноз|хватит|запас|разниц|меньше|больше|remaining|total|spent|limit|projected|runway|forecast|percent|difference/iu;
+const CAUSE_WORDS =
+  /из-за|потому|обусловлен|поэтому|вследствие|because|due to|owing to|therefore/iu;
+const FORECAST_WORDS = /хватит|прогноз|исчерпа|runway|forecast|projected/iu;
+const NUMBER_WORDS =
+  /(?<!\p{L})(?:один|одна|одно|одну|одного|одной|одному|одним|одном|два|две|двух|двум|двумя|три|тр[её]х|тр[её]м|тремя|четыр(?:е|[её]х|[её]м|ьмя)|(?:пят|шест|девят|десят)(?:ь|и|ью|еро|ерых)|сем(?:ь|и|ью|еро|ерых)|восемь|восьми|восемью|восьмью|(?:один|две|три|четыр|пят|шест|сем|восем|девят)надцат(?:ь|и|ью)|двадцат(?:ь|и|ью)|тридцат(?:ь|и|ью)|сорок|сорока|ноль|нуль|сто|ста|сот(?:ня|ни|ню|ен|нями)|двести|двухсот|тр[её]хсот|триста|четыреста|четыр[её]хсот|пятьсот|пятисот|шестьсот|шестисот|семьсот|семисот|восемьсот|восьмисот|девятьсот|девятисот|тысяч(?:а|и|у|е|ей|ам|ами|ах)?|миллион(?:а|ов|у|ом|е|ы|ам|ами|ах)?|половин(?:а|ы|у|е|ой)|полтора|полторы|полутора|вдвое|втрое|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|thirteen|fourteen|fifteen|sixteen|seventeen|eighteen|nineteen|twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety|zero|hundred|thousand|million|half|double)(?!\p{L})/iu;
+const UNKNOWN =
+  /неизвест|нет данных|не удалось|не получилось|не подтвержден|не подтверждён|недостаточно данных|unknown|unavailable|cannot verify|not enough data/iu;
+const MONTHS = [
+  /(?<!\p{L})(?:январ(?:ь|я|е|ю|[её]м)|january)(?!\p{L})/iu,
+  /(?<!\p{L})(?:феврал(?:ь|я|е|ю|[её]м)|february)(?!\p{L})/iu,
+  /(?<!\p{L})(?:март(?:а|у|е|ом)?|march)(?!\p{L})/iu,
+  /(?<!\p{L})(?:апрел(?:ь|я|е|ю|ем)|april)(?!\p{L})/iu,
+  /(?<!\p{L})(?:ма[йяею]|may)(?!\p{L})/iu,
+  /(?<!\p{L})(?:июн(?:ь|я|е|ю|ем)|june)(?!\p{L})/iu,
+  /(?<!\p{L})(?:июл(?:ь|я|е|ю|ем)|july)(?!\p{L})/iu,
+  /(?<!\p{L})(?:август(?:а|у|е|ом)?|august)(?!\p{L})/iu,
+  /(?<!\p{L})(?:сентябр(?:ь|я|е|ю|[её]м)|september)(?!\p{L})/iu,
+  /(?<!\p{L})(?:октябр(?:ь|я|е|ю|[её]м)|october)(?!\p{L})/iu,
+  /(?<!\p{L})(?:ноябр(?:ь|я|е|ю|[её]м)|november)(?!\p{L})/iu,
+  /(?<!\p{L})(?:декабр(?:ь|я|е|ю|[её]м)|december)(?!\p{L})/iu,
+];
+
+function plain(text: string): string {
+  return stripAllHtml(sanitizeHtmlForTelegram(text))
+    .normalize('NFKC')
+    .replace(/\p{Cf}/gu, '')
+    .replace(/[−‐‑‒–—﹣]/gu, '-')
+    .replace(/&nbsp;/g, ' ')
+    .replace(/[\u00a0\u202f]/g, ' ');
+}
+function unitName(unit: string): string {
+  if (/^(?:d|days?|дней|дня|день|суток)$/iu.test(unit)) return 'days';
+  return SYMBOL_UNITS[unit] ?? unit.toUpperCase();
+}
+function numberValue(value: string): string {
+  return new Big(value.replace(/\s/g, '').replace(',', '.').replace(/^\+/, '')).toString();
+}
+function claims(text: string): NumberClaim[] {
+  const results: NumberClaim[] = [];
+  const suffix = new RegExp(
+    `(?<![\\p{L}\\p{N}_+.,-])(${NUMBER})\\s*(${UNIT})(?![A-Za-zА-Яа-я])`,
+    'giu',
+  );
+  for (const match of text.matchAll(suffix)) {
+    results.push({
+      value: numberValue(match[1] ?? '0'),
+      unit: unitName(match[2] ?? ''),
+      start: match.index,
+      end: match.index + match[0].length,
+    });
+  }
+  for (const match of text.matchAll(new RegExp(`([€$₽])\\s*(${NUMBER})`, 'gu'))) {
+    if (
+      results.some(
+        (claim) => claim.start >= match.index && claim.start < match.index + match[0].length,
+      )
+    )
+      continue;
+    results.push({
+      value: numberValue(match[2] ?? '0'),
+      unit: unitName(match[1] ?? ''),
+      start: match.index,
+      end: match.index + match[0].length,
+    });
+  }
+  return results.sort((a, b) => a.start - b.start);
+}
+function roleAt(text: string, claim: NumberClaim): ClaimRole {
+  if (claim.unit === '%') return 'percentage';
+  if (claim.unit === 'days') return 'runway';
+  const prefix = text.slice(0, claim.start).toLowerCase();
+  if (/потрач|spent/iu.test(prefix) && /(?:из|out of)\s*$/iu.test(prefix)) return 'limit';
+  const labels: [RegExp, ClaimRole][] = [
+    [/запис\S*|сохран\S*|expense added|recorded/giu, 'record'],
+    [/остал\S*|остат\S*|remaining|balance left/giu, 'remaining'],
+    [/потрач\S*|spent/giu, 'spent'],
+    [/лимит\S*|limit/giu, 'limit'],
+    [/итог\S*|всего|total|сумма/giu, 'total'],
+    [/прогноз\S*|projected|forecast/giu, 'projected'],
+    [/burn|в день|per day/giu, 'burn'],
+    [/разниц\S*|меньше|больше|difference|[=]/giu, 'calculated'],
+  ];
+  let result: ClaimRole = 'copy';
+  let latest = -1;
+  for (const [pattern, role] of labels) {
+    for (const match of prefix.matchAll(pattern)) {
+      if (match.index > latest) {
+        latest = match.index;
+        result = role;
+      }
+    }
+  }
+  return result;
+}
+function categoriesFor(evidence: FinancialToolEvidence): string[] {
+  const category = parseToolInput(evidence.input)?.['category'];
+  return typeof category === 'string'
+    ? [category]
+    : Array.isArray(category)
+      ? category.filter((value): value is string => typeof value === 'string')
+      : [];
+}
+function periodsFor(evidence: FinancialToolEvidence): string[] {
+  return [
+    ...new Set(
+      [
+        ...plain(`${evidence.input}\n${evidence.output}`).matchAll(
+          /\b(\d{4}-\d{2})(?:-\d{2})?\b/gu,
+        ),
+      ].map((match) => match[1] ?? ''),
+    ),
+  ];
+}
+function isDirectQuote(source: FinancialToolEvidence, text: string): boolean {
+  return (
+    plain(source.output).trim() === text.trim() &&
+    (source.name === 'calculate' ||
+      (categoriesFor(source).every((category) =>
+        text.toLowerCase().includes(category.toLowerCase()),
+      ) &&
+        periodsFor(source).every((period) => text.includes(period))))
+  );
+}
+function factsFor(evidence: FinancialToolEvidence): Fact[] {
+  if (!evidence.success || !FINANCIAL_TOOLS.has(evidence.name)) return [];
+  const output = plain(evidence.output);
+  const categories = categoriesFor(evidence);
+  const periods = periodsFor(evidence);
+  if (evidence.name === 'calculate') {
+    const values = claims(output);
+    if (values.length > 0)
+      return values.map((value) => ({
+        ...value,
+        source: evidence.name,
+        role: 'calculated',
+        categories,
+        periods,
+      }));
+    if (new RegExp(`^${NUMBER}$`, 'u').test(output.trim())) {
+      const target = parseToolInput(evidence.input)?.['target_currency'];
+      return [
+        {
+          value: numberValue(output.trim()),
+          unit: typeof target === 'string' ? target.toUpperCase() : '',
+          start: 0,
+          end: output.length,
+          role: 'calculated',
+          source: evidence.name,
+          categories,
+          periods,
+        },
+      ];
+    }
+    return [];
+  }
+  if (evidence.amounts?.length) {
+    return evidence.amounts.map((amount) => ({
+      value: amount.value,
+      unit: amount.currency,
+      start: 0,
+      end: 0,
+      role: 'source_amount',
+      source: evidence.name,
+      categories,
+      periods,
+    }));
+  }
+  return output.split('\n').flatMap((line): Fact[] => {
+    const record = /^\[id:|^Expense added:/u.test(line);
+    const budgetProgress = evidence.name === 'get_budgets' && /\([^)]*%\)/u.test(line);
+    const expenseRecord = evidence.name === 'get_expenses' && /^\[id:/u.test(line);
+    const categorySummary = evidence.name === 'get_expenses' && /\(\d+ ops\)/u.test(line);
+    const rowCategory =
+      budgetProgress || categorySummary
+        ? line.split(':')[0]?.trim()
+        : expenseRecord
+          ? line.split('|')[1]?.trim()
+          : undefined;
+    const recordPeriod = expenseRecord ? line.match(/\b(\d{4}-\d{2})-\d{2}\b/u)?.[1] : undefined;
+    return claims(line).map((value, index) => ({
+      ...value,
+      source: evidence.name,
+      role: record
+        ? 'record'
+        : (budgetProgress || categorySummary) && index === 0
+          ? 'spent'
+          : budgetProgress && index === 1
+            ? 'limit'
+            : roleAt(line, value),
+      categories: rowCategory ? [rowCategory] : categories,
+      periods: recordPeriod ? [recordPeriod] : periods,
+    }));
+  });
+}
+function scopeMatches(fact: Fact, sentence: string, allCategories: readonly string[]): boolean {
+  if (fact.categories.length > 0) {
+    if (/по всем|общ\S*|all categories|overall|grand total/iu.test(sentence)) return false;
+    const named = allCategories.filter((category) =>
+      sentence.toLowerCase().includes(category.toLowerCase()),
+    );
+    if (named.length > 0 && !named.some((category) => fact.categories.includes(category)))
+      return false;
+  }
+  if (fact.periods.length > 0) {
+    const periods = [...sentence.matchAll(/\b(\d{4}-\d{2})(?:-\d{2})?\b/gu)].map(
+      (match) => match[1],
+    );
+    if (periods.some((period) => !fact.periods.includes(period ?? ''))) return false;
+    const months = MONTHS.flatMap((pattern, index) =>
+      pattern.test(sentence) ? [String(index + 1).padStart(2, '0')] : [],
+    );
+    if (months.some((month) => !fact.periods.some((period) => period.endsWith(`-${month}`))))
+      return false;
+  }
+  return true;
+}
+function identifiers(text: string): string[] {
+  return [
+    ...[...text.matchAll(/\b\d{4}-\d{2}-\d{2}\b/gu)].map((match) => match[0]),
+    ...[...text.matchAll(/(?:\bID\s*:?\s*|#)(\d+)/giu)].map((match) => `ID:${match[1]}`),
+  ];
+}
+
+/** Only explicit source numbers, excluding record identifiers and dates. */
+function providedNumbers(text: string): NumberClaim[] {
+  const cleaned = text
+    .replace(/\b\d{4}-\d{2}(?:-\d{2})?\b/gu, '')
+    .replace(/(?:\bID\s*:?\s*|#)\d+/giu, '');
+  const values = claims(cleaned);
+  let rest = cleaned;
+  for (const value of [...values].reverse())
+    rest = rest.slice(0, value.start) + ' '.repeat(value.end - value.start) + rest.slice(value.end);
+  for (const match of rest.matchAll(
+    new RegExp(`(?<![\\p{L}\\p{N}_+.,-])${NUMBER}(?![\\p{L}\\p{N}_])`, 'gu'),
+  )) {
+    values.push({
+      value: numberValue(match[0]),
+      unit: '',
+      start: match.index,
+      end: match.index + match[0].length,
+    });
+  }
+  return values;
+}
+
+/** Only a currency-choice question may echo an unconfirmed user amount. */
+export function isCurrencyClarification(response: string, userMessage: string): boolean {
+  const text = plain(response).trim();
+  if (financialClarification(text) !== 'currency') return false;
+  const supplied = providedNumbers(plain(userMessage));
+  return providedNumbers(text).every((value) =>
+    supplied.some((given) => given.value === value.value),
+  );
+}
+
+/** A clarification continues the immediately preceding user request, never an assistant's numbers. */
+export function monetaryRequestText(
+  current: string,
+  history: readonly { role: string; content: string }[],
+): string {
+  const requests = [current];
+  let reply = plain(current);
+  for (let index = history.length - 1; index >= 1; index -= 2) {
+    const question = history[index];
+    const previous = history[index - 1];
+    if (question?.role !== 'assistant' || previous?.role !== 'user') break;
+    const kind = financialClarification(plain(question.content));
+    if (!kind) break;
+    const canonical = clarificationReply(reply, kind);
+    if (canonical === null) break;
+    if (requests.length === 1) requests[0] = canonical;
+    // A newly supplied amount needs no older amount as its authority.
+    if (kind === 'amount') break;
+    requests.unshift(previous.content);
+    reply = plain(previous.content);
+  }
+  return requests.join('\n');
+}
+
+function assertedWrite(text: string, userMessage: string): string | null {
+  if (/^(?:готово|done)[!. ]*$/iu.test(text.trim())) return 'write';
+  const positive = text.replace(
+    /(?<!\p{L})(?:не\s+(?:запис|сохран|добав)\p{L}*|not\s+(?:recorded|saved|added))/giu,
+    '',
+  );
+  if (
+    !/запис(?:ал(?:а|и)?|ан(?:а|о|ы)?)|сохран(?:ил(?:а|и)?|[её]н(?:а|о|ы)?)|добав(?:ил(?:а|и)?|лен(?:а|о|ы)?)|\b(?:recorded|saved|added)\b/iu.test(
+      positive,
+    )
+  )
+    return null;
+  if (/расход|трат|expense/iu.test(positive)) return 'add_expense';
+  if (/бюджет|лимит|budget/iu.test(positive)) return 'set_budget';
+  if (/бюджет|лимит|budget/iu.test(userMessage)) return 'set_budget';
+  return /запиши|записать|добавь|расход|save|record|expense/iu.test(userMessage) ? 'write' : null;
+}
+
+/** Finite nonfinancial paths; free prose in a financial/action context needs source rendering. */
+function safeConversation(
+  text: string,
+  userMessage: string,
+  evidence: readonly FinancialToolEvidence[],
+): boolean {
+  if (/\p{N}/u.test(text) || claims(text).length > 0) return false;
+  if (!text.trim()) return true;
+  const normalized = text.trim().replace(/^[^\p{L}]+/u, '');
+  if (
+    /^(?:спасибо|пожалуйста|всего доброго|до свидания|пока|thanks|thank you)[!., ]*$/iu.test(
+      normalized,
+    )
+  )
+    return true;
+  if (/^(?:готово|хорошо|ок|okay|ok|done)[!. ]*$/iu.test(normalized)) {
+    const requestsWrite =
+      /запиши|добавь|удали|измени|установи|сохрани|\b(?:save|record|delete|remove|set)\b/iu.test(
+        userMessage,
+      );
+    return (
+      !requestsWrite ||
+      evidence.some((source) => source.success && READ_ONLY_TOOL_NAMES[source.name] !== true)
+    );
+  }
+  if (
+    /^(?:(?:расход|бюджет|операция)\s+)?не\s+(?:сохран[её]н[ао]?|записан[ао]?|удал[её]н[ао]?|выполнен[ао]?)[!. ]*$/iu.test(
+      normalized,
+    ) ||
+    /^(?:(?:остаток|результат|исход операции|сумма|remaining|result)\s+)?(?:неизвест(?:ен|на|но)?|не подтвержд[её]н[ао]?|недоступ(?:ен|на|но)|unknown|unavailable)[!. ]*$/iu.test(
+      normalized,
+    ) ||
+    /^(?:нет данных|недостаточно данных|не удалось подтвердить расч[её]ты|cannot verify|not enough data)[!. ]*$/iu.test(
+      normalized,
+    )
+  )
+    return true;
+  const asksForHelp = /пример|помощ|как\s|умеешь|example|how\s|help/iu.test(userMessage);
+  return (
+    asksForHelp &&
+    !CAUSE_WORDS.test(text) &&
+    !NUMBER_WORDS.test(text) &&
+    !assertedWrite(text, userMessage) &&
+    text
+      .split(/(?<=[.!?])\s+|\n+/u)
+      .every((sentence) =>
+        /^(?:открой|выбери|напиши|используй|затем\s+подтверди|пример(?:\s+сообщения)?|например|я\s+умею|если\s+нужно|open|choose|use|example)/iu.test(
+          sentence.trim(),
+        ),
+      )
+  );
+}
+
+function withoutSourceMetadata(text: string, sources: readonly FinancialToolEvidence[]): string {
+  const years = new Set(sources.flatMap(periodsFor).map((period) => period.slice(0, 4)));
+  const counts = new Set(
+    sources.flatMap((source) =>
+      [
+        ...source.output.matchAll(
+          /(?:Count:\s*|all\s+|\()(?<count>\d+)(?:\s+(?:expenses?|ops))?/giu,
+        ),
+      ].map((match) => match.groups?.['count']),
+    ),
+  );
+  return text
+    .replace(/\b(?:19|20)\d{2}\b/gu, (year) => (years.has(year) ? '' : year))
+    .replace(
+      /(\d+)\s*(?:расход(?:а|ов)?|операци(?:я|и|й)|expenses?|ops)(?!\p{L})/giu,
+      (whole, count: string) => (counts.has(count) ? '' : whole),
+    );
+}
+
+/** Equal numbers cannot establish equal meaning: only a complete direct quote is unambiguous. */
+export function checkFinancialResponse(
+  response: string,
+  evidence: readonly FinancialToolEvidence[],
+  userMessage = '',
+): FinancialEvidenceVerdict {
+  let text = plain(response).replace(/^\s*\d+[.)]\s+/gmu, '');
+  // A requested, quoted input template describes syntax, not the user's actual finances.
+  if (
+    /пример|как запис|how to|example/iu.test(userMessage) &&
+    /пример|напиши|example/iu.test(text)
+  ) {
+    const templates = [...text.matchAll(/«[^»]*»|“[^”]*”|"[^"\n]*"/gu)];
+    const outside = text.replace(/«[^»]*»|“[^”]*”|"[^"\n]*"/gu, '');
+    if (
+      templates.length > 0 &&
+      templates.every(
+        ([template]) => !DERIVED_WORDS.test(template) && !/[+*/=×÷]/u.test(template),
+      ) &&
+      !DERIVED_WORDS.test(outside) &&
+      !claims(outside).length &&
+      !/\p{N}/u.test(outside)
+    )
+      text = outside;
+  }
+  const clarification = financialClarification(text);
+  if (
+    (clarification &&
+      (clarification !== 'currency' || isCurrencyClarification(text, userMessage))) ||
+    isBudgetSyntaxExample(text, userMessage) ||
+    isCurrentDateReply(text, userMessage)
+  ) {
+    return { approved: true, financial: false, ambiguous: false, reason: '' };
+  }
+  const sources = evidence.filter((item) => item.success && FINANCIAL_TOOLS.has(item.name));
+  const facts = sources.flatMap(factsFor);
+  const writeClaim = assertedWrite(text, userMessage);
+  const conversational = safeConversation(text, userMessage, evidence);
+  const financialContext =
+    /запиши|добавь|удали|измени|сохрани|\b(?:save|record|delete|remove)\b/iu.test(userMessage) ||
+    sources.some((source) => !['get_categories', 'get_group_settings'].includes(source.name)) ||
+    /бюджет|расход|остат|сумм|курс|денег|деньг|EUR|RSD|USD|budget|expense|balance/iu.test(
+      userMessage,
+    );
+  const financial =
+    (financialContext && !conversational) ||
+    writeClaim !== null ||
+    /\p{N}/u.test(text) ||
+    claims(text).length > 0 ||
+    (NUMBER_WORDS.test(text) &&
+      (DERIVED_WORDS.test(text) ||
+        /трат|расход|динар|рубл|евро|доллар|подорож|подешев|раза|RSD|EUR|USD|spent|cost/iu.test(
+          text,
+        ))) ||
+    (FORECAST_WORDS.test(text) && !UNKNOWN.test(text) && !conversational) ||
+    /\d\s*[+*/=−-]\s*\d/u.test(text) ||
+    (CAUSE_WORDS.test(text) &&
+      (financialContext || /EUR|RSD|USD|расход|бюджет|курс|округл/iu.test(text)));
+  const reject = (reason: string): FinancialEvidenceVerdict => ({
+    approved: false,
+    financial,
+    ambiguous: true,
+    reason,
+  });
+  if (!financial) return { approved: true, financial: false, ambiguous: false, reason: '' };
+  const sourceIdentifiers = new Set(sources.flatMap((source) => identifiers(plain(source.output))));
+  if (identifiers(text).some((identifier) => !sourceIdentifiers.has(identifier))) {
+    return reject('An identifier or record date is not present in successful current-run results.');
+  }
+  // A finite completion claim is an operation acknowledgment even without monetary digits.
+  if (
+    /^(?:готово|done)[!. ]*$/iu.test(text.trim()) &&
+    !sources.some((source) => READ_ONLY_TOOL_NAMES[source.name] !== true)
+  ) {
+    return reject('A completion acknowledgment has no successful current-run operation.');
+  }
+  // A complete literal result keeps its scope, units and qualifiers without model arithmetic.
+  if (sources.some((source) => isDirectQuote(source, text))) {
+    return { approved: true, financial, ambiguous: false, reason: '' };
+  }
+  if (financialContext && !conversational && !/\p{N}/u.test(text) && claims(text).length === 0) {
+    return reject('Free financial or action prose needs an authoritative source rendering.');
+  }
+  if (
+    writeClaim &&
+    !sources.some((source) =>
+      writeClaim === 'write'
+        ? READ_ONLY_TOOL_NAMES[source.name] !== true
+        : source.name === writeClaim,
+    )
+  ) {
+    return reject('A completed operation is claimed without a successful current-run write.');
+  }
+  const sourcePeriods = new Set(sources.flatMap(periodsFor));
+  const claimedPeriods = [...text.matchAll(/\b(\d{4}-\d{2})(?:-\d{2})?\b/gu)];
+  if (claimedPeriods.some((match) => !sourcePeriods.has(match[1] ?? ''))) {
+    return reject('The stated period is not present in the current-run source.');
+  }
+  let ambiguous = false;
+  const allCategories = [...new Set(facts.flatMap((fact) => fact.categories))];
+  const partialData = sources.some(
+    (item) =>
+      item.name === 'get_expenses' &&
+      /More pages|page\s+\d+\s+of\s+(?:[2-9]\b|\d{2,})/iu.test(item.output),
+  );
+  for (const sentence of text.split(/(?<=[.!?])\s+|\n+/u)) {
+    if (!sentence.trim()) continue;
+    const sentenceClaims = claims(sentence);
+    // A direct quote keeps its complete context. Unquoted financial rewrites remain ambiguous.
+    const direct = sources.some((source) => isDirectQuote(source, sentence));
+    if (CAUSE_WORDS.test(sentence) && !direct)
+      return reject('A financial causal explanation is not established by calculation results.');
+    if (NUMBER_WORDS.test(sentence) && !direct) {
+      return reject(
+        'A numerical claim written in words must be quoted from an authoritative result.',
+      );
+    }
+    if (
+      FORECAST_WORDS.test(sentence) &&
+      sentenceClaims.length === 0 &&
+      !UNKNOWN.test(sentence) &&
+      !direct
+    ) {
+      return reject('A forecast has no authoritative numerical result.');
+    }
+    for (const claim of sentenceClaims) {
+      const role = roleAt(sentence, claim);
+      const matching = facts.filter(
+        (fact) =>
+          claim.value === fact.value &&
+          claim.unit === fact.unit &&
+          scopeMatches(fact, sentence, allCategories),
+      );
+      const supported = matching.some((fact) =>
+        role === 'record'
+          ? fact.role === 'record' && fact.source === 'add_expense'
+          : role === 'copy'
+            ? true
+            : fact.role === role ||
+              (role === 'spent' && fact.role === 'total' && fact.source === 'get_expenses') ||
+              (fact.role === 'calculated' && !(partialData && role === 'total')),
+      );
+      if (!supported)
+        return reject(
+          'A value, currency, calculation role or total scope lacks successful current-run evidence.',
+        );
+      if (!direct) ambiguous = true;
+    }
+    let withoutAmounts = sentence;
+    for (const claim of [...sentenceClaims].reverse()) {
+      withoutAmounts = withoutAmounts.slice(0, claim.start) + withoutAmounts.slice(claim.end);
+    }
+    const withoutIdentifiers = withoutAmounts
+      .replace(/\b\d{4}-\d{2}(?:-\d{2})?\b/gu, '')
+      .replace(/(?:\bID\s*:?\s*|#)\d+/giu, '');
+    const withoutMetadata = withoutSourceMetadata(withoutIdentifiers, sources);
+    if (/\p{N}/u.test(withoutMetadata)) {
+      const last = [
+        ...withoutMetadata.matchAll(
+          new RegExp(`(?<![\\p{L}\\p{N}_+.,-])${NUMBER}(?![\\p{L}\\p{N}_])`, 'gu'),
+        ),
+      ].at(-1)?.[0];
+      if (
+        !last ||
+        !facts.some(
+          (fact) =>
+            fact.role === 'calculated' && fact.value === numberValue(last) && fact.unit === '',
+        )
+      ) {
+        return reject('Unit-free arithmetic has no successful calculator result.');
+      }
+      if (!direct) ambiguous = true;
+    }
+    if (
+      sentenceClaims.length === 0 &&
+      DERIVED_WORDS.test(sentence) &&
+      !UNKNOWN.test(sentence) &&
+      !direct
+    )
+      ambiguous = true;
+  }
+  return { approved: true, financial, ambiguous, reason: '' };
+}
+
+type TableRole =
+  | ClaimRole
+  | 'category'
+  | 'amount'
+  | 'id'
+  | 'date'
+  | 'count'
+  | 'currency'
+  | 'text'
+  | 'unsupported';
+function tableRole(header: string): TableRole {
+  const label = header
+    .replace(new RegExp(`\\s*(?:\\(${CURRENCY_NAMES}\\)|${CURRENCY_NAMES})$`, 'iu'), '')
+    .trim();
+  if (/^(?:категория|category)$/iu.test(label)) return 'category';
+  if (/^(?:id|идентификатор)$/iu.test(label)) return 'id';
+  if (/^(?:дата|date)$/iu.test(label)) return 'date';
+  if (/^(?:кол-?во|количество|count|ops)$/iu.test(label)) return 'count';
+  if (/^(?:валюта|currency)$/iu.test(label)) return 'currency';
+  if (/^(?:потрачено|spent)$/iu.test(label)) return 'spent';
+  if (/^(?:лимит|limit|бюджет|budget)$/iu.test(label)) return 'limit';
+  if (/^(?:остаток|remaining)$/iu.test(label)) return 'remaining';
+  if (/^(?:прогноз|projected|forecast)$/iu.test(label)) return 'projected';
+  if (/^(?:запас|runway)$/iu.test(label)) return 'runway';
+  if (/^(?:процент|percent|%)$/iu.test(label)) return 'percentage';
+  if (/^(?:в день|burn|per day)$/iu.test(label)) return 'burn';
+  if (/^(?:результат|расч[её]т|result|calculation)$/iu.test(label)) return 'calculated';
+  if (/^(?:итого|итог|total)$/iu.test(label)) return 'total';
+  if (/^(?:сумма|amount)$/iu.test(label)) return 'amount';
+  if (/^(?:описание|комментарий|примечание|статус|description|comment|note|status)$/iu.test(label))
+    return 'text';
+  return 'unsupported';
+}
+
+/** Tables bind each numeric cell to its source row and named column, never a global set of digits. */
+export function checkFinancialTable(
+  input: Record<string, unknown>,
+  evidence: readonly FinancialToolEvidence[],
+): boolean {
+  const sources = evidence.filter((source) => source.success && FINANCIAL_TOOLS.has(source.name));
+  const context = ['title', 'caption']
+    .map((key) => plain(String(input[key] || '')))
+    .join('\n')
+    .trim();
+  const contextVerdict = checkFinancialResponse(context, sources);
+  const neutralTitle = /^(?:бюджеты|расходы|budgets|expenses)$/iu.test(context);
+  if (
+    (!contextVerdict.approved && !neutralTitle) ||
+    (contextVerdict.ambiguous && claims(context).length > 0)
+  )
+    return false;
+  const lines = plain(String(input['markdown'] || ''))
+    .split('\n')
+    .map((line) => line.trim())
+    .filter(Boolean);
+  const cells = (line: string) =>
+    line
+      .replace(/^\||\|$/gu, '')
+      .split('|')
+      .map((cell) => cell.trim());
+  if (
+    lines.length < 3 ||
+    !lines[0]?.includes('|') ||
+    !lines[1] ||
+    !cells(lines[1]).every((cell) => /^:?-{3,}:?$/u.test(cell))
+  )
+    return false;
+  const headers = cells(lines[0]);
+  const roles = headers.map(tableRole);
+  if (roles.includes('unsupported')) return false;
+  const categoryIndex = roles.indexOf('category');
+  const idIndex = roles.indexOf('id');
+  const currencyIndex = roles.indexOf('currency');
+  const allCategories = [...new Set(sources.flatMap(factsFor).flatMap((fact) => fact.categories))];
+  for (const line of lines.slice(2)) {
+    const row = cells(line);
+    if (row.length !== headers.length) return false;
+    const category = categoryIndex >= 0 ? row[categoryIndex] || '' : '';
+    const id = idIndex >= 0 ? row[idIndex] || '' : '';
+    // Every field of one displayed row must bind to one authoritative source row.
+    const supportedRow = sources.some((source) => {
+      const periods = periodsFor(source);
+      if (!id && periods.length > 1) return false;
+      return plain(source.output)
+        .split('\n')
+        .some((sourceRow) => {
+          const fields = sourceRow.split('|').map((field) => field.trim());
+          if (id) {
+            if (!sourceRow.startsWith(`[id:${id}]`) || (category && fields[1] !== category))
+              return false;
+          } else if (category && !sourceRow.startsWith(`${category}:`)) return false;
+          const rowFacts = factsFor({ ...source, output: sourceRow }).map((fact) => ({
+            ...fact,
+            periods: fact.periods.length ? fact.periods : periods,
+          }));
+          if (
+            rowFacts.some((fact) => !scopeMatches(fact, `${context}\n${category}`, allCategories))
+          )
+            return false;
+          return row.every((cell, index) => {
+            const role = roles[index];
+            if (role === 'category') return Boolean(category);
+            if (role === 'id') return /^\d+$/u.test(cell) && sourceRow.startsWith(`[id:${cell}]`);
+            if (role === 'date') return sourceRow.match(/\b\d{4}-\d{2}-\d{2}\b/u)?.[0] === cell;
+            if (role === 'text') return !cell || fields.slice(3).some((field) => field === cell);
+            if (role === 'currency')
+              return (
+                SUPPORTED_CURRENCIES.some((currency) => currency === cell.toUpperCase()) &&
+                rowFacts.some((fact) => fact.unit === cell.toUpperCase())
+              );
+            if (role === 'count') return /^\d+$/u.test(cell) && sourceRow.includes(`(${cell} ops)`);
+            let values = claims(cell);
+            if (values.length === 0 && new RegExp(`^${NUMBER}$`, 'u').test(cell)) {
+              const unit =
+                currencyIndex >= 0
+                  ? row[currencyIndex]
+                  : headers[index]?.match(new RegExp(CURRENCY_NAMES, 'iu'))?.[0];
+              if (unit) values = claims(`${cell} ${unit}`);
+            }
+            if (values.length !== 1) return false;
+            const value = values[0];
+            if (
+              !value ||
+              (currencyIndex >= 0 &&
+                value.unit !== '%' &&
+                value.unit !== 'days' &&
+                value.unit !== row[currencyIndex]?.toUpperCase())
+            )
+              return false;
+            return rowFacts.some(
+              (fact) =>
+                fact.value === value.value &&
+                fact.unit === value.unit &&
+                (role === fact.role ||
+                  (role === 'amount' &&
+                    fact.source === 'get_expenses' &&
+                    ['record', 'spent', 'total'].includes(fact.role)) ||
+                  (role === 'total' && fact.source === 'get_expenses' && fact.role === 'spent')),
+            );
+          });
+        });
+    });
+    if (!supportedRow) return false;
+  }
+  return true;
+}
+
+function compactOutput(entry: FinancialToolEvidence): string {
+  const output = plain(entry.output);
+  const categories = categoriesFor(entry);
+  const scope = categories.length > 0 ? `Категории: ${categories.join(', ')}\n` : '';
+  if (/^Expense (?:added|updated):/u.test(output) && output.length > 1800) {
+    const amount = claims(output)[0];
+    const date = output.match(/\b\d{4}-\d{2}-\d{2}\b/u)?.[0];
+    const id = output.match(/\bID\s*:\s*\d+/iu)?.[0];
+    if (amount && id) {
+      return [
+        `Расход сохранён: ${output.slice(amount.start, amount.end)}`,
+        date,
+        id,
+        'Подробное описание опущено.',
+      ]
+        .filter(Boolean)
+        .join('\n');
+    }
+  }
+  if (entry.name === 'calculate') {
+    const expression = parseToolInput(entry.input)?.['expression'];
+    return typeof expression === 'string'
+      ? `Расчёт: ${expression}\n${output}`
+      : `Результат калькулятора: ${output}`;
+  }
+  return scope + output;
+}
+
+/** Display-only side effects do not change the financial database. Unknown sync outcomes do. */
+export function invalidatesFinancialReads(name: string, result: ToolResult): boolean {
+  if (name === 'render_table' || name === 'send_feedback') return false;
+  if (READ_ONLY_TOOL_NAMES[name] === true) {
+    return SYNCING_READ_TOOL_NAMES[name] === true && result.dataChanged !== false;
+  }
+  return result.dataChanged !== false;
+}
+
+/** Calculator output is grounded only when its operands came from the request or real sources. */
+function groundedCalculations(
+  userMessage: string,
+  evidence: readonly FinancialToolEvidence[],
+  defaultCurrency: string,
+): Map<FinancialToolEvidence, Fact[]> {
+  const known = [
+    ...providedNumbers(normalizeUserNumberText(plain(userMessage), 'calculation')),
+    ...evidence
+      .filter(
+        (item) => item.success && item.name !== 'calculate' && !AUXILIARY_READS.has(item.name),
+      )
+      .flatMap(factsFor),
+  ];
+  const grounded = new Map<FinancialToolEvidence, Fact[]>();
+  for (const source of evidence) {
+    if (!source.success || source.name !== 'calculate') continue;
+    const expression = parseToolInput(source.input)?.['expression'];
+    if (typeof expression !== 'string') continue;
+    const operandText = plain(expression).replace(/[+*/-]/gu, (operator) => ` ${operator} `);
+    const operands = providedNumbers(operandText);
+    const scaled = userScaleOperands(plain(userMessage), operandText, operands);
+    const sourcesFor = (operand: NumberClaim) => [
+      ...known.filter((value) => value.value === operand.value),
+      ...scaled.filter(
+        (value) =>
+          value.value === operand.value &&
+          value.start === operand.start &&
+          value.end === operand.end,
+      ),
+    ];
+    const outputs = factsFor(source);
+    if (!operands.length || !outputs.length) continue;
+    const resultUnit = outputs[0]?.unit || '';
+    const percentNormalization = /\/\s*100(?:\D|$)/u.test(expression);
+    const supplied = (operand: NumberClaim) =>
+      sourcesFor(operand).some((value) =>
+        operand.unit
+          ? !value.unit || value.unit === operand.unit
+          : !value.unit ||
+            !resultUnit ||
+            value.unit === resultUnit ||
+            (value.unit === '%' && percentNormalization),
+      );
+    // The conventional percent scale is not an invented price or principal.
+    const percentOperand = operands.some((operand) =>
+      sourcesFor(operand).some((value) => value.unit === '%'),
+    );
+    const principalOperand = operands.some((operand) =>
+      sourcesFor(operand).some((value) => value.unit !== '%'),
+    );
+    const percentScale = (operand: NumberClaim) =>
+      operand.value === '100' &&
+      !operand.unit &&
+      percentNormalization &&
+      percentOperand &&
+      principalOperand;
+    if (
+      !operands.some(supplied) ||
+      !operands.every((operand) => supplied(operand) || percentScale(operand))
+    )
+      continue;
+    // Bare arithmetic cannot erase an explicitly supplied currency and authorize another one.
+    const inheritedCurrencies = new Set(
+      operands.flatMap((operand) =>
+        sourcesFor(operand)
+          .filter((value) => value.unit && value.unit !== '%')
+          .map((value) => value.unit),
+      ),
+    );
+    if (!resultUnit && inheritedCurrencies.size > 1) continue;
+    const inheritedCurrency = [...inheritedCurrencies][0] || defaultCurrency;
+    const typedOutputs = outputs.map((output) =>
+      output.unit ? output : { ...output, unit: inheritedCurrency },
+    );
+    known.push(...typedOutputs);
+    grounded.set(source, typedOutputs);
+  }
+  return grounded;
+}
+
+/** Validate monetary arguments before a write can turn a model's guess into a real receipt. */
+export function monetaryInputError(
+  name: string,
+  input: Record<string, unknown>,
+  userMessage: string,
+  evidence: readonly FinancialToolEvidence[],
+  defaultCurrency: string,
+): string | null {
+  if (name !== 'add_expense' && name !== 'set_budget') return null;
+  const items = Array.isArray(input['items']) ? input['items'] : [input];
+  const selectedCurrency = clarifiedCurrency(plain(userMessage));
+  const given = providedNumbers(normalizeUserNumberText(plain(userMessage), 'copied'));
+  const facts = [
+    ...evidence
+      .filter(
+        (item) => item.success && item.name !== 'calculate' && !AUXILIARY_READS.has(item.name),
+      )
+      .flatMap(factsFor),
+    ...[...groundedCalculations(userMessage, evidence, defaultCurrency).values()].flat(),
+  ];
+  for (const item of items) {
+    if (!item || typeof item !== 'object') continue; // The tool owns ordinary schema validation.
+    const value = item as Record<string, unknown>;
+    if ('items' in value) return 'Not run: nested monetary batches are not supported.';
+    if (typeof value['amount'] !== 'number' || !Number.isFinite(value['amount'])) {
+      return 'Not run: the monetary amount must be a finite number.';
+    }
+    const amount = new Big(value['amount']).toString();
+    const currency = String(value['currency'] || defaultCurrency).toUpperCase();
+    if (selectedCurrency && currency !== selectedCurrency)
+      return 'Not run: currency must match the user clarification.';
+    if (
+      name === 'set_budget' &&
+      amount === '0' &&
+      requestsBudgetDisable(plain(userMessage), value['category'])
+    )
+      continue;
+    const copied = given.some(
+      (claim) => claim.value === amount && (!claim.unit || claim.unit === currency),
+    );
+    const computed = facts.some(
+      (fact) =>
+        fact.value === amount &&
+        (fact.unit === currency || (fact.role === 'calculated' && fact.unit === '')) &&
+        (fact.role === 'calculated' ||
+          fact.role === 'record' ||
+          fact.role === 'limit' ||
+          fact.role === 'source_amount'),
+    );
+    if (!copied && !computed) {
+      return 'Not run: the monetary amount must be copied from the user or a successful current-run source. Call calculate before submitting a derived amount.';
+    }
+  }
+  return null;
+}
+
+function boundedRead(output: string, limit = 6000): string {
+  // Preserve complete scope/total headers and rows; omissions are explicit, never a new subtotal.
+  if (output.length <= limit) return output;
+  const kept: string[] = [];
+  let size = 0;
+  for (const line of output.split('\n')) {
+    if (size + line.length > Math.max(0, limit - 60)) {
+      kept.push('Остальные подробности можно запросить отдельно.');
+      break;
+    }
+    kept.push(line);
+    size += line.length + 1;
+  }
+  return kept.join('\n');
+}
+
+function bankExpenseAmounts(name: string, result: ToolResult): FinancialToolEvidence['amounts'] {
+  if (
+    !Array.isArray(result.data) ||
+    (name !== 'find_missing_expenses' && name !== 'get_bank_transactions')
+  )
+    return undefined;
+  return result.data.flatMap((raw) => {
+    if (!raw || typeof raw !== 'object') return [];
+    const row = raw as Record<string, unknown>;
+    const amount = row['amount'];
+    const currency = String(row['currency'] || '').toUpperCase();
+    if (
+      typeof amount !== 'number' ||
+      !Number.isFinite(amount) ||
+      !SUPPORTED_CURRENCIES.some((supported) => supported === currency)
+    )
+      return [];
+    if (name === 'get_bank_transactions' && row['sign_type'] !== 'debit') return [];
+    return [{ value: new Big(amount).abs().toString(), currency }];
+  });
+}
+
+function sourceOutput(name: string, result: ToolResult): string {
+  if (!Array.isArray(result.data) || !name.startsWith('get_bank_'))
+    return toolResultContent(result);
+  const fields =
+    name === 'get_bank_balances'
+      ? ['bank_name', 'account_title', 'balance', 'currency', 'type', 'hidden']
+      : [
+          'id',
+          'date',
+          'merchant',
+          'amount',
+          'currency',
+          'category_suggestion',
+          'status',
+          'sign_type',
+        ];
+  const rows = result.data.map((row) => {
+    if (!row || typeof row !== 'object') return JSON.stringify(row);
+    return fields
+      .filter((key) => key in row)
+      .map((key) => {
+        const value = (row as Record<string, unknown>)[key];
+        return key === 'id' ? `ID: ${String(value)}` : `${key}: ${String(value)}`;
+      })
+      .join(' | ');
+  });
+  return [result.summary || result.output, ...rows].filter(Boolean).join('\n') || 'No records.';
+}
+
+const FINANCIAL_RECEIPTS = new Set([
+  'add_expense',
+  'set_budget',
+  'delete_expense',
+  'delete_budget',
+  'sync_from_sheets',
+  'sync_budgets',
+  'manage_recurring_pattern',
+]);
+const AUXILIARY_READS = new Set(['get_categories', 'get_group_settings']);
+type FailurePhase = 'rejected' | 'failed' | 'unknown';
+interface FailedAttempt {
+  evidence: FinancialToolEvidence;
+  phase: FailurePhase;
+  dedupKey: string | null;
+}
+function normalizedInput(input: string): string {
+  const parsed = parseToolInput(input);
+  return parsed ? canonicalJson(parsed) : input;
+}
+function correctedRejection(
+  name: string,
+  previous: string,
+  current: string,
+  error: string,
+): boolean {
+  const before = parseToolInput(previous);
+  const after = parseToolInput(current);
+  // A malformed input has no reliable operation identity; a different success cannot resolve it.
+  if (!before) return false;
+  if (!after) return false;
+  const correctedMoney = /Not run: (?:the monetary amount|calculate|currency must match)/u.test(
+    error,
+  );
+  const fields = [
+    'comment',
+    'amount',
+    'currency',
+    'category',
+    'expense_id',
+    'pattern_id',
+    'setting',
+    'name',
+    'action',
+    'date',
+    'month',
+  ];
+  return fields.every((field) => {
+    const value = before[field];
+    if (value === undefined || value === '') return true;
+    if (after[field] === undefined) return false;
+    if (correctedMoney && (field === 'amount' || field === 'currency')) return true;
+    if (
+      field === 'amount' &&
+      (typeof value !== 'number' ||
+        !Number.isFinite(value) ||
+        value < 0 ||
+        (name === 'add_expense' && value === 0))
+    )
+      return true;
+    if (field === 'currency' && !SUPPORTED_CURRENCIES.some((currency) => currency === value))
+      return true;
+    return value === after[field];
+  });
+}
+
+function failureLabel(entry: FinancialToolEvidence): string {
+  const category = parseToolInput(entry.input)?.['category'];
+  return typeof category === 'string'
+    ? `${entry.name}; категория: ${category.slice(0, 80)}`
+    : entry.name;
+}
+function failureText(error: string): string {
+  if (error.startsWith('TOOL_SCHEMA_NOT_EXPOSED:'))
+    return 'Инструмент ещё не был готов к выполнению операции.';
+  if (error.startsWith('Not run: the monetary amount'))
+    return 'Сумма не подтверждена. Для расчётной суммы нужен калькулятор; операция не выполнялась.';
+  return error;
+}
+
+/** Current financial facts are separate from receipts, acknowledgments and unresolved operations. */
+export class FinancialEvidence {
+  private readonly reads = new Map<string, FinancialToolEvidence>();
+  private readonly receipts: FinancialToolEvidence[] = [];
+  private readonly acknowledgments = new Map<string, FinancialToolEvidence>();
+  private readonly failures = new Map<number, FailedAttempt>();
+  private failureSequence = 0;
+  private readonly stableCalculations = new Set<FinancialToolEvidence>();
+
+  constructor(
+    private readonly userMessage = '',
+    private readonly defaultCurrency = 'EUR',
+  ) {}
+
+  clear(): void {
+    this.reads.clear();
+    this.receipts.length = 0;
+    this.acknowledgments.clear();
+    this.failures.clear();
+    this.stableCalculations.clear();
+    this.failureSequence = 0;
+  }
+
+  /** User/receipt arithmetic is immutable; stored-data reads and dependent arithmetic are not. */
+  invalidateMutableReads(): void {
+    for (const [key, entry] of this.reads) {
+      if (!this.stableCalculations.has(entry)) this.reads.delete(key);
+    }
+  }
+
+  private storeFailure(
+    name: string,
+    input: string,
+    error: string,
+    phase: FailurePhase,
+    dedupKey: string | null,
+  ): void {
+    const existing =
+      dedupKey === null
+        ? undefined
+        : [...this.failures].find(([, entry]) => entry.dedupKey === dedupKey);
+    const key = existing?.[0] ?? ++this.failureSequence;
+    this.failures.set(key, {
+      evidence: { name, input, output: error, success: false },
+      phase,
+      dedupKey,
+    });
+  }
+
+  recordFailure(
+    name: string,
+    input: string,
+    error: string,
+    phase: FailurePhase = 'rejected',
+  ): void {
+    if (READ_ONLY_TOOL_NAMES[name] === true || !FINANCIAL_TOOLS.has(name)) return;
+    const canonical = normalizedInput(input);
+    const parsed = parseToolInput(input);
+    const children = parsed ? operationItems(name, parsed) : null;
+    if (children) {
+      for (const [index, child] of children.entries()) {
+        this.storeFailure(
+          name,
+          canonicalJson(child),
+          error,
+          phase,
+          phase === 'unknown' ? null : `${phase}:${name}:${canonical}:${index}`,
+        );
+      }
+      return;
+    }
+    this.storeFailure(
+      name,
+      canonical,
+      error,
+      phase,
+      phase === 'unknown' ? null : `${phase}:${name}:${canonical}`,
+    );
+  }
+
+  record(name: string, input: string, result: ToolResult): void {
+    // Only failures from earlier calls are eligible for correction. A successful sibling in
+    // this same batch is a distinct occurrence, even when all its fields are identical.
+    this.recordResult(name, input, result, new Set(this.failures.keys()));
+  }
+
+  private recordResult(
+    name: string,
+    input: string,
+    result: ToolResult,
+    priorFailures: ReadonlySet<number>,
+  ): void {
+    if (invalidatesFinancialReads(name, result)) this.invalidateMutableReads();
+    const canonical = normalizedInput(input);
+    const key = `${name}:${canonical}`;
+    const previous = this.reads.get(key);
+    if (previous) this.stableCalculations.delete(previous);
+    this.reads.delete(key);
+    if (!FINANCIAL_TOOLS.has(name)) return;
+    if (result.items) {
+      const parent = parseToolInput(input) || {};
+      for (const child of result.items)
+        this.recordResult(
+          name,
+          canonicalJson(operationItemInput(name, parent, child.input)),
+          child.result,
+          priorFailures,
+        );
+      return;
+    }
+    if (!result.success) {
+      if (READ_ONLY_TOOL_NAMES[name] === true) return;
+      const phase = result.operationNotRun
+        ? 'rejected'
+        : result.dataChanged === false
+          ? 'failed'
+          : 'unknown';
+      // Each executor invocation is an actual occurrence, even a confirmed no-write failure.
+      this.storeFailure(name, canonical, result.error || 'Operation failed.', phase, null);
+      return;
+    }
+    for (const [failedKey, attempt] of this.failures) {
+      if (
+        !priorFailures.has(failedKey) ||
+        attempt.phase === 'unknown' ||
+        attempt.evidence.name !== name
+      )
+        continue;
+      const corrected =
+        attempt.phase === 'failed'
+          ? attempt.evidence.input === canonical
+          : attempt.evidence.output.startsWith('TOOL_SCHEMA_NOT_EXPOSED:') ||
+            correctedRejection(name, attempt.evidence.input, canonical, attempt.evidence.output);
+      if (corrected) {
+        this.failures.delete(failedKey);
+        break;
+      }
+    }
+    const output = sourceOutput(name, result);
+    if (!output) return;
+    const amounts = bankExpenseAmounts(name, result);
+    const item: FinancialToolEvidence = {
+      name,
+      input: canonical,
+      output,
+      success: true,
+      ...(amounts?.length ? { amounts } : {}),
+    };
+    if (READ_ONLY_TOOL_NAMES[name] === true) {
+      this.reads.set(key, item);
+      if (name === 'calculate') {
+        const immutable = [...this.receipts, ...this.stableCalculations, item];
+        if (groundedCalculations(this.userMessage, immutable, this.defaultCurrency).has(item))
+          this.stableCalculations.add(item);
+      }
+    } else if (FINANCIAL_RECEIPTS.has(name)) this.receipts.push(item);
+    else this.acknowledgments.set(key, item);
+  }
+
+  current(): FinancialToolEvidence[] {
+    return [...this.receipts, ...this.acknowledgments.values(), ...this.reads.values()];
+  }
+  hasReceipts(): boolean {
+    return this.receipts.length > 0;
+  }
+  hasCompletedOperations(): boolean {
+    return this.receipts.length > 0 || this.acknowledgments.size > 0;
+  }
+  hasFailures(): boolean {
+    return this.failures.size > 0;
+  }
+
+  /** Every completed financial mutation stays visible; display/settings acknowledgments need no prefix. */
+  withReceipts(response: string): string {
+    if (this.hasFailures()) return this.fallback();
+    const shown = new Set(identifiers(plain(response)));
+    const missing = this.receipts.filter((receipt) => {
+      const ids = identifiers(plain(receipt.output)).filter((identifier) =>
+        identifier.startsWith('ID:'),
+      );
+      return ids.length > 0
+        ? ids.some((id) => !shown.has(id))
+        : !plain(response).includes(plain(receipt.output));
+    });
+    return missing.length > 0
+      ? missing.map((receipt) => neutralizeHtml(compactOutput(receipt))).join('\n\n') +
+          '\n\n' +
+          response
+      : response;
+  }
+
+  /** Bound read-only context as a whole; real receipts and unresolved operations are never dropped. */
+  fallback(): string {
+    const reads = [...this.reads.values()];
+    const primary = reads.filter((entry) => !AUXILIARY_READS.has(entry.name));
+    const selected = (primary.length ? primary : reads).reverse();
+    const readBlocks: string[] = [];
+    let remaining = 6000;
+    for (const entry of selected) {
+      if (remaining < 100) {
+        readBlocks.push('Остальные подробности можно запросить отдельно.');
+        break;
+      }
+      const block = boundedRead(compactOutput(entry), remaining);
+      readBlocks.push(block);
+      remaining -= block.length + 2;
+    }
+    const blocks = [
+      ...this.receipts.map(compactOutput),
+      ...[...this.acknowledgments.values()].map(compactOutput),
+      ...readBlocks,
+      ...[...this.failures.values()].map(
+        ({ evidence: entry, phase }) =>
+          `${phase === 'unknown' ? 'Исход операции не подтверждён' : 'Операция не выполнена'} (${failureLabel(entry)}): ${boundedRead(failureText(entry.output), 600)}`,
+      ),
+    ]
+      .filter(Boolean)
+      .map((block) => neutralizeHtml(plain(block)));
+    return blocks.length > 0
+      ? blocks.join('\n\n')
+      : 'Не получилось подтвердить расчёты инструментом. Попробуй спросить ещё раз.';
+  }
+}

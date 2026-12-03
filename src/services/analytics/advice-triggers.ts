@@ -1,6 +1,7 @@
 /** Smart advice trigger logic — decides when to send proactive financial insights to groups */
 import { format, startOfMonth } from 'date-fns';
 import { database } from '../../database';
+import { computeBudgetProgress } from '../../database/repositories/budget.repository';
 import { computeOverallSeverity } from './formatters';
 import { spendingAnalytics } from './spending-analytics';
 import type { AdviceTier, FinancialSnapshot, TriggerResult } from './types';
@@ -26,50 +27,63 @@ interface TriggerContext {
   today: string;
   monthStart: string;
   snap: FinancialSnapshot;
+  isSuppressed: (trigger: TriggerResult) => boolean;
 }
 
 type TriggerPredicate = (ctx: TriggerContext) => TriggerResult | null;
 
 /** Monthly topic dedup plus per-tier cooldown: the gate every trigger candidate must pass. */
-function canFire(ctx: TriggerContext, topic: string, tier: AdviceTier): boolean {
-  if (database.adviceLogs.hasTopicThisMonth(ctx.groupId, topic, ctx.monthStart)) return false;
-  return canSendAdvice(ctx.groupId, tier);
+function canFire(ctx: TriggerContext, trigger: TriggerResult): boolean {
+  if (database.adviceLogs.hasTopicThisMonth(ctx.groupId, trigger.topic, ctx.monthStart))
+    return false;
+  return canSelect(ctx, trigger);
 }
 
-// Trigger 1: Budget threshold crossing (>80%, >100%).
-// Projection-based triggers (warning/critical burn rate) rely on linear
-// extrapolation — one lumpy expense early in the month (e.g. car repair on
-// day 2) explodes the projection and produces a false "critical" alert.
-// The spec (docs/specs/2026-03-09-smart-advice.md, review note #10) gates
-// these triggers on the projection's confidence level: when
-// `days_elapsed < 7` the projection is marked `'low'` and must NOT fire
-// automatic alerts. `exceeded` is a fact (spent >= limit), not a projection,
-// so it stays unconditional.
+function canSelect(ctx: TriggerContext, trigger: TriggerResult): boolean {
+  return canSendAdvice(ctx.groupId, trigger.tier) && !ctx.isSuppressed(trigger);
+}
+
+// Trigger 1: Forecast warnings or measured near-limit spending.
+// Projection-based warnings need usable history, activity and confidence.
+// A measured near-limit warning can still report spent/limit without a forecast.
+// The first-week confidence gate applies to each category's forecast. An
+// unavailable overall projection (for example, another category's sparse history)
+// cannot suppress a supported category. Factual exceeded alerts stay in the saver.
 function budgetThresholdTrigger(ctx: TriggerContext): TriggerResult | null {
   const { snap } = ctx;
-  const projectionConfident = snap.projection != null && snap.projection.confidence !== 'low';
 
   for (const br of snap.burnRates) {
-    // Skip projection-based alerts in the first 5 days — projections are too
-    // unreliable with so little data. `exceeded` is handled by checkBudgetLimit.
-    if (br.days_elapsed < 5) continue;
-    if (!(br.status === 'critical' || br.status === 'warning')) continue;
-    if (!(br.budget_limit > 0 && projectionConfident)) continue;
+    // Factual exceeded alerts are handled by the expense saver.
+    if (br.budget_limit <= 0 || br.spent >= br.budget_limit) continue;
+    const hasForecast =
+      (br.status === 'critical' || br.status === 'warning') &&
+      br.forecast_available &&
+      br.days_elapsed >= 7;
+    const measuredWarning = computeBudgetProgress(
+      {
+        category: br.category,
+        limit_amount: br.budget_limit,
+        currency: br.currency,
+      },
+      br.spent,
+    ).is_warning;
+    if (!hasForecast && !measuredWarning) continue;
 
-    const threshold = br.status === 'critical' ? '100' : '80';
+    const threshold = hasForecast && br.status === 'critical' ? '100' : '80';
     const topic = `budget_threshold:${br.category}:${threshold}`;
-    if (!canFire(ctx, topic, 'alert')) continue;
-    return {
+
+    const trigger: TriggerResult = {
       type: 'budget_threshold',
       tier: 'alert',
       topic,
       data: {
         category: br.category,
-        projected: br.projected_total,
+        ...(hasForecast ? { projected: br.projected_total } : { spent: br.spent }),
         limit: br.budget_limit,
         currency: br.currency,
       },
     };
+    if (canFire(ctx, trigger)) return trigger;
   }
   return null;
 }
@@ -80,8 +94,8 @@ function categoryAnomalyTrigger(ctx: TriggerContext): TriggerResult | null {
     if (anomaly.severity !== 'significant' && anomaly.severity !== 'extreme') continue;
 
     const topic = `anomaly:${anomaly.category}`;
-    if (!canFire(ctx, topic, 'alert')) continue;
-    return {
+
+    const trigger: TriggerResult = {
       type: 'anomaly',
       tier: 'alert',
       topic,
@@ -92,6 +106,7 @@ function categoryAnomalyTrigger(ctx: TriggerContext): TriggerResult | null {
         ratio: anomaly.deviation_ratio,
       },
     };
+    if (canFire(ctx, trigger)) return trigger;
   }
   return null;
 }
@@ -104,8 +119,8 @@ function technicalAnomalyTrigger(ctx: TriggerContext): TriggerResult | null {
     if (!(cat.anomaly.isAnomaly && cat.anomaly.anomalyCount >= 2)) continue;
 
     const topic = `ta_anomaly:${cat.category}`;
-    if (!canFire(ctx, topic, 'alert')) continue;
-    return {
+
+    const trigger: TriggerResult = {
       type: 'ta_anomaly',
       tier: 'alert',
       topic,
@@ -116,6 +131,7 @@ function technicalAnomalyTrigger(ctx: TriggerContext): TriggerResult | null {
         direction: cat.anomaly.zScore.direction,
       },
     };
+    if (canFire(ctx, trigger)) return trigger;
   }
   return null;
 }
@@ -132,8 +148,8 @@ function technicalTrendChangeTrigger(ctx: TriggerContext): TriggerResult | null 
     if (!isConfidentRise) continue;
 
     const topic = `ta_trend_change:${cat.category}:rising`;
-    if (!canFire(ctx, topic, 'quick')) continue;
-    return {
+
+    const trigger: TriggerResult = {
       type: 'ta_trend_change',
       tier: 'quick',
       topic,
@@ -145,6 +161,7 @@ function technicalTrendChangeTrigger(ctx: TriggerContext): TriggerResult | null 
         macd_crossover: cat.trend.macd.crossover,
       },
     };
+    if (canFire(ctx, trigger)) return trigger;
   }
   return null;
 }
@@ -156,19 +173,15 @@ function velocitySpikeTrigger(ctx: TriggerContext): TriggerResult | null {
 
   const topic = 'velocity_spike';
   // Check cooldown via advice_log (max once per 7 days)
-  const recentVelocityAlerts = database.adviceLogs
-    .getRecent(ctx.groupId, 20)
-    .filter((a) => a.topic === topic);
-  const lastVelocityAlert = recentVelocityAlerts[0];
+  const lastVelocityAlert = database.adviceLogs.getLastByTopic(ctx.groupId, topic);
   const sevenDaysAgo = Date.now() - 7 * 24 * 60 * 60 * 1000;
 
   // `!(t < cutoff)` (not `t >= cutoff`): an unparseable created_at (NaN) must suppress the alert.
   if (lastVelocityAlert && !(new Date(lastVelocityAlert.created_at).getTime() < sevenDaysAgo)) {
     return null;
   }
-  if (!canSendAdvice(ctx.groupId, 'quick')) return null;
 
-  return {
+  const trigger: TriggerResult = {
     type: 'velocity_spike',
     tier: 'quick',
     topic,
@@ -178,6 +191,7 @@ function velocitySpikeTrigger(ctx: TriggerContext): TriggerResult | null {
       earlier_avg: velocity.period_1_daily_avg,
     },
   };
+  return canSelect(ctx, trigger) ? trigger : null;
 }
 
 // Trigger 4: Weekly check (Monday)
@@ -185,15 +199,15 @@ function weeklyCheckTrigger(ctx: TriggerContext): TriggerResult | null {
   if (ctx.now.getDay() !== 1) return null;
 
   const topic = `weekly_check:${format(ctx.now, 'yyyy-ww')}`;
-  if (!canFire(ctx, topic, 'quick')) return null;
 
   const severity = computeOverallSeverity(ctx.snap);
-  return {
+  const trigger: TriggerResult = {
     type: 'weekly_check',
     tier: 'quick',
     topic,
     data: { severity, weekday: 'Monday' },
   };
+  return canFire(ctx, trigger) ? trigger : null;
 }
 
 // Trigger 5: First expense of the month
@@ -209,13 +223,14 @@ function firstExpenseOfMonthTrigger(ctx: TriggerContext): TriggerResult | null {
   if (expenseCount !== 1) return null;
 
   const topic = `first_expense:${format(ctx.now, 'yyyy-MM')}`;
-  if (!canFire(ctx, topic, 'quick')) return null;
-  return {
+
+  const trigger: TriggerResult = {
     type: 'first_expense_of_month',
     tier: 'quick',
     topic,
     data: { month: format(ctx.now, 'yyyy-MM') },
   };
+  return canFire(ctx, trigger) ? trigger : null;
 }
 
 // Trigger 6: Recurring expense missed
@@ -225,8 +240,8 @@ function recurringMissedTrigger(ctx: TriggerContext): TriggerResult | null {
   if (!firstOverdue) return null;
 
   const topic = `recurring_missed:${firstOverdue.category}:${firstOverdue.next_expected_date}`;
-  if (!canFire(ctx, topic, 'quick')) return null;
-  return {
+
+  const trigger: TriggerResult = {
     type: 'recurring_missed',
     tier: 'quick',
     topic,
@@ -238,6 +253,7 @@ function recurringMissedTrigger(ctx: TriggerContext): TriggerResult | null {
       overdue_count: overduePatterns.length,
     },
   };
+  return canFire(ctx, trigger) ? trigger : null;
 }
 
 // Trigger 7: Pending bank transactions need review
@@ -258,13 +274,14 @@ function pendingBankTransactionsTrigger(ctx: TriggerContext): TriggerResult | nu
 
   // Embed today's date to allow daily reminders (unlike other triggers which use monthly dedup)
   const topic = `pending_bank_transactions:${ctx.today}`;
-  if (!canFire(ctx, topic, 'quick')) return null;
-  return {
+
+  const trigger: TriggerResult = {
     type: 'pending_bank_transactions',
     tier: 'quick',
     topic,
     data: { count: totalPending },
   };
+  return canFire(ctx, trigger) ? trigger : null;
 }
 
 // Priority order: budget_threshold > anomaly > velocity_spike > weekly_check > first_expense_of_month
@@ -288,6 +305,7 @@ const TRIGGERS_BY_PRIORITY: readonly TriggerPredicate[] = [
 export function checkSmartTriggers(
   groupId: number,
   snapshot?: FinancialSnapshot,
+  isSuppressed: (trigger: TriggerResult) => boolean = () => false,
 ): TriggerResult | null {
   const now = new Date();
   const today = format(now, 'yyyy-MM-dd');
@@ -301,7 +319,7 @@ export function checkSmartTriggers(
   // Compute snapshot if not provided
   const snap = snapshot || spendingAnalytics.getFinancialSnapshot(groupId);
   const monthStart = `${format(startOfMonth(now), 'yyyy-MM-dd')}T00:00:00`;
-  const ctx: TriggerContext = { groupId, now, today, monthStart, snap };
+  const ctx: TriggerContext = { groupId, now, today, monthStart, snap, isSuppressed };
 
   for (const trigger of TRIGGERS_BY_PRIORITY) {
     const result = trigger(ctx);

@@ -17,6 +17,7 @@ import { createLogger } from '../../utils/logger.ts';
 import { pluralize } from '../../utils/pluralize';
 import { formatErrorForUser } from '../bot-error-formatter';
 import type { GoogleConnectedGroup } from '../guards';
+import { runBoundedSync } from '../services/bounded-sync';
 import type { Ctx } from '../types';
 
 const logger = createLogger('sync');
@@ -290,7 +291,8 @@ function deleteOrphanedExpenses(
  * Uses greedy matching: first exact match (including comment+EUR),
  * then partial match (key only) to detect updates.
  */
-export async function syncExpenses(groupId: number): Promise<SyncResult> {
+export async function syncExpenses(groupId: number, signal?: AbortSignal): Promise<SyncResult> {
+  signal?.throwIfAborted();
   const group = database.groups.findById(groupId);
   if (!group?.spreadsheet_id || !group?.google_refresh_token) {
     throw new Error('Group not configured for Google Sheets');
@@ -300,7 +302,8 @@ export async function syncExpenses(groupId: number): Promise<SyncResult> {
     expenses: sheetExpenses,
     errors,
     eurMismatches,
-  } = await readExpensesFromSheet(googleConn(group), group.spreadsheet_id);
+  } = await readExpensesFromSheet(googleConn(group), group.spreadsheet_id, signal);
+  signal?.throwIfAborted();
 
   logger.info(`[SYNC] Sheet: ${sheetExpenses.length} expenses, ${errors.length} errors`);
 
@@ -454,6 +457,7 @@ export async function importExpensesFromSheet(
 // ── Auto-sync with cooldown ──
 
 const lastExpenseSyncByGroup = new Map<number, number>();
+const pendingExpensesSync = new Map<number, Promise<boolean | undefined>>();
 const SYNC_COOLDOWN_MS = 10 * 60 * 1000; // 10 minutes
 
 // ── Notify cache for pagination buttons ──
@@ -576,6 +580,22 @@ function buildAutoSyncExpensesMessage(result: SyncResult, cacheKey: string): Syn
   return { text };
 }
 
+async function notifyAutoSyncExpenses(
+  groupId: number,
+  telegramGroupId: number,
+  result: SyncResult,
+): Promise<void> {
+  cleanSyncCache();
+  const cacheKey = Math.random().toString(36).slice(2, 10);
+  syncNotifyCache.set(cacheKey, { result, expires: Date.now() + NOTIFY_CACHE_TTL_MS });
+  const msgData = buildAutoSyncExpensesMessage(result, cacheKey);
+  const group = database.groups.findById(groupId);
+  const threadId = group?.active_topic_id ?? null;
+  await withChatContext(telegramGroupId, threadId, () =>
+    sendMessage(msgData.text, msgData.reply_markup ? { reply_markup: msgData.reply_markup } : {}),
+  );
+}
+
 /**
  * Sync expenses if stale. Blocking — caller awaits fresh data.
  * Sends notification to chat only if there were changes.
@@ -583,33 +603,34 @@ function buildAutoSyncExpensesMessage(result: SyncResult, cacheKey: string): Syn
 export async function ensureFreshExpenses(
   groupId: number,
   telegramGroupId?: number,
-): Promise<void> {
+): Promise<boolean | undefined> {
+  const current = pendingExpensesSync.get(groupId);
+  if (current) return current;
   const last = lastExpenseSyncByGroup.get(groupId) || 0;
-  if (Date.now() - last < SYNC_COOLDOWN_MS) return;
+  // Cooldown performs no sync; an earlier uncertain attempt was reported on that attempt.
+  if (Date.now() - last < SYNC_COOLDOWN_MS) return false;
 
-  try {
-    lastExpenseSyncByGroup.set(groupId, Date.now());
-    const result = await syncExpenses(groupId);
-    const hasChanges =
-      result.added.length > 0 || result.deleted.length > 0 || result.updated.length > 0;
-
-    if (hasChanges && telegramGroupId) {
-      cleanSyncCache();
-      const cacheKey = Math.random().toString(36).slice(2, 10);
-      syncNotifyCache.set(cacheKey, { result, expires: Date.now() + NOTIFY_CACHE_TTL_MS });
-      const msgData = buildAutoSyncExpensesMessage(result, cacheKey);
+  return runBoundedSync(pendingExpensesSync, groupId, async (signal) => {
+    try {
       const group = database.groups.findById(groupId);
-      const threadId = group?.active_topic_id ?? null;
-      await withChatContext(telegramGroupId, threadId, () =>
-        sendMessage(
-          msgData.text,
-          msgData.reply_markup ? { reply_markup: msgData.reply_markup } : {},
-        ),
-      );
+      if (!group?.spreadsheet_id || !group?.google_refresh_token) return false;
+      const result = await syncExpenses(groupId, signal);
+      const hasChanges =
+        result.added.length > 0 || result.deleted.length > 0 || result.updated.length > 0;
+
+      if (hasChanges && telegramGroupId) {
+        void notifyAutoSyncExpenses(groupId, telegramGroupId, result).catch((err) =>
+          logger.error({ err }, '[AUTO-SYNC] Expenses notification failed after source sync'),
+        );
+      }
+      return hasChanges;
+    } catch (err) {
+      logger.error({ err }, `[AUTO-SYNC] Expenses failed for group ${groupId}`);
+      return undefined;
+    } finally {
+      lastExpenseSyncByGroup.set(groupId, Date.now());
     }
-  } catch (err) {
-    logger.error({ err }, `[AUTO-SYNC] Expenses failed for group ${groupId}`);
-  }
+  });
 }
 
 /**

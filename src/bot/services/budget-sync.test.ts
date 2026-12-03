@@ -1,6 +1,6 @@
 // Tests for budget-sync — silentSyncBudgets, ensureFreshBudgets, syncBudgetsDiff, cache
 
-import { beforeEach, describe, expect, it, mock } from 'bun:test';
+import { beforeEach, describe, expect, it, mock, spyOn } from 'bun:test';
 import type { CurrencyCode } from '../../config/constants';
 
 // ── Mock database ──
@@ -438,6 +438,29 @@ describe('ensureFreshBudgets', () => {
     expect(mockSendMessage).not.toHaveBeenCalled();
   });
 
+  it('failed budget sync is unknown once, then cooldown reports that no new sync ran', async () => {
+    const groupId = 1005;
+    mockReadMonthBudget.mockRejectedValue(new Error('expired Sheets token'));
+    expect(await ensureFreshBudgets(groupId)).toBeUndefined();
+    expect(mockReadMonthBudget).toHaveBeenCalledTimes(1);
+    expect(await ensureFreshBudgets(groupId)).toBe(false);
+    expect(mockReadMonthBudget).toHaveBeenCalledTimes(1);
+  });
+
+  it('unconfigured budget sync is a proven no-change read', async () => {
+    const groupId = 1006;
+    mockGroups.findById.mockReturnValue({
+      id: groupId,
+      google_refresh_token: null,
+      spreadsheet_id: 'sheet',
+      default_currency: 'EUR',
+      enabled_currencies: ['EUR'],
+      active_topic_id: null,
+    });
+    expect(await ensureFreshBudgets(groupId)).toBe(false);
+    expect(mockReadMonthBudget).not.toHaveBeenCalled();
+  });
+
   it('does not throw on error', async () => {
     const groupId = 997;
     mockGroups.findById.mockImplementation(() => {
@@ -452,4 +475,76 @@ describe('getBudgetSyncCachedResult', () => {
   it('returns null for unknown key', () => {
     expect(getBudgetSyncCachedResult('nonexistent-key')).toBeNull();
   });
+});
+
+it('waits for an in-flight budget sync before reporting its change result', async () => {
+  resetAllMocks();
+  let release = () => {};
+  const pending = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  mockReadMonthBudget.mockImplementation(async () => {
+    await pending;
+    return [{ category: 'Food', limit: 300, currency: 'EUR' as CurrencyCode }];
+  });
+  const first = ensureFreshBudgets(1004);
+  let secondSettled = false;
+  const second = ensureFreshBudgets(1004).then((value) => {
+    secondSettled = true;
+    return value;
+  });
+  try {
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(secondSettled).toBe(false);
+  } finally {
+    release();
+    expect(await Promise.all([first, second])).toEqual([true, true]);
+  }
+  expect(mockReadMonthBudget).toHaveBeenCalledTimes(1);
+});
+
+it('a timed-out budget sync keeps its pending owner and refuses late mutations', async () => {
+  resetAllMocks();
+  let release = () => {};
+  const pending = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  mockReadMonthBudget.mockImplementation(async () => {
+    await pending;
+    return [{ category: 'Food', limit: 300, currency: 'EUR' as CurrencyCode }];
+  });
+  const originalTimeout = globalThis.setTimeout;
+  let expire: (() => void) | undefined;
+  const timers: ReturnType<typeof setTimeout>[] = [];
+  const timerSpy = spyOn(globalThis, 'setTimeout').mockImplementation(((
+    ...[handler, delay, ...args]: Parameters<typeof setTimeout>
+  ) => {
+    if (delay === 30_000 && typeof handler === 'function') {
+      expire = () => handler(...args);
+      const timer = originalTimeout(() => {}, 60_000);
+      timers.push(timer);
+      return timer;
+    }
+    return originalTimeout(handler, delay, ...args);
+  }) as typeof setTimeout);
+  const first = ensureFreshBudgets(1007);
+  try {
+    await Promise.resolve();
+    expect(expire).toBeDefined();
+    expire?.();
+    expect(await first).toBeUndefined();
+    expect(await ensureFreshBudgets(1007)).toBeUndefined();
+    expect(mockReadMonthBudget).toHaveBeenCalledTimes(1);
+    release();
+    await Bun.sleep(0);
+    expect(mockTransaction).not.toHaveBeenCalled();
+    expect(await ensureFreshBudgets(1007)).toBe(false);
+    expect(mockReadMonthBudget).toHaveBeenCalledTimes(1);
+  } finally {
+    release();
+    await first;
+    timerSpy.mockRestore();
+    for (const timer of timers) clearTimeout(timer);
+  }
 });
