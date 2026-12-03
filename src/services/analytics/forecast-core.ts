@@ -3,9 +3,10 @@
  * Used by both production (spending-analytics.ts) and backtest scripts.
  */
 
+import Big from 'big.js';
 import { differenceInDays, parseISO } from 'date-fns';
 import { crostonTSB } from './ta/forecasting';
-import type { CategoryProfile, IntervalProfile } from './types';
+import type { CategoryProfile, ForecastUnavailableReason, IntervalProfile } from './types';
 
 /** Max gap between transactions (days) before treating as an outlier in interval computation */
 const MAX_INTERVAL_DAYS = 90;
@@ -164,6 +165,30 @@ export function passesActivityGate(
   return txCountThisMonth >= Math.max(2, Math.ceil(expectedTxSoFar * 0.3));
 }
 
+/** Current activity alone cannot turn a factual spent fallback into a forecast. */
+export function forecastUnavailableReason(
+  txCount: number,
+  daysElapsed: number,
+  daysInMonth: number,
+  profile: CategoryProfile | null,
+  intervalProfile?: IntervalProfile,
+): ForecastUnavailableReason | undefined {
+  if (daysElapsed <= 0 || !passesActivityGate(txCount, daysElapsed, daysInMonth, profile)) {
+    return 'insufficient_activity';
+  }
+  return forecastHistoryUnavailableReason(profile, intervalProfile);
+}
+
+/** Test the source profile before aggregation can hide a missing or unforecastable history. */
+export function forecastHistoryUnavailableReason(
+  profile: CategoryProfile | null,
+  intervalProfile?: IntervalProfile,
+): ForecastUnavailableReason | undefined {
+  if (intervalProfile?.isStable) return undefined;
+  if (!profile || profile.monthsOfData < 3) return 'insufficient_history';
+  return classifyDemandPattern(profile) === 'lumpy' ? 'irregular_history' : undefined;
+}
+
 /**
  * Syntetos-Boylan demand pattern classification.
  *
@@ -203,6 +228,7 @@ export function projectCategory(
   profile: CategoryProfile | null,
   daysSinceLastTx?: number,
   intervalProfile?: IntervalProfile,
+  precision = 2,
 ): number {
   if (daysElapsed <= 0) return currentSpent;
 
@@ -224,6 +250,7 @@ export function projectCategory(
       daysInMonth,
       daysSinceLastTx,
       intervalProfile,
+      precision,
     );
   }
 
@@ -242,14 +269,14 @@ export function projectCategory(
   if (pattern === 'lumpy') return currentSpent;
 
   if (pattern === 'intermittent') {
-    return projectIntermittent(currentSpent, monthProgress, paceBased, profile);
+    return projectIntermittent(currentSpent, monthProgress, paceBased, profile, precision);
   }
 
   if (pattern === 'erratic') {
-    return Math.max(currentSpent, Math.round(paceBased * 100) / 100);
+    return Math.max(currentSpent, new Big(paceBased).round(precision).toNumber());
   }
 
-  return projectSmooth(currentSpent, monthProgress, paceBased, profile);
+  return projectSmooth(currentSpent, monthProgress, paceBased, profile, precision);
 }
 
 /** Stable cycle: current spend plus the fills still expected before month end. */
@@ -259,6 +286,7 @@ function projectFromIntervalCycle(
   daysInMonth: number,
   daysSinceLastTx: number | undefined,
   intervalProfile: IntervalProfile,
+  precision: number,
 ): number {
   const daysRemaining = daysInMonth - daysElapsed;
   const daysSinceLast = daysSinceLastTx ?? 0;
@@ -268,7 +296,7 @@ function projectFromIntervalCycle(
       ? 1 + Math.floor((daysRemaining - timeToNextFill) / intervalProfile.avgInterval)
       : 0;
   const projected = currentSpent + expectedMoreFills * intervalProfile.avgAmount;
-  return Math.max(currentSpent, Math.round(projected * 100) / 100);
+  return Math.max(currentSpent, new Big(projected).round(precision).toNumber());
 }
 
 /** Intermittent demand: blend pace with a TSB (fading demand) expectation, trust pace as month progresses. */
@@ -277,6 +305,7 @@ function projectIntermittent(
   monthProgress: number,
   paceBased: number,
   profile: CategoryProfile,
+  precision: number,
 ): number {
   // TSB handles fading demand: if category stops being used, forecast decays to 0
   let expectedTotal: number;
@@ -288,7 +317,7 @@ function projectIntermittent(
   }
   const alpha = monthProgress * monthProgress;
   const projected = alpha * paceBased + (1 - alpha) * Math.max(currentSpent, expectedTotal);
-  return Math.max(currentSpent, Math.round(projected * 100) / 100);
+  return Math.max(currentSpent, new Big(projected).round(precision).toNumber());
 }
 
 /** Smooth: standard EMA blend with CV-adjusted pace trust */
@@ -297,9 +326,10 @@ function projectSmooth(
   monthProgress: number,
   paceBased: number,
   profile: CategoryProfile,
+  precision: number,
 ): number {
   const alpha = Math.min(1, monthProgress * monthProgress * (1 + profile.cv));
   const historyBased = Math.max(currentSpent, profile.ema);
   const projected = alpha * paceBased + (1 - alpha) * historyBased;
-  return Math.round(projected * 100) / 100;
+  return new Big(projected).round(precision).toNumber();
 }
