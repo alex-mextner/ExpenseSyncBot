@@ -262,6 +262,22 @@ export class ExpenseRepository {
     return query.all(groupId, startDate, endDate);
   }
 
+  /** Original and normalized amounts grouped without any detail-page limit. */
+  getCategoryCurrencyTotals(
+    groupId: number,
+    startDate: string,
+    endDate: string,
+  ): Pick<Expense, 'category' | 'currency' | 'amount' | 'eur_amount'>[] {
+    return this.db
+      .query<
+        Pick<Expense, 'category' | 'currency' | 'amount' | 'eur_amount'>,
+        [number, string, string]
+      >(
+        'SELECT category, currency, SUM(amount) AS amount, SUM(eur_amount) AS eur_amount FROM expenses WHERE group_id = ? AND date >= ? AND date <= ? GROUP BY category, currency',
+      )
+      .all(groupId, startDate, endDate);
+  }
+
   /**
    * Get daily totals (EUR) for a date range
    */

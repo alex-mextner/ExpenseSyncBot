@@ -1,5 +1,6 @@
 // Spending analytics: velocity, streaks, patterns, month/week comparisons, projection and burn-rate status.
 import { afterAll, beforeAll, describe, expect, test } from 'bun:test';
+import Big from 'big.js';
 import { format, getDaysInMonth, startOfMonth, subDays, subMonths } from 'date-fns';
 import {
   currentMonth,
@@ -192,60 +193,71 @@ describe('computeWeekOverWeek', () => {
 });
 
 describe('computeProjection', () => {
-  test('linear projection to end of month', () => {
-    const monthStart = format(startOfMonth(now), 'yyyy-MM-dd');
-    const projection = analytics.testComputeProjection(
-      GROUP_ID,
-      now,
-      currentMonth,
-      monthStart,
-      today,
+  const projectionGroupId = 30;
+  const projectionMonth = '2026-06';
+  const projectionMonthStart = '2026-06-01';
+
+  beforeAll(() => {
+    db.run(
+      'INSERT INTO groups (id, telegram_group_id, default_currency, enabled_currencies) VALUES (?, ?, ?, ?)',
+      [projectionGroupId, 303030, 'EUR', '["EUR"]'],
     );
-
-    // Should not be null since we have expenses this month
-    if (now.getDate() < 3) {
-      // Edge case: first 2 days of month with 0 total could return null
-      // Our test data ensures there ARE expenses today, so it should still work
+    const insert = db.prepare(
+      'INSERT INTO expenses (group_id, user_id, date, category, comment, amount, currency, eur_amount) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+    );
+    // A separate fixture gives every projected category usable monthly history and activity.
+    for (let month = 1; month <= 6; month++) {
+      const historicalMonth = subMonths(new Date(2026, 5, 15), month);
+      for (const day of [5, 15]) {
+        const date = format(
+          new Date(historicalMonth.getFullYear(), historicalMonth.getMonth(), day),
+          'yyyy-MM-dd',
+        );
+        insert.run(projectionGroupId, USER_ID, date, 'Food', 'history', 50, 'EUR', 50);
+      }
     }
+    for (const date of ['2026-06-01', '2026-06-02']) {
+      insert.run(projectionGroupId, USER_ID, date, 'Food', 'current', 50, 'EUR', 50);
+    }
+  });
 
+  function projectionAt(day: number) {
+    const date = new Date(2026, 5, day);
+    return analytics.testComputeProjection(
+      projectionGroupId,
+      date,
+      projectionMonth,
+      projectionMonthStart,
+      format(date, 'yyyy-MM-dd'),
+    );
+  }
+
+  test('qualified history and current activity support an end-of-month projection', () => {
+    const projection = projectionAt(15);
     expect(projection).not.toBeNull();
-    if (!projection) return;
-    expect(projection.days_elapsed).toBe(now.getDate());
-    expect(projection.days_in_month).toBe(getDaysInMonth(now));
+    if (!projection) throw new Error('qualified projection missing');
+    expect(projection.days_elapsed).toBe(15);
+    expect(projection.days_in_month).toBe(getDaysInMonth(new Date(2026, 5, 15)));
+    expect(projection.current_total).toBe(new Big(50).times(2).toNumber());
   });
 
   test('projection uses EMA-based algorithm: result ≥ current total', () => {
-    const monthStart = format(startOfMonth(now), 'yyyy-MM-dd');
-    const projection = analytics.testComputeProjection(
-      GROUP_ID,
-      now,
-      currentMonth,
-      monthStart,
-      today,
-    );
-
-    if (projection) {
-      // Projected total should always be at least what we've already spent
-      expect(projection.projected_total).toBeGreaterThanOrEqual(projection.current_total);
-    }
+    const projection = projectionAt(15);
+    expect(projection).not.toBeNull();
+    if (!projection) throw new Error('qualified projection missing');
+    expect(projection.projected_total).toBeGreaterThanOrEqual(projection.current_total);
   });
 
-  test('confidence is low when days_elapsed < 7', () => {
-    const monthStart = format(startOfMonth(now), 'yyyy-MM-dd');
-    const projection = analytics.testComputeProjection(
-      GROUP_ID,
-      now,
-      currentMonth,
-      monthStart,
-      today,
-    );
-
-    if (projection && now.getDate() < 7) {
-      expect(projection.confidence).toBe('low');
-    } else if (projection && now.getDate() >= 20) {
-      expect(projection.confidence).toBe('high');
-    } else if (projection) {
-      expect(projection.confidence).toBe('medium');
+  test('confidence reflects elapsed days for a qualified projection', () => {
+    for (const [day, confidence] of [
+      [3, 'low'],
+      [15, 'medium'],
+      [25, 'high'],
+    ] as const) {
+      const projection = projectionAt(day);
+      expect(projection).not.toBeNull();
+      if (!projection) throw new Error('qualified projection missing');
+      expect(projection.confidence).toBe(confidence);
     }
   });
 });
@@ -297,14 +309,17 @@ describe('computeBurnRates', () => {
 
     for (const br of burnRates) {
       expect(typeof br.runway_days).toBe('number');
-      if (br.daily_burn_rate > 0) {
-        // runway = (limit - spent) / daily_burn_rate
-        const expectedRunway = (br.budget_limit - br.spent) / br.daily_burn_rate;
-        if (expectedRunway === Infinity) {
-          expect(br.runway_days).toBe(999);
-        } else {
-          expect(br.runway_days).toBe(Math.round(expectedRunway * 10) / 10);
-        }
+      if (br.spent > 0) {
+        // Derive runway from exact spending and elapsed time, before display-rate rounding.
+        const expectedRunway = new Big(br.budget_limit)
+          .minus(br.spent)
+          .times(br.days_elapsed)
+          .div(br.spent)
+          .round(1)
+          .toNumber();
+        expect(br.runway_days).toBe(expectedRunway);
+      } else {
+        expect(br.runway_days).toBe(999);
       }
     }
   });

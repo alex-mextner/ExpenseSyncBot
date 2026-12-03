@@ -54,7 +54,22 @@ describe('ExpenseBotAgent', () => {
     describe('PR #170: model reasoning inside the answer', () => {
       const LEAKED =
         "• <b>Путешествия</b>: <b>2798.61 EUR</b>\n• <b>Эда</b>: <b>625.\n\nWe have a conversation where the user repeatedly asks for totals per category. The assistant finally called get_expenses with summary_only true and got the data. However the final answer is incomplete. Need to correct.\n\nLet's produce final answer.• <b>Путешествия</b>: <b>2798.61 EUR</b>\n• <b>Еда</b>: <b>625.68 EUR</b>";
-      const CLEAN = '• <b>Путешествия</b>: <b>2798.61 EUR</b>\n• <b>Еда</b>: <b>625.68 EUR</b>';
+      const CLEAN = [
+        'Period: 2026-05-01 to 2026-05-31',
+        'Total: 3424.29 EUR',
+        '',
+        'Путешествия: 2798.61 EUR (1 ops) [2798.61 EUR]',
+        'Еда: 625.68 EUR (1 ops) [625.68 EUR]',
+      ].join('\n');
+      const NO_TOOLS_CLEAN = 'Недостаточно данных для ответа о расходах.';
+
+      beforeEach(() => {
+        mockExecuteTool.mockImplementation(async (name) =>
+          name === 'get_expenses'
+            ? { success: true, output: CLEAN }
+            : { success: false, error: 'Unexpected tool in reasoning-leak fixture' },
+        );
+      });
 
       it('re-runs once without the leaked text and returns the clean answer', async () => {
         mockToolCallRound(
@@ -93,8 +108,8 @@ describe('ExpenseBotAgent', () => {
             [{ text: string }]
           >;
           shownDuringRerun = edits.at(-1)?.[0].text ?? '';
-          callbacks.onTextDelta?.(CLEAN);
-          return makeTextResult(CLEAN);
+          callbacks.onTextDelta?.(NO_TOOLS_CLEAN);
+          return makeTextResult(NO_TOOLS_CLEAN);
         });
 
         await agent.run('mxtnr: а сколько на еду?', [], mockBot as unknown as Bot);
@@ -105,15 +120,15 @@ describe('ExpenseBotAgent', () => {
 
       it('a tool-free re-run answer still goes through the validator', async () => {
         mockStreamReturn([LEAKED]);
-        mockStreamReturn([CLEAN]);
+        mockStreamReturn([NO_TOOLS_CLEAN]);
 
         const result = await agent.run('mxtnr: а сколько на еду?', [], mockBot as unknown as Bot);
 
-        expect(result).toBe(CLEAN);
+        expect(result).toBe(NO_TOOLS_CLEAN);
         expect(mockAiStreamRound).toHaveBeenCalledTimes(2);
         // The leaked first answer is never validated; the clean re-run is, like any tool-free answer.
         expect(mockValidateResponse).toHaveBeenCalledTimes(1);
-        expect(mockValidateResponse.mock.calls[0]?.[0].response).toBe(CLEAN);
+        expect(mockValidateResponse.mock.calls[0]?.[0].response).toBe(NO_TOOLS_CLEAN);
       });
 
       it('a validator re-run that leaks reasoning gets the leak re-run too', async () => {
@@ -131,13 +146,15 @@ describe('ExpenseBotAgent', () => {
       });
 
       it('a leak after a write is re-run without tools, so the write never runs twice', async () => {
+        const receipt = 'Expense added: 5.00 EUR (EUR 5.00 EUR) in Еда on 2026-05-01. ID: 41';
+        mockExecuteTool.mockResolvedValueOnce({ success: true, output: receipt });
         mockToolCallRound('add_expense', '{"amount":5,"currency":"EUR","category":"Еда"}');
         mockStreamReturn([LEAKED]);
         // A tool-allowed re-run would repeat the write here.
         mockAiStreamRound.mockImplementation(async (opts, callbacks) => {
           if (opts.toolChoice === 'none') {
-            callbacks.onTextDelta?.('Записал 5 EUR в Еду.');
-            return makeTextResult('Записал 5 EUR в Еду.');
+            callbacks.onTextDelta?.(receipt);
+            return makeTextResult(receipt);
           }
           return {
             ...makeToolCallResult('add_expense'),
@@ -147,33 +164,48 @@ describe('ExpenseBotAgent', () => {
 
         const result = await agent.run('mxtnr: 5 евро еда', [], mockBot as unknown as Bot);
 
-        expect(result).toBe('Записал 5 EUR в Еду.');
+        expect(result).toBe(receipt);
         expect(mockExecuteTool).toHaveBeenCalledTimes(1);
         expect(getLastCallOpts().toolChoice).toBe('none');
       });
 
       it('after a forced answer the re-run stays tool-free', async () => {
         // Stall ladder spent (no provider left): the forced answer leaks reasoning.
+        const calculated = '5.00 EUR';
+        mockExecuteTool.mockImplementation(async (_name, input) => {
+          if (
+            input === null ||
+            typeof input !== 'object' ||
+            !('expression' in input) ||
+            typeof input.expression !== 'string'
+          ) {
+            throw new Error('Expected a calculator expression in the fixture');
+          }
+          return {
+            success: true,
+            output: `${Number.parseInt(input.expression, 10).toFixed(2)} EUR`,
+          };
+        });
         mockNextProvider.mockReturnValue(null);
         let forced = 0;
         let n = 0;
         mockAiStreamRound.mockImplementation(async (opts, callbacks) => {
           if (opts.toolChoice === 'none') {
             forced++;
-            const text = forced === 1 ? LEAKED : CLEAN;
+            const text = forced === 1 ? LEAKED : calculated;
             callbacks.onTextDelta?.(text);
             return makeTextResult(text);
           }
           n++;
           return {
             ...makeToolCallResult('calculate'),
-            toolCalls: [{ id: `c${n}`, name: 'calculate', arguments: `{"expression":"${n}"}` }],
+            toolCalls: [{ id: `c${n}`, name: 'calculate', arguments: `{"expression":"${n} EUR"}` }],
           };
         });
 
         const result = await agent.run('mxtnr: сумма в евро', [], mockBot as unknown as Bot);
 
-        expect(result).toBe(CLEAN);
+        expect(result).toBe(calculated);
         // The re-run goes straight to a forced round: no new tool rounds after the guard stopped them.
         const calls = mockAiStreamRound.mock.calls.map(([opts]) => opts.toolChoice);
         expect(calls.slice(-2)).toEqual(['none', 'none']);
@@ -181,9 +213,11 @@ describe('ExpenseBotAgent', () => {
         expect(n).toBe(5);
       });
 
-      it('re-runs only once: a second leak is surfaced and logged', async () => {
+      it('a repeated financial leak is logged and withheld after the single reasoning re-run', async () => {
         mockToolCallRound('get_expenses', '{"period":"2026-05","summary_only":true}');
         mockStreamReturn([LEAKED]);
+        mockStreamReturn([LEAKED]);
+        // The separate financial repair also fails; the checked tool summary must survive.
         mockStreamReturn([LEAKED]);
 
         const result = await agent.run(
@@ -192,8 +226,9 @@ describe('ExpenseBotAgent', () => {
           mockBot as unknown as Bot,
         );
 
-        expect(result).toBe(LEAKED);
-        expect(mockAiStreamRound).toHaveBeenCalledTimes(3);
+        expect(result).not.toContain('We have a conversation');
+        expect(result).toContain('Total: 3424.29 EUR');
+        expect(mockAiStreamRound).toHaveBeenCalledTimes(4);
         expect(logMock.warn).toHaveBeenCalledWith(
           expect.anything(),
           expect.stringContaining('still contains'),
@@ -615,11 +650,11 @@ describe('ExpenseBotAgent', () => {
       }
 
       it('nudges at round 4 and hands the run to the next model when round 5 repeats again', async () => {
-        const seen = mockStageRun('Итого: 9200 RSD');
+        const seen = mockStageRun(RSD_EXPENSES);
 
         const result = await agent.run('сделай отдельный calculate', [], mockBot as unknown as Bot);
 
-        expect(result).toBe('Итого: 9200 RSD');
+        expect(result).toBe(RSD_EXPENSES);
         // get_expenses + 3 identical calculate → nudge; the 4th ignores it → handoff; z.ai answers.
         expect(seen).toHaveLength(6);
         expect(seen[4]?.lastMessage).toContain('going in circles');
@@ -636,17 +671,18 @@ describe('ExpenseBotAgent', () => {
         ]);
       });
 
-      it('the forced final round forbids amounts that are not in the tool results and allows summing those that are', async () => {
+      it('the forced final round forbids unsupported amounts and manual sums of tool values', async () => {
         const seen = mockStageRun('Итого: 9200 RSD', false);
 
-        await agent.run('сделай отдельный calculate', [], mockBot as unknown as Bot);
+        const result = await agent.run('сделай отдельный calculate', [], mockBot as unknown as Bot);
+        expect(result).not.toContain('9200 RSD');
 
         const forced = seen.find((s) => s.toolChoice === 'none');
         expect(forced?.lastMessage).toContain(
           'Never write an amount or a currency that is not in the tool results',
         );
         expect(forced?.lastMessage).toContain(
-          'Adding up amounts that ARE in the tool results is allowed here',
+          'No arithmetic is allowed here, including adding amounts from tool results',
         );
       });
 
