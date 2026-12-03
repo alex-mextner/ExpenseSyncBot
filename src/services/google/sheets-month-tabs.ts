@@ -1,6 +1,6 @@
 /** Monthly budget tabs (Jan..Dec) inside the expense spreadsheet */
 
-import { google } from 'googleapis';
+import { google, type sheets_v4 } from 'googleapis';
 import { type CurrencyCode, isSupportedCurrency } from '../../config/constants';
 import { createLogger } from '../../utils/logger.ts';
 import { MONTH_ABBREVS, type MonthAbbr } from './month-abbr';
@@ -158,25 +158,46 @@ export async function createEmptyMonthTab(
   logger.info(`[SHEETS] Created empty month tab: ${month}`);
 }
 
-/** Readers share raw numeric parsing; destructive sync rejects any malformed categorized row. */
-function parseBudgetRows(rows: unknown[][], month: MonthAbbr, strict: boolean): BudgetRow[] {
+/** Empty cells stay absent; errors and other non-scalar values remain invalid. */
+function effectiveCellValue(cell?: sheets_v4.Schema$CellData): unknown {
+  const value = cell?.effectiveValue;
+  if (!value) return undefined;
+  if (value.numberValue != null) return value.numberValue;
+  if (value.stringValue != null) return value.stringValue;
+  if (value.boolValue != null) return value.boolValue;
+  return Object.keys(value).length === 0 ? undefined : value;
+}
+
+/** Category identity matches the formatted labels used by the existing Sheet writer. */
+function budgetCategory(cell?: sheets_v4.Schema$CellData): string | null | undefined {
+  const value = effectiveCellValue(cell);
+  const label = cell?.formattedValue?.trim();
+  if (!label && (value == null || (typeof value === 'string' && !value.trim()))) return undefined;
+  const validValue =
+    typeof value === 'string' || (typeof value === 'number' && Number.isFinite(value));
+  return validValue && label ? label : null;
+}
+
+/** Readers share raw monetary parsing; destructive sync rejects any malformed categorized row. */
+function parseBudgetRows(
+  rows: sheets_v4.Schema$RowData[],
+  month: MonthAbbr,
+  strict: boolean,
+): BudgetRow[] {
   const parsed: BudgetRow[] = [];
   for (const [index, row] of rows.entries()) {
-    const [categoryCell, limitCell, currencyCell] = row;
-    if (categoryCell == null || (typeof categoryCell === 'string' && !categoryCell.trim()))
-      continue;
+    const category = budgetCategory(row.values?.[0]);
+    if (category === undefined) continue;
     const location = `${month}!A${index + 2}:C${index + 2}`;
-    const category =
-      typeof categoryCell === 'string'
-        ? categoryCell.trim()
-        : typeof categoryCell === 'number' && Number.isFinite(categoryCell)
-          ? String(categoryCell)
-          : null;
     if (category === null) {
       if (strict)
-        throw new Error(`Invalid budget row ${location}: category must be text or a finite number`);
+        throw new Error(
+          `Invalid budget row ${location}: category must be text or a finite number with a displayed label`,
+        );
       continue;
     }
+    const limitCell = effectiveCellValue(row.values?.[1]);
+    const currencyCell = effectiveCellValue(row.values?.[2]);
 
     const limitText = typeof limitCell === 'string' ? limitCell.trim() : '';
     const limit =
@@ -222,22 +243,37 @@ export async function readMonthBudget(
   try {
     const request = {
       spreadsheetId,
-      range: `${month}!A2:C`,
-      // Every budget writer needs the numeric cell value, independent of locale/display format.
-      valueRenderOption: 'UNFORMATTED_VALUE',
+      ranges: [`${month}!A2:C`],
+      // One snapshot binds displayed category identity to exact monetary cell values.
+      fields:
+        'sheets(properties(title),data(startRow,startColumn,rowData(values(effectiveValue,formattedValue))))',
     };
     const response = await withSheetsRetry(
       () =>
         options?.signal
-          ? sheets.spreadsheets.values.get(request, { signal: options.signal })
-          : sheets.spreadsheets.values.get(request),
+          ? sheets.spreadsheets.get(request, { signal: options.signal })
+          : sheets.spreadsheets.get(request),
       `readMonthBudget ${month}`,
       options?.signal ? { signal: options.signal } : undefined,
     );
     options?.signal?.throwIfAborted();
 
-    const rows = response.data.values ?? [];
-    return parseBudgetRows(rows, month, options?.strict ?? false);
+    const sheet = response.data.sheets?.find((item) => item.properties?.title === month);
+    const grid = sheet?.data?.[0];
+    if (
+      !Array.isArray(sheet?.data) ||
+      sheet.data.length !== 1 ||
+      !grid ||
+      grid.startRow !== 1 ||
+      (grid.startColumn ?? 0) !== 0 ||
+      (grid.rowData !== undefined && !Array.isArray(grid.rowData))
+    ) {
+      throw new Error(
+        `Invalid budget snapshot for ${month}!A2:C: requested grid is missing or incomplete`,
+      );
+    }
+    // A present requested grid with no rowData is a legitimate empty range.
+    return parseBudgetRows(grid.rowData ?? [], month, options?.strict ?? false);
   } catch (err) {
     logger.error({ err }, `[SHEETS] readMonthBudget failed for ${month}`);
     if (options?.strict || options?.signal?.aborted) throw err;

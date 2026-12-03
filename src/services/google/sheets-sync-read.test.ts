@@ -1,6 +1,7 @@
 /** Auto-sync reads must distinguish unavailable Sheets from genuinely empty data. */
 import { beforeEach, expect, test } from 'bun:test';
 import {
+  logMock,
   mockSpreadsheetsGet,
   mockValuesGet,
   resetSheetsMocks,
@@ -21,10 +22,11 @@ test('strict month lookup propagates a failed read instead of reporting an absen
 
 test('strict budget read propagates a failed read instead of an empty deletion snapshot', async () => {
   const error = new Error('Sheets unavailable');
-  mockValuesGet.mockRejectedValue(error);
+  mockSpreadsheetsGet.mockRejectedValue(error);
   await expect(readMonthBudget(TEST_CONN, TEST_SPREADSHEET, 'Nov', { strict: true })).rejects.toBe(
     error,
   );
+  expect(logMock.error).toHaveBeenCalled();
 });
 
 test('expense source forwards cancellation and refuses a response received after abort', async () => {
@@ -44,10 +46,10 @@ test('expense source forwards cancellation and refuses a response received after
 test('budget source forwards cancellation and refuses a response received after abort', async () => {
   const controller = new AbortController();
   let requestOptions: unknown;
-  mockValuesGet.mockImplementation(async (_params, options) => {
+  mockSpreadsheetsGet.mockImplementation(async (_params, options) => {
     requestOptions = options;
     controller.abort(new Error('expired sync'));
-    return { data: { values: [] } };
+    return { data: { sheets: [] } };
   });
   await expect(
     readMonthBudget(TEST_CONN, TEST_SPREADSHEET, 'Nov', {
@@ -56,4 +58,5 @@ test('budget source forwards cancellation and refuses a response received after 
     }),
   ).rejects.toThrow('expired sync');
   expect(requestOptions).toMatchObject({ signal: controller.signal });
+  expect(logMock.error).toHaveBeenCalled();
 });
