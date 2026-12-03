@@ -222,12 +222,12 @@ describe('handleAdviceCommand — stream abort safety', () => {
     expect(opts.temperature).toBe(0.6);
   });
 
-  test('propagates text deltas to the status writer and finalizes the cleaned advice', async () => {
+  test('holds text deltas until validation and finalizes the cleaned advice', async () => {
     successfulStream(['Ситуация', ' нормальная']);
 
     await handleAdviceCommand(fakeCtx(), fakeGroup());
 
-    expect(writerCalls.appended).toEqual(['Ситуация', ' нормальная']);
+    expect(writerCalls.appended).toEqual([]);
     expect(writerCalls.finalized).toHaveLength(1);
     expect(writerCalls.finalized[0]).toContain('Финансовый обзор');
     expect(writerCalls.finalized[0]).toContain('Ситуация нормальная');
@@ -321,7 +321,8 @@ describe('handleAdviceCommand — validation and logging', () => {
     await handleAdviceCommand(fakeCtx(), fakeGroup());
 
     expect(mockAdviceLogs.create).not.toHaveBeenCalled();
-    // Writer is closed without finalize (streamed placeholder is deleted)
+    // Rejected text never reaches the writer; only its placeholder is removed.
+    expect(writerCalls.appended).toEqual([]);
     expect(writerCalls.finalized).toHaveLength(0);
     expect(writerCalls.closed).toBeGreaterThanOrEqual(1);
     expect(logMock.warn).toHaveBeenCalled();

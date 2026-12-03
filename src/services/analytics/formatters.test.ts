@@ -80,6 +80,7 @@ function makeBurnRate(overrides: Partial<BudgetBurnRate> = {}): BudgetBurnRate {
     daily_burn_rate: 16.67,
     projected_total: 500,
     projected_overshoot: 0,
+    forecast_available: true,
     runway_days: 15,
     status: 'on_track',
     ...overrides,
