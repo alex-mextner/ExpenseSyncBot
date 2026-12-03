@@ -13,10 +13,13 @@ export class ChatMessageRepository {
    * Create new chat message
    */
   create(data: CreateChatMessageData): ChatMessage {
-    const query = this.db.query<ChatMessage, [number, number, string, string, number | null]>(`
-      INSERT INTO chat_messages (group_id, user_id, role, content, message_thread_id)
-      VALUES (?, ?, ?, ?, ?)
-      RETURNING id, group_id, user_id, role, content, message_thread_id, created_at
+    const query = this.db.query<
+      ChatMessage,
+      [number, number, string, string, number | null, string | null]
+    >(`
+      INSERT INTO chat_messages (group_id, user_id, role, content, message_thread_id, user_content)
+      VALUES (?, ?, ?, ?, ?, ?)
+      RETURNING id, group_id, user_id, role, content, message_thread_id, user_content, created_at
     `);
 
     const result = query.get(
@@ -25,6 +28,7 @@ export class ChatMessageRepository {
       data.role,
       data.content,
       data.message_thread_id ?? null,
+      data.role === 'user' ? (data.user_content ?? null) : null,
     );
 
     if (!result) {

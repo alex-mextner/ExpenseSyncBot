@@ -1,12 +1,13 @@
 /** Native OMR totals and foreign subtotal conversion must retain one-baisa amounts. */
 import { afterAll, afterEach, beforeEach, describe, expect, spyOn, test } from 'bun:test';
+import Big from 'big.js';
 import * as converter from './converter';
 import { expenseAmountInCurrency, sumExpensesInCurrency } from './totals';
 
-const convertSpy = spyOn(converter, 'convertCurrency');
+const convertSpy = spyOn(converter, 'convertCurrencyBig');
 
 beforeEach(() => {
-  convertSpy.mockImplementation((amount) => amount * 2);
+  convertSpy.mockImplementation((amount) => amount.times(2));
 });
 afterEach(() => convertSpy.mockClear());
 afterAll(() => convertSpy.mockRestore());
@@ -31,14 +32,14 @@ describe('original-currency OMR totals', () => {
     ];
     expect(sumExpensesInCurrency(expenses, 'OMR')).toBe(0.041);
     expect(convertSpy).toHaveBeenCalledTimes(1);
-    expect(convertSpy).toHaveBeenCalledWith(0.02, 'EUR', 'OMR');
+    expect(convertSpy).toHaveBeenCalledWith(new Big('0.02'), 'EUR', 'OMR');
   });
 
   test('retains stored-EUR normalization for other display currencies', () => {
     expect(
       sumExpensesInCurrency([{ amount: 1.234, currency: 'OMR', eur_amount: 2.86 }], 'GEL'),
     ).toBe(5.72);
-    expect(convertSpy).toHaveBeenCalledWith(2.86, 'EUR', 'GEL');
+    expect(convertSpy).toHaveBeenCalledWith(new Big('2.86'), 'EUR', 'GEL');
   });
 });
 
@@ -69,6 +70,6 @@ describe('native travel-currency totals', () => {
     ];
     expect(sumExpensesInCurrency(expenses, currency)).toBe(3.59);
     expect(convertSpy).toHaveBeenCalledTimes(1);
-    expect(convertSpy).toHaveBeenCalledWith(0.02, 'EUR', currency);
+    expect(convertSpy).toHaveBeenCalledWith(new Big('0.02'), 'EUR', currency);
   });
 });
