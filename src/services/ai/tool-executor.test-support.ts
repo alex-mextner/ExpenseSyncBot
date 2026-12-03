@@ -224,7 +224,9 @@ mock.module('../budget-manager', () => ({
 }));
 
 // Mock budget sync — prevents dynamic import from pulling in sheets
-export const mockEnsureFreshBudgets = mock(() => Promise.resolve());
+export const mockEnsureFreshBudgets = mock(
+  (): Promise<boolean | undefined> => Promise.resolve(undefined),
+);
 export const mockSilentSyncBudgets = mock(() => Promise.resolve(0));
 mock.module('../../bot/services/budget-sync', () => ({
   ensureFreshBudgets: mockEnsureFreshBudgets,

@@ -31,6 +31,7 @@ import { executeBatchItems, isBatchInput } from './batch';
 import { executeGetBudgets } from './tool-executor/budgets-report';
 import { executeGetExpenses } from './tool-executor/expenses-report';
 import { executeGetTechnicalAnalysis } from './tool-executor/technical-analysis';
+import { SYNCING_READ_TOOL_NAMES } from './tools';
 import type { AgentContext, ToolResult } from './types';
 
 const logger = createLogger('tool-executor');
@@ -41,6 +42,11 @@ interface ToolCall {
 }
 
 type ToolHandler = (call: ToolCall) => ToolResult | Promise<ToolResult>;
+
+/** The requested operation stopped before its writes; preceding sync is tracked separately. */
+function rejectBeforeWrite(error: string): ToolResult {
+  return { success: false, error, operationNotRun: true };
+}
 
 const TOOL_HANDLERS: Record<string, ToolHandler> = {
   get_expenses: ({ input, ctx }) => executeGetExpenses(input, ctx),
@@ -74,15 +80,16 @@ const BUDGET_SYNC_TOOLS = ['get_budgets', 'set_budget', 'delete_budget'];
 
 // The sync modules are imported lazily so the bot command layer stays out of this module's
 // static import graph.
-async function syncBeforeTool(name: string, groupId: number): Promise<void> {
+async function syncBeforeTool(name: string, groupId: number): Promise<boolean | undefined> {
   if (EXPENSE_SYNC_TOOLS.includes(name)) {
     const { ensureFreshExpenses } = await import('../../bot/commands/sync');
-    await ensureFreshExpenses(groupId);
+    return ensureFreshExpenses(groupId);
   }
   if (BUDGET_SYNC_TOOLS.includes(name)) {
     const { ensureFreshBudgets } = await import('../../bot/services/budget-sync');
-    await ensureFreshBudgets(groupId);
+    return ensureFreshBudgets(groupId);
   }
+  return false;
 }
 
 /**
@@ -93,19 +100,30 @@ export async function executeTool(
   input: Record<string, unknown>,
   ctx: AgentContext,
 ): Promise<ToolResult> {
+  let syncedDataChanged: boolean | undefined;
   try {
-    await syncBeforeTool(name, ctx.groupId);
+    syncedDataChanged = await syncBeforeTool(name, ctx.groupId);
 
     // hasOwn: a tool named "constructor" or "toString" must stay unknown, not hit Object.prototype.
     if (!Object.hasOwn(TOOL_HANDLERS, name)) {
-      return { success: false, error: `Unknown tool: ${name}` };
+      return rejectBeforeWrite(`Unknown tool: ${name}`);
     }
-    return await (TOOL_HANDLERS[name] as ToolHandler)({ input, ctx });
+    const result = await (TOOL_HANDLERS[name] as ToolHandler)({ input, ctx });
+    if (syncedDataChanged === true) return { ...result, dataChanged: true };
+    // A no-change sync says nothing about a subsequent write or an unknown partial result.
+    if (
+      syncedDataChanged === false &&
+      (SYNCING_READ_TOOL_NAMES[name] || result.operationNotRun === true)
+    ) {
+      return { ...result, dataChanged: false };
+    }
+    return result;
   } catch (error) {
     logger.error({ err: error }, `[TOOL] Error executing ${name}`);
     return {
       success: false,
       error: getErrorMessage(error),
+      ...(syncedDataChanged === true ? { dataChanged: true } : {}),
     };
   }
 }
@@ -163,21 +181,20 @@ async function executeUpdateGroupSetting(
   const rawValue = input['value'];
 
   if (typeof settingKey !== 'string' || !settingKey) {
-    return { success: false, error: 'Не указано, какую настройку менять.' };
+    return rejectBeforeWrite('Не указано, какую настройку менять.');
   }
   if (typeof rawValue !== 'string') {
-    return { success: false, error: 'Значение настройки должно быть строкой.' };
+    return rejectBeforeWrite('Значение настройки должно быть строкой.');
   }
   if (!isEditableGroupSettingKey(settingKey)) {
-    return {
-      success: false,
-      error: `Неизвестная настройка "${settingKey}". Доступны: ${Object.keys(GROUP_SETTINGS).join(', ')}.`,
-    };
+    return rejectBeforeWrite(
+      `Неизвестная настройка "${settingKey}". Доступны: ${Object.keys(GROUP_SETTINGS).join(', ')}.`,
+    );
   }
 
   const group = database.groups.findById(ctx.groupId);
   if (!group) {
-    return { success: false, error: 'Группа не найдена.' };
+    return rejectBeforeWrite('Группа не найдена.');
   }
 
   const def = GROUP_SETTINGS[settingKey];
@@ -209,7 +226,7 @@ async function executeSetBudget(
   }
 
   if (Array.isArray(input['items'])) {
-    return { success: false, error: 'items array is empty' };
+    return rejectBeforeWrite('items array is empty');
   }
 
   return executeSetBudgetSingle(input, ctx);
@@ -224,18 +241,17 @@ async function executeSetBudgetSingle(
   const month = (input['month'] as string) || format(new Date(), 'yyyy-MM');
 
   if (!category) {
-    return { success: false, error: 'category is required' };
+    return rejectBeforeWrite('category is required');
   }
   if (amount === undefined || amount === null || amount < 0 || Number.isNaN(amount)) {
-    return {
-      success: false,
-      error: `Invalid amount "${amount}" — must be a non-negative number (0 to disable a budget category)`,
-    };
+    return rejectBeforeWrite(
+      `Invalid amount "${amount}" — must be a non-negative number (0 to disable a budget category)`,
+    );
   }
 
   const group = database.groups.findById(ctx.groupId);
   if (!group) {
-    return { success: false, error: 'Group not found' };
+    return rejectBeforeWrite('Group not found');
   }
 
   const currency = (input['currency'] as CurrencyCode) || group.default_currency;
@@ -284,7 +300,7 @@ async function executeDeleteBudget(
   }
 
   if (Array.isArray(rawCategory)) {
-    return { success: false, error: 'category array is empty' };
+    return rejectBeforeWrite('category array is empty');
   }
 
   const category = rawCategory as string;
@@ -297,7 +313,7 @@ async function executeDeleteBudgetSingle(
   ctx: AgentContext,
 ): Promise<ToolResult> {
   if (!category) {
-    return { success: false, error: 'category is required' };
+    return rejectBeforeWrite('category is required');
   }
 
   const result = await getBudgetManager().delete({ groupId: ctx.groupId, category, month });
@@ -325,7 +341,7 @@ async function executeAddExpense(
   }
 
   if (Array.isArray(input['items'])) {
-    return { success: false, error: 'items array is empty' };
+    return rejectBeforeWrite('items array is empty');
   }
 
   return executeAddExpenseSingle(input, ctx);
@@ -341,12 +357,12 @@ async function executeAddExpenseSingle(
   const date = (input['date'] as string) || format(new Date(), 'yyyy-MM-dd');
 
   if (!amount || amount <= 0 || !category) {
-    return { success: false, error: 'Invalid amount or category' };
+    return rejectBeforeWrite('Invalid amount or category');
   }
 
   const group = database.groups.findById(ctx.groupId);
   if (!group) {
-    return { success: false, error: 'Group not found' };
+    return rejectBeforeWrite('Group not found');
   }
 
   const currency = (input['currency'] as CurrencyCode) || group.default_currency;
@@ -396,7 +412,7 @@ async function executeDeleteExpense(
   }
 
   if (Array.isArray(rawId)) {
-    return { success: false, error: 'expense_id array is empty' };
+    return rejectBeforeWrite('expense_id array is empty');
   }
 
   return executeDeleteExpenseSingle(rawId as number, ctx);
@@ -407,17 +423,17 @@ async function executeDeleteExpenseSingle(
   ctx: AgentContext,
 ): Promise<ToolResult> {
   if (!expenseId) {
-    return { success: false, error: 'expense_id is required' };
+    return rejectBeforeWrite('expense_id is required');
   }
 
   // SECURITY: Verify expense belongs to this group
   const expense = database.expenses.findById(expenseId);
   if (!expense) {
-    return { success: false, error: `Expense with ID ${expenseId} not found` };
+    return rejectBeforeWrite(`Expense with ID ${expenseId} not found`);
   }
 
   if (expense.group_id !== ctx.groupId) {
-    return { success: false, error: 'Access denied: expense belongs to a different group' };
+    return rejectBeforeWrite('Access denied: expense belongs to a different group');
   }
 
   // Remove the matching row from Google Sheets BEFORE deleting from DB.
@@ -492,7 +508,7 @@ async function executeSyncFromSheets(ctx: AgentContext): Promise<ToolResult> {
 async function executeSyncBudgets(ctx: AgentContext): Promise<ToolResult> {
   const group = database.groups.findById(ctx.groupId);
   if (!group || !group.google_refresh_token || !group.spreadsheet_id) {
-    return { success: false, error: 'Google Sheets not connected' };
+    return rejectBeforeWrite('Google Sheets not connected');
   }
 
   try {
@@ -512,7 +528,7 @@ function executeSetCustomPrompt(input: Record<string, unknown>, ctx: AgentContex
   const mode = (input['mode'] as string) ?? 'set';
 
   if (prompt === undefined) {
-    return { success: false, error: 'prompt is required' };
+    return rejectBeforeWrite('prompt is required');
   }
 
   let newPrompt: string | null;
@@ -541,7 +557,7 @@ async function executeManageCategory(
   const rawName = input['name'];
 
   if (!action) {
-    return { success: false, error: 'action is required' };
+    return rejectBeforeWrite('action is required');
   }
 
   if (isBatchInput(rawName)) {
@@ -552,7 +568,7 @@ async function executeManageCategory(
   }
 
   if (Array.isArray(rawName)) {
-    return { success: false, error: 'name array is empty' };
+    return rejectBeforeWrite('name array is empty');
   }
 
   return executeManageCategorySingle(action, rawName as string, ctx);
@@ -560,7 +576,7 @@ async function executeManageCategory(
 
 function executeManageCategorySingle(action: string, name: string, ctx: AgentContext): ToolResult {
   if (!name) {
-    return { success: false, error: 'name is required' };
+    return rejectBeforeWrite('name is required');
   }
 
   if (action === 'create') {
@@ -575,13 +591,13 @@ function executeManageCategorySingle(action: string, name: string, ctx: AgentCon
   if (action === 'delete') {
     const existing = database.categories.findByName(ctx.groupId, name);
     if (!existing) {
-      return { success: false, error: `Category "${name}" not found.` };
+      return rejectBeforeWrite(`Category "${name}" not found.`);
     }
     database.categories.delete(existing.id);
     return { success: true, output: `Category "${existing.name}" deleted.` };
   }
 
-  return { success: false, error: `Unknown action: ${action}` };
+  return rejectBeforeWrite(`Unknown action: ${action}`);
 }
 
 /**
@@ -846,7 +862,7 @@ async function executeManageRecurringPattern(
   const action = input['action'] as string;
 
   if (!action) {
-    return { success: false, error: 'action is required' };
+    return rejectBeforeWrite('action is required');
   }
 
   if (isBatchInput(rawPatternId)) {
@@ -857,7 +873,7 @@ async function executeManageRecurringPattern(
   }
 
   if (Array.isArray(rawPatternId)) {
-    return { success: false, error: 'pattern_id array is empty' };
+    return rejectBeforeWrite('pattern_id array is empty');
   }
 
   return executeManageRecurringPatternSingle(rawPatternId as number, action, ctx);
@@ -869,16 +885,16 @@ function executeManageRecurringPatternSingle(
   ctx: AgentContext,
 ): ToolResult {
   if (!patternId) {
-    return { success: false, error: 'pattern_id is required' };
+    return rejectBeforeWrite('pattern_id is required');
   }
 
   const pattern = database.recurringPatterns.findById(patternId);
   if (!pattern) {
-    return { success: false, error: `Pattern with ID ${patternId} not found` };
+    return rejectBeforeWrite(`Pattern with ID ${patternId} not found`);
   }
 
   if (pattern.group_id !== ctx.groupId) {
-    return { success: false, error: 'Access denied: pattern belongs to a different group' };
+    return rejectBeforeWrite('Access denied: pattern belongs to a different group');
   }
 
   switch (action) {
@@ -895,10 +911,9 @@ function executeManageRecurringPatternSingle(
       database.recurringPatterns.delete(patternId);
       return { success: true, output: `Pattern "${pattern.category}" deleted.` };
     default:
-      return {
-        success: false,
-        error: `Unknown action: ${action}. Use "pause", "resume", "dismiss", or "delete".`,
-      };
+      return rejectBeforeWrite(
+        `Unknown action: ${action}. Use "pause", "resume", "dismiss", or "delete".`,
+      );
   }
 }
 
@@ -906,7 +921,7 @@ function executeManageRecurringPatternSingle(
 
 function executeRenderTable(input: Record<string, unknown>, ctx: AgentContext): ToolResult {
   if (!ctx.sendPhoto) {
-    return { success: false, error: 'Image rendering not available in this context.' };
+    return rejectBeforeWrite('Image rendering not available in this context.');
   }
 
   const title = input['title'] as string;
@@ -914,17 +929,15 @@ function executeRenderTable(input: Record<string, unknown>, ctx: AgentContext): 
   const caption = input['caption'] as string | undefined;
 
   if (!title || !markdown) {
-    return { success: false, error: 'title and markdown are required' };
+    return rejectBeforeWrite('title and markdown are required');
   }
 
   // Validate markdown table structure before firing off the render
   const hasTable = marked.lexer(markdown).some((t) => t.type === 'table');
   if (!hasTable) {
-    return {
-      success: false,
-      error:
-        'Invalid markdown table: could not parse headers. Expected format: "| Col1 | Col2 |\\n|---|---|\\n| v1 | v2 |"',
-    };
+    return rejectBeforeWrite(
+      'Invalid markdown table: could not parse headers. Expected format: "| Col1 | Col2 |\\n|---|---|\\n| v1 | v2 |"',
+    );
   }
 
   const sendPhoto = ctx.sendPhoto;
@@ -943,7 +956,7 @@ async function executeSendFeedback(
   ctx: AgentContext,
 ): Promise<ToolResult> {
   const message = input['message'] as string;
-  if (!message) return { success: false, error: 'message is required' };
+  if (!message) return rejectBeforeWrite('message is required');
 
   const { sendFeedback } = await import('../feedback');
   const result = await sendFeedback({
