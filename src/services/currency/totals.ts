@@ -1,44 +1,44 @@
-/** Display totals preserve native amounts for new currencies and stored EUR for foreign expenses. */
+/** Display totals preserve original amounts and round exact foreign conversion only at output. */
 import Big from 'big.js';
 import { BASE_CURRENCY, type CurrencyCode, getCurrencyPrecision } from '../../config/constants';
 import type { Expense } from '../../database/types';
-import { convertCurrency } from './converter';
+import { convertCurrencyBig } from './converter';
 
 type ExpenseAmounts = Pick<Expense, 'amount' | 'currency' | 'eur_amount'>;
 
-/** New currencies preserve native amounts; older currencies retain their existing EUR-based reports. */
-export function usesOriginalCurrencyAmounts(currency: CurrencyCode): boolean {
-  return ['GEL', 'OMR', 'THB', 'MYR', 'KHR', 'TRY'].includes(currency);
-}
-
-/** Individual display values for statistics such as minimum, maximum and median. */
+/** Same-currency values must never be reconstructed from rounded EUR cents. */
 export function expenseAmountInCurrency(
   expense: ExpenseAmounts,
   displayCurrency: CurrencyCode,
 ): number {
-  if (usesOriginalCurrencyAmounts(displayCurrency) && expense.currency === displayCurrency)
-    return expense.amount;
-  return convertCurrency(expense.eur_amount, BASE_CURRENCY, displayCurrency);
+  if (expense.currency === displayCurrency) return expense.amount;
+  return convertCurrencyBig(new Big(expense.eur_amount), BASE_CURRENCY, displayCurrency)
+    .round(getCurrencyPrecision(displayCurrency))
+    .toNumber();
 }
 
-/** Convert only the foreign EUR subtotal; never reconstruct native travel-currency amounts from rounded EUR cents. */
-export function sumExpensesInCurrency(
+/** Keep decimal precision for both totals and later operations such as monthly averaging. */
+export function sumExpensesInCurrencyBig(
   expenses: readonly ExpenseAmounts[],
   displayCurrency: CurrencyCode,
-): number {
-  if (!usesOriginalCurrencyAmounts(displayCurrency)) {
-    const totalEur = expenses.reduce((total, expense) => total + expense.eur_amount, 0);
-    return convertCurrency(totalEur, BASE_CURRENCY, displayCurrency);
-  }
-
+): Big {
   let nativeAmount = new Big(0);
   let foreignEur = new Big(0);
   for (const expense of expenses) {
     if (expense.currency === displayCurrency) nativeAmount = nativeAmount.plus(expense.amount);
     else foreignEur = foreignEur.plus(expense.eur_amount);
   }
-  const foreignAmount = foreignEur.eq(0)
-    ? 0
-    : convertCurrency(foreignEur.toNumber(), BASE_CURRENCY, displayCurrency);
-  return nativeAmount.plus(foreignAmount).round(getCurrencyPrecision(displayCurrency)).toNumber();
+  return foreignEur.eq(0)
+    ? nativeAmount
+    : nativeAmount.plus(convertCurrencyBig(foreignEur, BASE_CURRENCY, displayCurrency));
+}
+
+/** Add native amounts exactly; convert the foreign EUR subtotal once and round the final total. */
+export function sumExpensesInCurrency(
+  expenses: readonly ExpenseAmounts[],
+  displayCurrency: CurrencyCode,
+): number {
+  return sumExpensesInCurrencyBig(expenses, displayCurrency)
+    .round(getCurrencyPrecision(displayCurrency))
+    .toNumber();
 }
