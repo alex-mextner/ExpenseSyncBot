@@ -48,17 +48,37 @@ describe('ExpenseBotAgent', () => {
     const streamCalls = () => mockAiStreamRound.mock.calls.map(([opts]) => opts);
     const shownTexts = () => JSON.stringify(mockBot.api.editMessageText.mock.calls);
 
+    function mockRsdConversions(): void {
+      // Fixed fixture quote: 100 RSD per EUR; every successful result is distinct.
+      mockExecuteTool.mockImplementation(async (name, input) => {
+        if (
+          name !== 'calculate' ||
+          typeof input !== 'object' ||
+          input === null ||
+          !('expression' in input) ||
+          typeof input.expression !== 'string' ||
+          !('target_currency' in input) ||
+          input.target_currency !== 'EUR'
+        )
+          throw new Error('Unexpected calculator fixture input');
+        const match = /^(\d+) RSD$/.exec(input.expression);
+        if (!match) throw new Error('Expected a native RSD fixture amount');
+        return { success: true, output: `${(Number(match[1]) / 100).toFixed(2)} EUR` };
+      });
+    }
+
     beforeEach(() => {
       resetStallGuardMocks();
     });
 
     it('nudges after 4 one-at-a-time conversions, hands off twice, then forces the answer', async () => {
       const mentionAgent = new ExpenseBotAgent('key', makeCtx({ isMention: true }));
-      const seen = mockOneConversionPerRound('Итого: 1 639 EUR');
+      const seen = mockOneConversionPerRound('0.13 EUR');
+      mockRsdConversions();
 
       const result = await mentionAgent.run('Сумма в евро', [], mockBot as unknown as Bot);
 
-      expect(result).toBe('Итого: 1 639 EUR');
+      expect(result).toBe('0.13 EUR');
       const calls = streamCalls();
       expect(calls).toHaveLength(14);
       // Nudge after round 4: same provider, a [SYSTEM] note after the tool result.
@@ -102,12 +122,13 @@ describe('ExpenseBotAgent', () => {
     });
 
     it('forces the answer instead of handing off when no other provider is left', async () => {
-      mockOneConversionPerRound('Итого');
+      mockOneConversionPerRound('0.05 EUR');
+      mockRsdConversions();
       mockNextProvider.mockReturnValue(null);
 
       const result = await agent.run('Сумма в евро', [], mockBot as unknown as Bot);
 
-      expect(result).toBe('Итого');
+      expect(result).toBe('0.05 EUR');
       const calls = streamCalls();
       // Nudge after round 4; round 5 ignores it and, with no provider left, the forced round runs.
       expect(calls).toHaveLength(6);
@@ -124,23 +145,37 @@ describe('ExpenseBotAgent', () => {
       let n = 0;
       mockAiStreamRound.mockImplementation(async (opts, callbacks) => {
         if (opts.toolChoice === 'none') {
-          callbacks.onTextDelta?.('Добавил 40');
-          return makeTextResult('Добавил 40');
+          callbacks.onTextDelta?.('Сохранённые записи подтверждены.');
+          return makeTextResult('Сохранённые записи подтверждены.');
         }
         n++;
         return {
           ...makeToolCallResult('add_expense'),
-          toolCalls: [{ id: `c${n}`, name: 'add_expense', arguments: `{"n":${n}}` }],
+          toolCalls: [
+            {
+              id: `c${n}`,
+              name: 'add_expense',
+              arguments: `{"amount":1,"currency":"RSD","category":"Еда","comment":"expense ${n}"}`,
+            },
+          ],
         };
       });
-      mockExecuteTool.mockImplementation(async (_name, input) => ({
+      let saved = 0;
+      mockExecuteTool.mockImplementation(async () => ({
         success: true,
-        output: `added ${JSON.stringify(input)}`,
+        output: `Expense added: 1.00 RSD (EUR 0.01 EUR) in Еда on 2026-11-15. ID: ${++saved}`,
       }));
 
-      const result = await agent.run('добавь всё', [], mockBot as unknown as Bot);
+      const result = await agent.run(
+        'Добавь 40 расходов на еду по 1 RSD.',
+        [],
+        mockBot as unknown as Bot,
+      );
 
-      expect(result).toBe('Добавил 40');
+      expect(result).toContain('Сохранённые записи подтверждены.');
+      expect([...result.matchAll(/\bID: (\d+)\b/g)].map((match) => Number(match[1]))).toEqual(
+        Array.from({ length: 40 }, (_, index) => index + 1),
+      );
       expect(mockExecuteTool).toHaveBeenCalledTimes(40);
       expect(streamCalls()).toHaveLength(41);
       expect(getLastCallOpts().toolChoice).toBe('none');
@@ -301,24 +336,27 @@ describe('ExpenseBotAgent', () => {
           throw Object.assign(new Error('unavailable'), { status: 503 });
         }
         if (n === 8) {
-          callbacks.onTextDelta?.('Итого');
-          return { ...makeTextResult('Итого'), providerUsed: provider };
+          callbacks.onTextDelta?.('0.08 EUR');
+          return { ...makeTextResult('0.08 EUR'), providerUsed: provider };
         }
         n++;
         return {
           ...makeToolCallResult('calculate'),
-          toolCalls: [{ id: `c${n}`, name: 'calculate', arguments: `{"expression":"${n} RSD"}` }],
+          toolCalls: [
+            {
+              id: `c${n}`,
+              name: 'calculate',
+              arguments: `{"expression":"${n} RSD","target_currency":"EUR"}`,
+            },
+          ],
           providerUsed: provider,
         };
       });
-      mockExecuteTool.mockImplementation(async (_name, input) => ({
-        success: true,
-        output: `= ${JSON.stringify(input)}`,
-      }));
+      mockRsdConversions();
 
       const result = await agent.run('Сумма в евро', [], mockBot as unknown as Bot);
 
-      expect(result).toBe('Итого');
+      expect(result).toBe('0.08 EUR');
       // Handoff after round 8, then a 503 and a retry: the retry still skips Groq.
       expect(getLastCallOpts().excludeProviders).toEqual(['Groq (gpt-oss-120b)']);
       expect(logMock.warn).toHaveBeenCalledWith(expect.stringContaining('retrying'));
@@ -399,18 +437,27 @@ describe('ExpenseBotAgent', () => {
 
     // HYP-1717: the tool-round time limit also bounds tool execution, not only the model call.
     it('skips the remaining tool calls of a round once the final-round reserve is reached', async () => {
+      const receipt = 'Expense added: 5.00 EUR (EUR 5.00 EUR) in Еда on 2026-11-15. ID: 41';
       let clock = 0;
       spyOn(agent as unknown as { now: () => number }, 'now').mockImplementation(() => clock);
       const seen: string[] = [];
       mockAiStreamRound.mockImplementation(async (opts, callbacks) => {
         if (opts.toolChoice === 'none') {
           seen.push(JSON.stringify(opts.messages.filter((m) => m.role === 'tool')));
-          callbacks.onTextDelta?.('Добавил одну');
-          return makeTextResult('Добавил одну');
+          callbacks.onTextDelta?.(receipt);
+          return makeTextResult(receipt);
         }
         const calls = [
-          { id: 'a1', name: 'add_expense', arguments: '{"n":1}' },
-          { id: 'a2', name: 'add_expense', arguments: '{"n":2}' },
+          {
+            id: 'a1',
+            name: 'add_expense',
+            arguments: '{"amount":5,"currency":"EUR","category":"Еда"}',
+          },
+          {
+            id: 'a2',
+            name: 'add_expense',
+            arguments: '{"amount":7,"currency":"EUR","category":"Еда"}',
+          },
         ];
         return {
           text: '',
@@ -428,17 +475,23 @@ describe('ExpenseBotAgent', () => {
           providerUsed: 'mock',
         } satisfies StreamRoundResult;
       });
-      mockExecuteTool.mockImplementation(async (_name, input) => {
+      mockExecuteTool.mockImplementation(async () => {
         clock = 196_000; // the first, slow write ends inside the reserve
-        return { success: true, output: `added ${JSON.stringify(input)}` };
+        return { success: true, output: receipt };
       });
 
-      const result = await agent.run('добавь две', [], mockBot as unknown as Bot);
+      const result = await agent.run(
+        'Добавь Еда 5 EUR и Еда 7 EUR.',
+        [],
+        mockBot as unknown as Bot,
+      );
 
-      expect(result).toBe('Добавил одну');
+      expect(result).toContain(receipt);
+      expect(result).toContain('Not run: no time left');
+      expect(shownTexts()).toContain('Not run: no time left');
       expect(mockExecuteTool).toHaveBeenCalledTimes(1);
       // The skipped call still gets a tool message (every tool_call id needs one), saying why.
-      expect(seen[0]).toContain('added {\\"n\\":1}');
+      expect(seen[0]).toContain(receipt);
       expect(seen[0]).toContain('Not run: no time left');
       // Every tool_call id of the assistant message has exactly one tool reply.
       const history = getLastCallOpts().messages;
@@ -457,16 +510,17 @@ describe('ExpenseBotAgent', () => {
         clock = 199_000;
         return { message_id: 1, chat: { id: 1 }, date: 0, text: '' };
       });
-      mockToolCallRound('add_expense', '{"amount":5}');
+      mockToolCallRound('add_expense', '{"amount":5,"currency":"EUR","category":"Еда"}');
       mockAiStreamRound.mockImplementationOnce(async (opts, callbacks) => {
         callbacks.onTextDelta?.('Не успел');
         return makeTextResult(opts.toolChoice === 'none' ? 'Не успел' : 'unexpected');
       });
 
-      const result = await agent.run('добавь', [], mockBot as unknown as Bot);
+      const result = await agent.run('Добавь Еда 5 EUR.', [], mockBot as unknown as Bot);
 
       expect(mockExecuteTool).not.toHaveBeenCalled();
-      expect(result).toBe('Не успел');
+      expect(result).toContain('Not run: no time left');
+      expect(shownTexts()).toContain('Not run: no time left');
       expect(getLastCallOpts().toolChoice).toBe('none');
     });
 

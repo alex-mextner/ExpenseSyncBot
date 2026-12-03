@@ -90,18 +90,6 @@ function commitExpensesToDb(groupId: number, userId: number, expenses: ExpenseWr
 // ── Public API ──────────────────────────────────────────────────────────────
 
 /**
- * Save a single expense to Google Sheets + local DB.
- * Used by callback handler for one-off expense confirmations.
- */
-export async function saveExpenseToSheet(
-  userId: number,
-  groupId: number,
-  pendingExpenseId: number,
-): Promise<void> {
-  return saveExpenseBatch(userId, groupId, [pendingExpenseId]);
-}
-
-/**
  * Save batch of expenses atomically:
  * 1. Sync budgets once
  * 2. Write all rows to Google Sheets
