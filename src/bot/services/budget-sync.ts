@@ -274,9 +274,12 @@ export async function syncBudgetsDiff(groupId: number): Promise<BudgetSyncResult
 /**
  * Sync budgets if stale. Blocking. Notifies chat only if changes detected.
  */
-export async function ensureFreshBudgets(groupId: number, telegramGroupId?: number): Promise<void> {
+export async function ensureFreshBudgets(
+  groupId: number,
+  telegramGroupId?: number,
+): Promise<boolean | undefined> {
   const last = lastBudgetSyncByGroup.get(groupId) || 0;
-  if (Date.now() - last < BUDGET_SYNC_COOLDOWN_MS) return;
+  if (Date.now() - last < BUDGET_SYNC_COOLDOWN_MS) return false;
 
   try {
     lastBudgetSyncByGroup.set(groupId, Date.now());
@@ -298,6 +301,7 @@ export async function ensureFreshBudgets(groupId: number, telegramGroupId?: numb
         ),
       );
     }
+    return hasChanges;
   } catch (err) {
     logger.error({ err }, `[AUTO-SYNC] Budgets failed for group ${groupId}`);
   }

@@ -1,0 +1,51 @@
+name: Financial classifier evaluation
+
+on:
+  workflow_dispatch:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+    paths:
+      - src/services/ai/financial-*.ts
+      - src/services/ai/agent.ts
+      - src/services/ai/advice-validator.ts
+      - src/config/env.ts
+      - src/services/ai/financial-classifier-policy.json
+      - scripts/financial-classifier-cases.ts
+      - scripts/evaluate-financial-classifier.ts
+      - .github/workflows/financial-classifier-eval.yml
+
+permissions:
+  contents: read
+
+jobs:
+  evaluate:
+    # Draft PRs perform no paid inference. Manual evaluation remains explicit.
+    # Never expose the gateway credential to a fork pull request.
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event_name == 'pull_request' &&
+       !github.event.pull_request.draft &&
+       github.event.pull_request.head.repo.full_name == github.repository)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: false
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6
+      - run: bun install --frozen-lockfile
+      - name: Calibrate and evaluate on separate synthetic traces
+        env:
+          JEV_API_KEY: ${{ secrets.JEV_API_KEY }}
+        run: bun scripts/evaluate-financial-classifier.ts --output-dir evaluation/financial-classifier
+      - name: Preserve actual decisions and execution log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: financial-classifier-evaluation-${{ github.run_id }}
+          path: |
+            evaluation/financial-classifier/
+            /tmp/financial-classifier-eval-*/execution.log
+          if-no-files-found: warn
+          retention-days: 30
