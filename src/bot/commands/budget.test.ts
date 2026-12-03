@@ -1,6 +1,7 @@
 // Tests for /budget — list, set (per currency), sync, guards, error paths
 
 import { beforeEach, describe, expect, mock, test } from 'bun:test';
+import Big from 'big.js';
 import type { CurrencyCode } from '../../config/constants';
 import { createMockLogger } from '../../test-utils/mocks/logger';
 import type { GoogleConnectedGroup } from '../guards';
@@ -17,12 +18,17 @@ mock.module('../../utils/logger.ts', () => ({
 // ── Database ──────────────────────────────────────────────────────────────
 
 const mockExpenses = {
-  getCategoryTotals: mock(
+  getCategoryCurrencyTotals: mock(
     (
       _groupId: number,
       _from: string,
       _to: string,
-    ): Array<{ category: string; total: number }> => [],
+    ): Array<{
+      category: string;
+      currency: CurrencyCode;
+      amount: number;
+      eur_amount: number;
+    }> => [],
   ),
 };
 
@@ -142,6 +148,7 @@ mock.module('./ask', () => ({
 
 mock.module('../../services/currency/converter', () => ({
   convertCurrency: mock((amount: number) => amount),
+  convertCurrencyBig: mock((amount: Big) => new Big(amount)),
   formatAmount: mock((amount: number, currency: string) => `${amount} ${currency}`),
 }));
 
@@ -189,7 +196,7 @@ beforeEach(() => {
   budgetManagerMock.delete.mockReset().mockResolvedValue({ deleted: true, sheetsSynced: true });
   budgetManagerMock.importFromSheet.mockReset().mockReturnValue({});
 
-  mockExpenses.getCategoryTotals.mockReset().mockReturnValue([]);
+  mockExpenses.getCategoryCurrencyTotals.mockReset().mockReturnValue([]);
   mockBudgets.getAllBudgetsForMonth.mockReset().mockReturnValue([]);
   mockCategories.exists.mockReset().mockReturnValue(true);
   mockCategories.create.mockReset();
@@ -221,7 +228,9 @@ describe('/budget list view', () => {
     mockBudgets.getAllBudgetsForMonth.mockReturnValue([
       { category: 'Food', limit_amount: 500, currency: 'EUR' as CurrencyCode },
     ]);
-    mockExpenses.getCategoryTotals.mockReturnValue([{ category: 'Food', total: 250 }]);
+    mockExpenses.getCategoryCurrencyTotals.mockReturnValue([
+      { category: 'Food', currency: 'EUR', amount: 250, eur_amount: 250 },
+    ]);
 
     await handleBudgetCommand(fakeCtx('/budget'), fakeGroup());
 
