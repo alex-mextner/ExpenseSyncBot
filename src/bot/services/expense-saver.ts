@@ -7,12 +7,8 @@ import { database } from '../../database';
 import { computeBudgetProgress } from '../../database/repositories/budget.repository';
 import type { Group, PendingExpense } from '../../database/types';
 import { sendMessage } from '../../services/bank/telegram-sender';
-import {
-  convertCurrency,
-  convertToEUR,
-  formatAmount,
-  getExchangeRate,
-} from '../../services/currency/converter';
+import { convertToEUR, formatAmount, getExchangeRate } from '../../services/currency/converter';
+import { sumExpensesInCurrency } from '../../services/currency/totals';
 import { getExpenseRecorder, type RecordReceiptItem } from '../../services/expense-recorder';
 import { appendExpenseRows, type ExpenseRowData, googleConn } from '../../services/google/sheets';
 import { createLogger } from '../../utils/logger.ts';
@@ -90,18 +86,6 @@ function commitExpensesToDb(groupId: number, userId: number, expenses: ExpenseWr
 // ── Public API ──────────────────────────────────────────────────────────────
 
 /**
- * Save a single expense to Google Sheets + local DB.
- * Used by callback handler for one-off expense confirmations.
- */
-export async function saveExpenseToSheet(
-  userId: number,
-  groupId: number,
-  pendingExpenseId: number,
-): Promise<void> {
-  return saveExpenseBatch(userId, groupId, [pendingExpenseId]);
-}
-
-/**
  * Save batch of expenses atomically:
  * 1. Sync budgets once
  * 2. Write all rows to Google Sheets
@@ -176,11 +160,13 @@ async function collectBudgetAlert(
   const monthStart = format(startOfMonth(now), 'yyyy-MM-dd');
   const monthEnd = format(endOfMonth(now), 'yyyy-MM-dd');
   const budget = database.budgets.getBudgetForMonth(groupId, category, currentMonth);
-  if (!budget) return null;
+  if (!budget || budget.limit_amount <= 0) return null;
 
-  const spentEur = database.expenses.sumByCategory(groupId, category, monthStart, monthEnd);
+  const categoryTotals = database.expenses
+    .getCategoryCurrencyTotals(groupId, monthStart, monthEnd)
+    .filter((total) => total.category === category);
   const budgetCurrency = budget.currency as CurrencyCode;
-  const spentInCurrency = convertCurrency(spentEur, 'EUR', budgetCurrency);
+  const spentInCurrency = sumExpensesInCurrency(categoryTotals, budgetCurrency);
   const progress = computeBudgetProgress(budget, spentInCurrency);
   if (!progress.is_exceeded && !progress.is_warning) return null;
 

@@ -1,8 +1,14 @@
 /**
  * Financial analytics types for smart advice system
  */
+import type { CurrencyCode } from '../../config/constants';
 
 // === Budget Burn Rate ===
+
+export type ForecastUnavailableReason =
+  | 'insufficient_activity'
+  | 'insufficient_history'
+  | 'irregular_history';
 
 export interface BudgetBurnRate {
   category: string;
@@ -14,6 +20,9 @@ export interface BudgetBurnRate {
   daily_burn_rate: number;
   projected_total: number;
   projected_overshoot: number;
+  /** Both current activity and a supported historical model are required for forecast claims. */
+  forecast_available: boolean;
+  forecast_unavailable_reason?: ForecastUnavailableReason;
   runway_days: number;
   status: 'on_track' | 'warning' | 'critical' | 'exceeded';
 }
@@ -69,6 +78,9 @@ export interface SpendingVelocity {
 // === Budget Utilization ===
 
 export interface BudgetUtilization {
+  /** All amounts use this currency and include only the listed budget categories. */
+  currency: CurrencyCode;
+  categories: string[];
   total_budget: number;
   total_spent: number;
   remaining: number;
