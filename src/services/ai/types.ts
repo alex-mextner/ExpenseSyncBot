@@ -10,6 +10,12 @@ export interface ToolResult {
   data?: unknown;
   /** Human-readable summary appended alongside data. */
   summary?: string;
+  /** Pre-read sync outcome; omitted means its effects are unknown. */
+  dataChanged?: boolean;
+  /** Confirmed validation/pre-write rejection; independent of any preceding sync changes. */
+  operationNotRun?: boolean;
+  /** Actual per-item outcomes, retained independently of a bounded batch display. */
+  items?: Array<{ input: unknown; result: ToolResult }>;
 }
 
 export interface ToolCallResult {

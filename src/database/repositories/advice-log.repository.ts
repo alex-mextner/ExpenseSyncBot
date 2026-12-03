@@ -54,6 +54,7 @@ export class AdviceLogRepository {
     const query = this.db.query<{ topic: string }, [number, number]>(`
       SELECT topic FROM advice_log
       WHERE group_id = ? AND topic IS NOT NULL
+        AND topic NOT LIKE 'suppressed:%' AND topic NOT LIKE 'deferred:%'
       ORDER BY created_at DESC
       LIMIT ?
     `);
@@ -90,12 +91,13 @@ export class AdviceLogRepository {
   }
 
   /**
-   * Count advice entries for a group today
+   * Count delivered advice entries; suppressed/deferred attempts do not use the allowance
    */
   countToday(groupId: number, today: string): number {
     const query = this.db.query<{ count: number }, [number, string]>(`
       SELECT COUNT(*) as count FROM advice_log
       WHERE group_id = ? AND date(created_at) = ?
+        AND (topic IS NULL OR (topic NOT LIKE 'suppressed:%' AND topic NOT LIKE 'deferred:%'))
     `);
 
     const result = query.get(groupId, today);
@@ -113,5 +115,26 @@ export class AdviceLogRepository {
 
     const result = query.get(groupId, topic, monthStart);
     return (result?.count || 0) > 0;
+  }
+
+  /** Exact topic lookup keeps delivered cooldowns independent of unrelated attempt history. */
+  getLastByTopic(groupId: number, topic: string): AdviceLog | null {
+    const query = this.db.query<AdviceLog, [number, string]>(`
+      SELECT * FROM advice_log
+      WHERE group_id = ? AND topic = ?
+      ORDER BY created_at DESC, id DESC
+      LIMIT 1
+    `);
+    return query.get(groupId, topic) || null;
+  }
+
+  /** Time-bounded lookup for transient failures, separate from monthly context suppression. */
+  hasTopicSince(groupId: number, topic: string, since: string): boolean {
+    const query = this.db.query<{ found: number }, [number, string, string]>(`
+      SELECT 1 AS found FROM advice_log
+      WHERE group_id = ? AND topic = ? AND datetime(created_at) >= datetime(?)
+      LIMIT 1
+    `);
+    return query.get(groupId, topic, since) !== null;
   }
 }

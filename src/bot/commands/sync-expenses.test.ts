@@ -16,8 +16,12 @@ mock.module('../../utils/logger.ts', () => ({
 }));
 
 let sheetRows: SheetRow[] = [];
+let sheetReadGate: Promise<void> | undefined;
 mock.module('../../services/google/sheets', () => ({
-  readExpensesFromSheet: async () => ({ expenses: sheetRows, errors: [], eurMismatches: [] }),
+  readExpensesFromSheet: async () => {
+    await sheetReadGate;
+    return { expenses: sheetRows, errors: [], eurMismatches: [] };
+  },
   googleConn: () => ({ refreshToken: 'tok', oauthClient: 'current' }),
 }));
 
@@ -72,6 +76,7 @@ function sheetRow(comment: string, date = '2026-05-10'): SheetRow {
 beforeEach(() => {
   clearTestDb(db);
   sheetRows = [];
+  sheetReadGate = undefined;
   logMock.warn.mockClear();
   logMock.error.mockClear();
 });
@@ -230,4 +235,40 @@ describe('importExpensesFromSheet ownership fallback', () => {
     expect(logMock.warn).toHaveBeenCalled();
     expect(logMock.error).not.toHaveBeenCalled();
   });
+});
+
+test('a concurrent freshness check waits for the in-flight expense sync before claiming no changes', async () => {
+  const groupId = connectedGroup();
+  service.users.create({ telegram_id: Date.now(), group_id: groupId });
+  sheetRows = [sheetRow('in-flight fresh row')];
+  let release = () => {};
+  sheetReadGate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const context = { groupId } as AgentContext;
+  const input = { period: '2026-05', currency: 'EUR' };
+  const first = executeTool('get_expenses', input, context);
+  let secondSettled = false;
+  const second = executeTool('get_expenses', input, context).then((value) => {
+    secondSettled = true;
+    return value;
+  });
+  try {
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(secondSettled).toBe(false);
+  } finally {
+    release();
+  }
+  const results = await Promise.all([first, second]);
+  expect(results.map((result) => result.dataChanged)).toEqual([true, true]);
+  for (const result of results) {
+    expect(result.success).toBe(true);
+    expect(result.output).toContain('in-flight fresh row');
+    expect(result.output).toContain('10.00 EUR');
+  }
+  const repeated = await executeTool('get_expenses', input, context);
+  expect(repeated.dataChanged).toBe(false);
+  expect(repeated.output).toBe(results[0]?.output);
+  expect(service.expenses.findByGroupId(groupId)).toHaveLength(1);
 });

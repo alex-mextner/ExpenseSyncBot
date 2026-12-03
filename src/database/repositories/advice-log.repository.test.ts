@@ -337,4 +337,44 @@ describe('AdviceLogRepository', () => {
       expect(result).toBe(false);
     });
   });
+
+  it('suppressed and deferred entries neither consume the daily quota nor crowd delivered topics', () => {
+    for (const topic of [
+      'weekly_check:synthetic',
+      'suppressed:anomaly:Food:hash',
+      'deferred:anomaly:Food:hash',
+    ]) {
+      const entry = repo.create({
+        group_id: groupId,
+        tier: 'quick',
+        trigger_type: 'weekly_check',
+        topic,
+        advice_text: 'synthetic outcome',
+      });
+      const timestamp = topic.startsWith('weekly')
+        ? '2026-03-23T10:00:00Z'
+        : '2026-03-23T11:00:00Z';
+      db.run('UPDATE advice_log SET created_at = ? WHERE id = ?', [timestamp, entry.id]);
+    }
+    expect(repo.countToday(groupId, '2026-03-23')).toBe(1);
+    expect(repo.getRecentTopics(groupId, 1)).toEqual(['weekly_check:synthetic']);
+    expect(repo.getRecent(groupId)).toHaveLength(3);
+  });
+
+  it('hasTopicSince gives deferred outcomes a bounded retry window', () => {
+    const entry = repo.create({
+      group_id: groupId,
+      tier: 'alert',
+      trigger_type: 'anomaly',
+      topic: 'deferred:synthetic',
+      advice_text: 'provider unavailable',
+    });
+    db.run('UPDATE advice_log SET created_at = ? WHERE id = ?', ['2026-03-23T10:00:00Z', entry.id]);
+    expect(repo.hasTopicSince(groupId, 'deferred:synthetic', '2026-03-23T09:59:00Z')).toBe(true);
+    expect(repo.hasTopicSince(groupId, 'deferred:synthetic', '2026-03-23T10:01:00Z')).toBe(false);
+    expect(repo.hasTopicSince(groupId, 'different', '2026-03-23T09:59:00Z')).toBe(false);
+    expect(repo.hasTopicSince(groupId + 1, 'deferred:synthetic', '2026-03-23T09:59:00Z')).toBe(
+      false,
+    );
+  });
 });
