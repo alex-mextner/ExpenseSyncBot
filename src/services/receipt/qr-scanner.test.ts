@@ -73,7 +73,7 @@ mock.module('qr/decode.js', () => ({
     qrDecodeImpl(img, opts),
 }));
 
-import { isURL, scanQRFromImage } from './qr-scanner';
+const { isURL, scanQRFromImage } = await import('./qr-scanner');
 
 beforeEach(() => {
   // Reset to a sensible default: sharp succeeds with tiny raw buffer, decode returns null
@@ -413,4 +413,16 @@ describe('scanQRFromImage', () => {
       expect(logMock.error).not.toHaveBeenCalled();
     });
   });
+});
+
+// The caller still receives the decoded QR payload; only operational output omits it.
+it('reports QR decode metadata without copying the private payload', async () => {
+  const payload = 'https://example.invalid/PRIVATE_QR_PAYLOAD_SENTINEL';
+  qrDecodeImpl = () => payload;
+  expect(await scanQRFromImage(Buffer.from('synthetic-image'))).toBe(payload);
+  expect(JSON.stringify(logMock.info.mock.calls)).not.toContain(payload);
+  expect(logMock.info).toHaveBeenCalledWith(
+    expect.objectContaining({ event: 'receipt.qr_decoded', payloadLength: payload.length }),
+    expect.any(String),
+  );
 });

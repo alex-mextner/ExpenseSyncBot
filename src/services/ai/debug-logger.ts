@@ -2,8 +2,31 @@
 // Writes to logs/chats/{chatId}/{YYYY-MM-DD_HH-MM-SS}.log — one file per dialog session.
 // A new session starts after SESSION_TIMEOUT_MS of inactivity.
 
-import { appendFileSync, mkdirSync } from 'node:fs';
+import { appendFileSync, chmodSync, existsSync, mkdirSync } from 'node:fs';
 import path from 'node:path';
+import { createLogSanitizer } from '../../utils/log-sanitizer';
+import { createLogger } from '../../utils/logger';
+
+const traceSanitizer = createLogSanitizer(JSON.parse, 'expense-sync-bot');
+const diagnosticLogger = createLogger('ai-debug');
+let lastWarningAt = Number.NEGATIVE_INFINITY;
+let suppressedWarnings = 0;
+
+function reportTraceFailure(event: string, err: unknown): void {
+  const now = Date.now();
+  if (now - lastWarningAt < 60_000) {
+    suppressedWarnings += 1;
+    return;
+  }
+  lastWarningAt = now;
+  const suppressed = suppressedWarnings;
+  suppressedWarnings = 0;
+  try {
+    diagnosticLogger.warn({ event, err, suppressed }, 'Private AI trace write failed');
+  } catch {
+    // A broken diagnostic destination must not interrupt a conversation or recurse.
+  }
+}
 
 const SESSION_TIMEOUT_MS = 30 * 60 * 1000; // 30 min idle → new file
 
@@ -38,7 +61,7 @@ export class AiDebugRunContext {
   logSystemPrompt(prompt: string): void {
     this.parts.push('');
     this.parts.push('## SYSTEM PROMPT');
-    this.parts.push(prompt);
+    this.parts.push(traceSanitizer.text(prompt));
     this.parts.push('## END SYSTEM PROMPT');
   }
 
@@ -47,7 +70,7 @@ export class AiDebugRunContext {
     this.parts.push(`## HISTORY [${messages.length} messages]`);
     for (const msg of messages) {
       this.parts.push(`[${msg.role}]`);
-      this.parts.push(msg.content.slice(0, 500));
+      this.parts.push(traceSanitizer.text(msg.content).slice(0, 500));
     }
     this.parts.push('## END HISTORY');
   }
@@ -65,7 +88,7 @@ export class AiDebugRunContext {
   logToolCall(name: string, input: Record<string, unknown>): void {
     this.parts.push(`TOOL CALL: ${name}`);
     this.parts.push(
-      JSON.stringify(input, null, 2)
+      JSON.stringify(traceSanitizer.value(input, false), null, 2)
         .split('\n')
         .map((l) => `  ${l}`)
         .join('\n'),
@@ -86,19 +109,20 @@ export class AiDebugRunContext {
       body = output;
     } else if (data !== undefined) {
       const summaryPart = summary ? `${summary}\n` : '';
-      body = `${summaryPart}${JSON.stringify(data)}`;
+      body = `${summaryPart}${JSON.stringify(traceSanitizer.value(data, false))}`;
     } else {
       body = error ?? '';
     }
     this.parts.push(`TOOL RESULT: ${name} → ${status}`);
-    this.parts.push(`  ${body.slice(0, 400)}`);
+    this.parts.push(`  ${traceSanitizer.text(body).slice(0, 400)}`);
   }
 
   logAiText(text: string): void {
     if (!text.trim()) return;
     this.parts.push('AI TEXT:');
     this.parts.push(
-      text
+      traceSanitizer
+        .text(text)
         .slice(0, 600)
         .split('\n')
         .map((l) => `  ${l}`)
@@ -112,7 +136,8 @@ export class AiDebugRunContext {
     this.parts.push(`Tools called: ${toolCount}`);
     this.parts.push(`Response (${responseText.length} chars):`);
     this.parts.push(
-      responseText
+      traceSanitizer
+        .text(responseText)
         .slice(0, 600)
         .split('\n')
         .map((l) => `  ${l}`)
@@ -125,15 +150,17 @@ export class AiDebugRunContext {
   logError(message: string): void {
     this.parts.push('');
     this.parts.push('## ERROR');
-    this.parts.push(`  ${message.slice(0, 600)}`);
+    this.parts.push(`  ${traceSanitizer.text(message).slice(0, 600)}`);
     this.parts.push('='.repeat(80));
   }
 
   flush(): void {
     try {
-      appendFileSync(this.file, `${this.parts.join('\n')}\n`);
-    } catch {
-      // Debug logging is non-critical — write failures must not crash the agent
+      if (existsSync(this.file)) chmodSync(this.file, 0o600);
+      appendFileSync(this.file, `${traceSanitizer.text(this.parts.join('\n'))}\n`, { mode: 0o600 });
+    } catch (err) {
+      // Debug logging is non-critical; make failures visible without flooding logs.
+      reportTraceFailure('ai_debug.write_failed', err);
     }
   }
 }
@@ -166,9 +193,10 @@ export class AiDebugLogger {
 
     const dir = path.join(this.logsDir, 'chats', String(chatId));
     try {
-      mkdirSync(dir, { recursive: true });
-    } catch {
-      // Non-critical
+      mkdirSync(dir, { recursive: true, mode: 0o700 });
+      chmodSync(dir, 0o700);
+    } catch (err) {
+      reportTraceFailure('ai_debug.directory_failed', err);
     }
 
     const ts = new Date().toISOString().replace('T', '_').replace(/:/g, '-').slice(0, 19);

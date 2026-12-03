@@ -186,9 +186,11 @@ async function resolveGroupMessage(
   const telegramId = ctx.from.id;
   const messageId = ctx.id;
   const text = ctx.text;
-  const username = ctx.from.username || ctx.from.firstName || 'Unknown';
 
-  logger.info(`[MSG] Received message from user ${username} (${telegramId}): "${text}"`);
+  logger.info(
+    { event: 'message.received', telegramId, messageId, textLength: text?.length ?? 0 },
+    'Message received',
+  );
 
   if (!telegramId || !messageId || !text) {
     logger.info(`[MSG] Ignoring: missing telegramId, messageId or text`);
@@ -206,7 +208,10 @@ async function resolveGroupMessage(
 
   const { telegramGroupId, title: groupTitle } = chat;
 
-  logger.info(`[MSG] Message from group "${groupTitle}" (${telegramGroupId})`);
+  logger.info(
+    { event: 'message.group_resolved', telegramGroupId, messageId },
+    'Group message resolved',
+  );
 
   // Get or create group
   const group = database.groups.findByTelegramGroupId(telegramGroupId);
@@ -465,7 +470,10 @@ async function resolveLineCategory(
   const fuzzyMatch = await findBestCategoryMatchAsync(parsed.category, categoryNames);
   if (!fuzzyMatch) return false;
 
-  logger.info(`[MSG] Line ${lineNumber}: fuzzy matched "${parsed.category}" → "${fuzzyMatch}"`);
+  logger.info(
+    { event: 'message.category_matched', groupId, lineNumber, match: 'fuzzy' },
+    'Expense category matched',
+  );
   parsed.category = fuzzyMatch;
   return true;
 }
@@ -479,19 +487,29 @@ async function createPendingExpenseForLine(
 ): Promise<ProcessedExpense> {
   logger.info(
     {
-      data: {
-        amount: parsed.amount,
-        currency: parsed.currency,
-        category: parsed.category,
-        comment: parsed.comment,
-      },
+      event: 'message.expense_parsed',
+      groupId: msg.group.id,
+      messageId: msg.messageId,
+      lineNumber,
+      currency: parsed.currency,
+      hasCategory: Boolean(parsed.category),
+      hasComment: Boolean(parsed.comment),
     },
     `[MSG] Line ${lineNumber} parsed`,
   );
 
   const categoryExists = await resolveLineCategory(parsed, msg.group.id, categoryNames, lineNumber);
 
-  logger.info(`[MSG] Line ${lineNumber}: category "${parsed.category}" exists: ${categoryExists}`);
+  logger.info(
+    {
+      event: 'message.category_checked',
+      groupId: msg.group.id,
+      messageId: msg.messageId,
+      lineNumber,
+      categoryExists,
+    },
+    'Expense category checked',
+  );
 
   const pendingExpense = database.pendingExpenses.create({
     user_id: msg.user.id,
@@ -527,7 +545,17 @@ async function createPendingExpenses(
   const processedExpenses: ProcessedExpense[] = [];
 
   for (const [index, line] of lines.entries()) {
-    logger.info(`[MSG] Processing line ${index + 1}/${lines.length}: "${line}"`);
+    logger.info(
+      {
+        event: 'message.expense_line',
+        groupId: msg.group.id,
+        messageId: msg.messageId,
+        lineNumber: index + 1,
+        lineCount: lines.length,
+        textLength: line.length,
+      },
+      'Processing expense line',
+    );
 
     const parsed = parsedLines[index];
     if (!parsed) {

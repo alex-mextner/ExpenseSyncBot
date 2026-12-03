@@ -1,35 +1,14 @@
 #!/usr/bin/env python3
-"""Log retention for /opt/hypercal/logs: rotate by size AND free disk, never by deploy or rollback.
+"""Archive-only compatibility for legacy ExpenseSyncBot cleanup calls.
 
-Accessed via: a systemd timer / cron on the odroid (as root) running `log-retention.py --root
-<logs dir> --alert`; deploy and rollback scripts never call it and never delete logs themselves, so
-the evidence of a failed release always survives until this script's limits genuinely force it out.
+The machine-managed bot-log-retention.timer owns retention. If its executable and
+JSON configuration are installed, this entrypoint reports that owner and exits.
+Otherwise it only compresses closed rotated logs and old deployment evidence,
+verifying the gzip copy before replacing a source. It never prunes an archive.
 
-Managed set (everything else under --root, e.g. chats/, is never touched and never counted):
-top-level healthcheck*.log*, backup*.log*, *.log and *.log.gz files, and top-level release-* and
-failed-* directories (deploy evidence; one entry each, size = sum of their files, age = dir mtime).
-
---only-glob PATTERN (repeatable) narrows this: only top-level files whose basename matches a pattern
-are managed, and release-*/failed-* dirs only if they match a pattern or --manage-evidence-dirs is
-given. Use it where a writer (pm2) holds the CURRENT log open: gzip-then-unlink or deleting that
-file would silently lose everything written after, so only the writer's rotated files are named,
-e.g. --only-glob '*__*.log' --only-glob '*__*.log.gz'.
-
-Order of work: gzip old/large plain files in place, then evaluate the criteria (managed bytes, entry
-count, free disk, per-file size). Only when one is violated are the oldest entries deleted, one at
-a time, re-evaluating after each, until all hold.
-
-Assumptions:
-  * Never deleted, whatever the violation: the newest release-* (last deploy), the newest failed-*
-    (last failure) and anything modified in the last 5 minutes (a log still being written). When only
-    protected entries are left the script stops, exits 2 and (with --alert) says so.
-  * --root is a real directory, not a symlink and not "/"; symlinks inside it are skipped, and every
-    deletion re-checks that the resolved path is inside the resolved root.
-  * Compression keeps the original's mtime, mode and owner on the .gz so the age ordering that drives
-    deletion does not change just because a file was compressed.
-
-Exit status: 0 criteria hold at the end, 2 violated and unfixable, 3 --root refused, 64 usage.
-Free space can be faked for tests via LOG_RETENTION_FREE_BYTES_FILE (a file holding the free byte count).
+Historical count, size and free-space flags remain parseable for old deploys but
+cannot authorize deletion. Current writer files and chats are outside the default
+managed set. No bot credentials are loaded and no Telegram alert is sent.
 """
 
 import argparse
@@ -42,21 +21,18 @@ import json
 import os
 import re
 import shutil
-import socket
 import stat
 import sys
 import time
+import tempfile
+import traceback
 
 MB = 1024 * 1024
 DAY = 86400
 RECENT_SECONDS = 300
-ALERT_INTERVAL_SECONDS = 6 * 3600
-EARLY_WARNING_FACTOR = 2
 CHUNK = 1024 * 1024
-STATE_FILE_NAME = ".log-retention-state.json"
-DEFAULT_ENV_FILE = "/opt/hypercal/.env"
 
-MANAGED_FILE_PATTERNS = ("healthcheck*.log*", "backup*.log*", "*.log", "*.log.gz")
+MANAGED_FILE_PATTERNS = ("*__*.log", "*__*.log.gz", "*_????-??-??_??-??-??.log", "*_????-??-??_??-??-??.log.gz")
 LAST_DEPLOY, LAST_FAILURE, RECENT = "last-deploy", "last-failure", "recent"
 EVIDENCE_DIR_PATTERNS = {"release-*": LAST_DEPLOY, "failed-*": LAST_FAILURE}
 # Top-level compression is limited to plain log names so a rotated healthcheck.log.zst is not wrapped twice;
@@ -64,8 +40,6 @@ EVIDENCE_DIR_PATTERNS = {"release-*": LAST_DEPLOY, "failed-*": LAST_FAILURE}
 TOP_LEVEL_COMPRESSIBLE = re.compile(r"\.log(\.\d+)?$")
 ALREADY_COMPRESSED_SUFFIXES = (".gz", ".tgz", ".bz2", ".xz", ".zst", ".zip", ".tmp")
 
-VIOLATION_ORDER = ("file-size", "size", "files", "free")
-DELETION_REASONS = ("size", "files", "free")
 
 
 class RootRefused(Exception):
@@ -432,76 +406,6 @@ def default_free_space(root):
     return usage.free, usage.total
 
 
-def _free_below_floor(free, total, cfg):
-    return free < cfg.min_free_bytes or (total > 0 and free * 100 / total < cfg.min_free_percent)
-
-
-def _evaluate(entries, cfg, free, total):
-    violated = []
-    if any(f.size > cfg.max_file_bytes for e in entries for f in e.files):
-        violated.append("file-size")
-    if sum(e.size for e in entries) > cfg.max_dir_bytes:
-        violated.append("size")
-    if len(entries) > cfg.max_files:
-        violated.append("files")
-    if _free_below_floor(free, total, cfg):
-        violated.append("free")
-    return violated
-
-
-def _file_protection(entry, info, now):
-    if entry.protected in (LAST_DEPLOY, LAST_FAILURE):
-        return entry.protected
-    return RECENT if _is_recent(info.mtime, now) else None
-
-
-def _oversized_file_victim(entries, cfg, skip, now):
-    over = [
-        (info, entry)
-        for entry in entries
-        for info in entry.files
-        if info.path not in skip
-        and info.size > cfg.max_file_bytes
-        and not _file_protection(entry, info, now)
-    ]
-    if not over:
-        return None
-    info, entry = min(over, key=lambda pair: (pair[0].mtime, pair[0].path))
-    return entry, info, "file-size"
-
-
-def _pick_victim(entries, cfg, violated, skip, now):
-    """Return (entry, file_or_None, reason) for the next deletion, or None when nothing may be deleted.
-
-    A single-file violation costs only that file; the other criteria cost the oldest whole entry.
-    """
-    if "file-size" in violated:
-        victim = _oversized_file_victim(entries, cfg, skip, now)
-        if victim is not None:
-            return victim
-    reasons = [v for v in violated if v in DELETION_REASONS]
-    if not reasons:
-        return None
-    candidates = [e for e in entries if e.protected is None and e.path not in skip]
-    if not candidates:
-        return None
-    return min(candidates, key=lambda e: (e.mtime, e.path)), None, reasons[0]
-
-
-def _delete_entry(root_real, entry):
-    _assert_inside(root_real, entry.path)
-    if entry.kind == "dir":
-        shutil.rmtree(entry.path)
-    else:
-        os.unlink(entry.path)
-
-
-def _delete_member(root_real, info):
-    _assert_inside(root_real, info.path)
-    with _preserving_dir_mtime(os.path.dirname(info.path)):
-        os.unlink(info.path)
-
-
 def _compress_one(root_real, path, compress):
     parent = os.path.dirname(path)
     if parent == root_real:
@@ -510,10 +414,50 @@ def _compress_one(root_real, path, compress):
         return compress(path)
 
 
-def _compress_pass(root_real, entries, cfg, now, dry_run, compress, actions):
+def open_file_identities():
+    """Return a complete open-file snapshot, or None when visibility is incomplete.
+
+    An app user may be unable to inspect other users' descriptors. Preservation
+    wins in that case; the root-owned common service provides normal archival.
+    No process arguments, environment or file contents are read.
+    """
+    identities = set()
+    try:
+        with os.scandir("/proc") as processes:
+            process_paths = [entry.path for entry in processes if entry.name.isdecimal()]
+        for process in process_paths:
+            try:
+                with os.scandir(os.path.join(process, "fd")) as descriptors:
+                    descriptor_paths = [entry.path for entry in descriptors]
+            except FileNotFoundError:
+                continue
+            for descriptor in descriptor_paths:
+                try:
+                    info = os.stat(descriptor)
+                except FileNotFoundError:
+                    continue
+                if stat.S_ISREG(info.st_mode):
+                    identities.add((info.st_dev, info.st_ino))
+    except OSError:
+        return None
+    return identities
+
+
+def _compress_pass(root_real, entries, cfg, now, dry_run, compress, actions, open_inodes):
     """Gzip what is old or oversized (or just report it on a dry run); True when any file changed."""
+    if open_inodes is None:
+        actions.append(Action("kept", root_real, protected="skipped_open_state_unknown"))
+        return False
     compressed_any = False
     for _entry, info in _compression_candidates(entries, cfg, now):
+        try:
+            info_stat = os.stat(info.path, follow_symlinks=False)
+        except OSError:
+            actions.append(Action("kept", info.path, protected="skipped_open_state_unknown"))
+            continue
+        if (info_stat.st_dev, info_stat.st_ino) in open_inodes:
+            actions.append(Action("kept", info.path, protected="open_writer"))
+            continue
         if dry_run:
             actions.append(Action("compressed", info.path, dry_run=True))
             continue
@@ -527,90 +471,24 @@ def _compress_pass(root_real, entries, cfg, now, dry_run, compress, actions):
     return compressed_any
 
 
-class _FreeSpace:
-    """Free-space reader; a dry run credits the bytes its simulated deletions would free."""
-
-    def __init__(self, free_fn, root_real, dry_run):
-        self.free_fn = free_fn
-        self.root_real = root_real
-        self.dry_run = dry_run
-        self.freed_simulated = 0
-
-    def read(self):
-        free, total = self.free_fn(self.root_real)
-        return free + (self.freed_simulated if self.dry_run else 0), total
-
-
-def _remove_victim(root_real, entry, info, whole):
-    if whole:
-        _delete_entry(root_real, entry)
-    else:
-        _delete_member(root_real, info)
-
-
-def _skip_failed(skip, entry, info, whole):
-    skip.add(entry.path)
-    skip.update(f.path for f in entry.files if whole)
-    if info is not None:
-        skip.add(info.path)
-
-
-def _delete_victim(root_real, victim, entries, skip, dry_run, actions):
-    """Delete (or simulate deleting) one victim; returns the bytes freed, 0 when the deletion failed."""
-    entry, info, reason = victim
-    whole = info is None or len(entry.files) == 1
-    path = entry.path if whole else info.path
-    nbytes = entry.size if whole else info.size
-    try:
-        if not dry_run:
-            _remove_victim(root_real, entry, info, whole)
-    except (OSError, RootRefused) as exc:
-        actions.append(Action("delete-failed", path, reason=reason, detail=type(exc).__name__))
-        _skip_failed(skip, entry, info, whole)
-        return 0
-    actions.append(Action("deleted", path, reason=reason, bytes=nbytes, dry_run=dry_run))
-    if whole:
-        entries.remove(entry)
-    else:
-        entry.files.remove(info)
-        entry.size -= info.size
-    return nbytes
-
-
 def _run(root, cfg, free_fn, now, dry_run, compress):
     root_real = validate_root(root)
     now = time.time() if now is None else now
     entries = scan_root(root_real, now, cfg)
     actions = []
 
-    if _compress_pass(root_real, entries, cfg, now, dry_run, compress, actions):
+    if _compress_pass(root_real, entries, cfg, now, dry_run, compress, actions, open_file_identities()):
         entries = scan_root(root_real, now, cfg)
 
-    space = _FreeSpace(free_fn, root_real, dry_run)
-    free, total = space.read()
-    violated = _evaluate(entries, cfg, free, total)
-    initial = list(violated)
-    skip = set()
-    while violated:
-        victim = _pick_victim(entries, cfg, violated, skip, now)
-        if victim is None:
-            break
-        freed = _delete_victim(root_real, victim, entries, skip, dry_run, actions)
-        if dry_run and freed:
-            space.freed_simulated += freed
-        free, total = space.read()
-        violated = _evaluate(entries, cfg, free, total)
-
-    if initial:
-        for entry in sorted(entries, key=lambda e: e.path):
-            if entry.protected:
-                actions.append(Action("kept", entry.path, protected=entry.protected))
+    # Legacy thresholds are diagnostic compatibility only. The shared service
+    # requires both substantial volume and a long minimum age before pruning.
+    free, total = free_fn(root_real)
     return Report(
         root=root_real,
         dry_run=dry_run,
         actions=actions,
-        initial_violations=initial,
-        violations=violated,
+        initial_violations=[],
+        violations=[],
         free_bytes=free,
         total_bytes=total,
         managed_bytes=sum(e.size for e in entries),
@@ -619,141 +497,13 @@ def _run(root, cfg, free_fn, now, dry_run, compress):
 
 
 def plan(root, cfg=None, free_fn=default_free_space, now=None):
-    """Simulate a sweep: what would be compressed/deleted. Touches nothing."""
+    """Simulate archival compression without changing files."""
     return _run(root, cfg or Config(), free_fn, now, True, None)
 
 
 def apply(root, cfg=None, free_fn=default_free_space, now=None, compress=gzip_in_place):
-    """Run a sweep for real. `free_fn(root) -> (free, total)` is re-read after every deletion."""
+    """Compress eligible rotations; archive deletion belongs to the shared service."""
     return _run(root, cfg or Config(), free_fn, now, False, compress)
-
-
-# --- alerting ---------------------------------------------------------------------------------
-
-
-class MissingCredentials(Exception):
-    """BOT_TOKEN or BOT_ADMIN_ID absent from the env file."""
-
-
-def parse_env_file(path):
-    values = {}
-    with open(path) as handle:
-        for raw in handle:
-            line = raw.strip()
-            if not line or line.startswith("#") or "=" not in line:
-                continue
-            if line.startswith("export "):
-                line = line[len("export ") :].lstrip()
-            key, _, value = line.partition("=")
-            value = value.strip()
-            if len(value) >= 2 and value[0] == value[-1] and value[0] in "'\"":
-                value = value[1:-1]
-            values[key.strip()] = value
-    return values
-
-
-def telegram_send(token, chat_id, text):
-    """POST one message. Callers print only the exception class: its text can carry the token-bearing URL."""
-    import urllib.parse
-    import urllib.request
-
-    request = urllib.request.Request(
-        f"https://api.telegram.org/bot{token}/sendMessage",
-        data=urllib.parse.urlencode({"chat_id": chat_id, "text": text}).encode(),
-        method="POST",
-    )
-    with urllib.request.urlopen(request, timeout=15):
-        pass
-
-
-def alert_findings(report, cfg):
-    """Alert kind -> human line, for everything worth telling the operator about this run."""
-    findings = {}
-    deleted = report.count("deleted")
-    if deleted:
-        findings["deleted"] = f"deleted {deleted} entries, freed {report.freed_bytes // MB} MB"
-    percent = report.free_bytes * 100 / report.total_bytes if report.total_bytes else 100.0
-    state = f"free space {report.free_bytes // MB} MB ({percent:.1f}%)"
-    floor = f"floor {cfg.min_free_bytes // MB} MB / {cfg.min_free_percent:g}%"
-    if "free" in report.violations:
-        findings["free-below-floor"] = f"{state} is below the {floor} even after cleanup"
-    elif (
-        report.free_bytes < EARLY_WARNING_FACTOR * cfg.min_free_bytes
-        or percent < EARLY_WARNING_FACTOR * cfg.min_free_percent
-    ):
-        findings["free-early-warning"] = (
-            f"disk-space watchdog: {state} is within {EARLY_WARNING_FACTOR}x of the {floor}"
-        )
-    other = [v for v in report.violations if v != "free"]
-    if other:
-        findings["unresolved"] = (
-            f"limits still exceeded with only protected entries left: {', '.join(other)}"
-        )
-    return findings
-
-
-def _load_state(path):
-    try:
-        with open(path) as handle:
-            data = json.load(handle)
-    except (OSError, ValueError):
-        return {}
-    if not isinstance(data, dict):
-        return {}
-    return {k: v for k, v in data.items() if isinstance(k, str) and isinstance(v, (int, float))}
-
-
-def _write_state(path, state):
-    tmp = path + ".tmp"
-    with open(tmp, "w") as handle:
-        json.dump(state, handle)
-        handle.flush()
-        os.fsync(handle.fileno())
-    os.replace(tmp, path)
-
-
-def send_alert(report, cfg, env_file, state_file, now, sender=telegram_send):
-    """Send one combined message for the alert kinds not already sent in the last 6 hours.
-
-    Returns {"sent": [...], "suppressed": [...], "failed": exception class name or None}. A failure never
-    raises, and leaves the state untouched so the next run retries.
-    """
-    findings = alert_findings(report, cfg)
-    result = {"sent": [], "suppressed": [], "failed": None}
-    if not findings:
-        return result
-    state = _load_state(state_file)
-    # A recorded time in the future (clock stepped back) must not mute the alert for hours.
-    due = [
-        k for k in findings if not 0 <= now - state.get(k, float("-inf")) < ALERT_INTERVAL_SECONDS
-    ]
-    result["suppressed"] = [k for k in findings if k not in due]
-    if not due:
-        return result
-    try:
-        credentials = parse_env_file(env_file)
-        token, chat_id = credentials.get("BOT_TOKEN"), credentials.get("BOT_ADMIN_ID")
-        if not token or not chat_id:
-            raise MissingCredentials()
-        text = "\n".join(
-            [f"log-retention on {socket.gethostname()} ({report.root})"]
-            + [f"- {findings[k]}" for k in due]
-        )
-        sender(token, chat_id, text)
-    except Exception as exc:  # noqa: BLE001 - report the class only; messages from urllib can embed the URL
-        result["failed"] = type(exc).__name__
-        return result
-    for kind in due:
-        state[kind] = now
-    try:
-        _write_state(state_file, state)
-    except OSError as exc:
-        result["state_error"] = type(exc).__name__
-    result["sent"] = due
-    return result
-
-
-# --- CLI --------------------------------------------------------------------------------------
 
 
 class _Parser(argparse.ArgumentParser):
@@ -779,7 +529,7 @@ def _non_negative_int(text):
 
 def build_parser():
     parser = _Parser(
-        description="Rotate deploy/health/backup logs by size and free disk; never by deploy."
+        description="Legacy archive-only compatibility; deletion is owned by bot-log-retention.timer."
     )
     parser.add_argument("--root", required=True, help="logs directory to manage")
     parser.add_argument("--max-dir-mb", type=_non_negative_float, default=1024)
@@ -791,13 +541,13 @@ def build_parser():
     parser.add_argument(
         "--alert",
         action="store_true",
-        help="send a Telegram message (needs BOT_TOKEN, BOT_ADMIN_ID)",
+        help="deprecated compatibility flag; no message is sent",
     )
-    parser.add_argument("--env-file", default=DEFAULT_ENV_FILE)
+    parser.add_argument("--env-file", default=None, help="deprecated; credentials are never read")
     parser.add_argument(
         "--state-file",
         default=None,
-        help="alert rate-limit state (default <root>/.log-retention-state.json)",
+        help="deprecated; no alert state is read or written",
     )
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--json", action="store_true")
@@ -833,28 +583,30 @@ def config_from_args(args):
     )
 
 
-def _print_text_report(report, alert, out):
-    for line in report.lines():
-        print(line, file=out)
-    if alert is None:
-        return
-    if alert["failed"]:
-        print(f"ALERT_FAILED {alert['failed']}", file=out)
-    if alert.get("state_error"):
-        print(f"ALERT_STATE_FAILED {alert['state_error']}", file=out)
-
-
-def _print_json_report(report, alert, out):
-    document = report.to_dict()
-    if alert is not None:
-        document["alert"] = alert
-    print(json.dumps(document, indent=2), file=out)
+def shared_policy_installed():
+    """A valid installed marker is enough: this app never executes the root service."""
+    config = os.environ.get("BOT_LOG_RETENTION_CONFIG", "/etc/bot-log-retention.json")
+    executable = os.environ.get("BOT_LOG_RETENTION_BIN", "/usr/local/sbin/bot-log-retention")
+    timer = os.environ.get("BOT_LOG_RETENTION_TIMER", "/etc/systemd/system/bot-log-retention.timer")
+    if not os.path.isfile(timer) or not os.path.isfile(executable) or not os.access(executable, os.X_OK):
+        return False
+    try:
+        with open(config, encoding="utf-8") as stream:
+            marker = json.load(stream)
+            return isinstance(marker, dict) and marker.get("version") == 1 and marker.get("managed_by") == "bot-log-retention"
+    except (OSError, ValueError):
+        return False
 
 
 def main(argv=None, *, free_fn=None, sender=None, now=None, out=None, err=None):
     out = sys.stdout if out is None else out
     err = sys.stderr if err is None else err
-    args = build_parser().parse_args(argv)
+    arguments = sys.argv[1:] if argv is None else argv
+    if shared_policy_installed():
+        message = {"event": "logging.retention_managed", "policy": "shared", "owner": "bot-log-retention.timer", "deleted": 0}
+        print(json.dumps(message) if "--json" in arguments else "MANAGED_BY bot-log-retention.timer deleted=0", file=out)
+        return 0
+    args = build_parser().parse_args(arguments)
     cfg = config_from_args(args)
     free_fn = free_fn or default_free_space
     now = time.time() if now is None else now
@@ -867,17 +619,55 @@ def main(argv=None, *, free_fn=None, sender=None, now=None, out=None, err=None):
     run = plan if args.dry_run else apply
     report = run(root_real, cfg, free_fn=free_fn, now=now)
 
-    alert = None
-    if args.alert and not args.dry_run:
-        state_file = args.state_file or os.path.join(root_real, STATE_FILE_NAME)
-        alert = send_alert(report, cfg, args.env_file, state_file, now, sender or telegram_send)
-
     if args.json:
-        _print_json_report(report, alert, out)
+        print(json.dumps({**report.to_dict(), "policy": "archive-only"}, indent=2), file=out)
     else:
-        _print_text_report(report, alert, out)
+        print("POLICY archive-only; archive deletion is owned by bot-log-retention.timer", file=out)
+        for line in report.lines():
+            print(line, file=out)
     return report.exit_code
 
 
+class _LoggedStream:
+    def __init__(self, output, log):
+        self.output = output
+        self.log = log
+
+    def write(self, text):
+        self.log.write(text)
+        self.log.flush()
+        return self.output.write(text)
+
+    def flush(self):
+        self.output.flush()
+        self.log.flush()
+
+
+def cli():
+    # Keep stdout machine-readable, and always retain private per-run diagnostics.
+    directory = tempfile.mkdtemp(prefix="esb-log-retention-", dir="/tmp")
+    os.chmod(directory, 0o700)
+    path = os.path.join(directory, "run.log")
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    status = 1
+    with os.fdopen(fd, "w", encoding="utf-8") as log:
+        stdout, stderr = _LoggedStream(sys.stdout, log), _LoggedStream(sys.stderr, log)
+        with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+            print(f"{time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())} LOG_PATH={path} stage=start", file=stderr)
+            try:
+                status = main()
+            except SystemExit as exc:
+                status = exc.code if isinstance(exc.code, int) else 1
+            except KeyboardInterrupt:
+                status = 130
+            except Exception as exc:
+                frames = [{"file": os.path.basename(frame.filename), "line": frame.lineno, "function": frame.name}
+                          for frame in traceback.extract_tb(exc.__traceback__)]
+                print(json.dumps({"event": "logging.archival_failed", "error_type": type(exc).__name__, "frames": frames}), file=stderr)
+            finally:
+                print(f"{time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())} LOG_PATH={path} stage=complete exit={status}", file=stderr)
+    return status
+
+
 if __name__ == "__main__":
-    sys.exit(main())
+    sys.exit(cli())

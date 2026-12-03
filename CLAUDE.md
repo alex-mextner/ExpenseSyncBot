@@ -580,7 +580,7 @@ Required in `.env` (see [.env.example](.env.example)):
 - **Process Manager:** PM2 (`expensesyncbot`, `bank-sync`, `expensesyncbot-stage`), `TZ=UTC`
 - **Reverse Proxy:** Caddy on the Banana, plain HTTP origin; config is the repo `Caddyfile` (symlinked to `/etc/caddy/Caddyfile`)
 - **Auto-deploy:** GitHub Actions on push to main; `deploy` job runs on the self-hosted runner `bananapi-esb` (label `bananapi-m4`). Never bypass with manual deploys.
-- **Logs:** PM2 logs at `/var/www/ExpenseSyncBot/logs/`. A deploy never deletes logs: it saves the outgoing release's logs (`logs/release-*`), a failed release's redacted evidence (`logs/failed-*`, path in the failure alert) and only `scripts/run-log-retention.sh` deletes, by size and free space.
+- **Logs:** PM2 logs at `/var/www/ExpenseSyncBot/logs/`. A deploy never deletes logs: it saves the outgoing release's logs (`logs/release-*`), a failed release's redacted evidence (`logs/failed-*`, path in the failure alert) and archive deletion belongs only to the machine-managed `bot-log-retention.timer`, with both minimum age and substantial volume required.
 - **Deploy lock and verdict:** every deploy on the home server, this repo's and HyperCalendarBot's, holds `/run/lock/odroid-deploy.lock` (`scripts/odroid-deploy-lock.sh`, byte-identical in both repos); after `pm2 reload` the job waits for a health verdict (`scripts/deploy-health.py`: slow start ≠ failure, dead/crash-looping = failed job, no auto-rollback).
 - Details, thresholds and how to read the evidence: [DEPLOY.md "Deploy reliability"](DEPLOY.md#deploy-reliability).
 
@@ -764,6 +764,10 @@ const logger = createLogger('my-module');
 - `String(error)` and `.message` lose the stack trace and are not acceptable.
 - For structured data: `logger.info({ data }, 'label')` — NOT `logger.info('label:', data)`.
 - For simple messages: `logger.info('message')` or template literal `logger.info(\`msg ${var}\`)`.
+
+The central Pino `hooks.streamWrite` boundary redacts every serialized record, including child bindings and error causes. Keep numeric severity and timestamps intact. Private AI traces use the same credential scrubber **before truncation**, so a clipped token cannot escape matching. Trace files are 0600, chat directories 0700, and write failures produce a bounded sanitized warning instead of disappearing silently.
+
+Legacy retention entrypoints never delete archives or read bot credentials. The shared machine service owns the 180-day minimum age and volume policy; if open-file visibility is incomplete, compatibility archival preserves the source.
 
 ## Linting
 

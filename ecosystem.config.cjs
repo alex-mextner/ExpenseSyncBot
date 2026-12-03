@@ -17,10 +17,11 @@ module.exports = {
       },
       error_file: '/var/www/ExpenseSyncBot/logs/error.log',
       out_file: '/var/www/ExpenseSyncBot/logs/out.log',
-      log_date_format: 'YYYY-MM-DD HH:mm:ss Z',
+      // Explicit empty format clears a prior PM2 prefix during reload. Pino owns time.
+      log_date_format: '',
       merge_logs: true,
-      time: true,
-      // Log rotation handled by pm2-logrotate (installed/configured by deploy.yml).
+      time: false,
+      // Rotation and archives are managed by the host bot-log-retention service.
     },
     {
       name: 'bank-sync',
@@ -39,9 +40,10 @@ module.exports = {
       },
       error_file: '/var/www/ExpenseSyncBot/logs/bank-sync-error.log',
       out_file: '/var/www/ExpenseSyncBot/logs/bank-sync-out.log',
-      log_date_format: 'YYYY-MM-DD HH:mm:ss Z',
+      // Explicit empty format clears a prior PM2 prefix during reload. Pino owns time.
+      log_date_format: '',
       merge_logs: true,
-      time: true,
+      time: false,
     },
   ],
 };

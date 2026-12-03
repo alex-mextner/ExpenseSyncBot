@@ -1,20 +1,30 @@
-// Pino logger factory — create module-specific child loggers via createLogger()
+// Pino logger factory with one redaction boundary for every serialized record.
+import { hostname } from 'node:os';
 import pino from 'pino';
+import { createLogSanitizer } from './log-sanitizer';
 
-function getLogLevel(): string {
-  if (process.env['LOG_LEVEL']) return process.env['LOG_LEVEL'];
-  if (process.env.NODE_ENV === 'test') return 'silent';
-  if (process.env.NODE_ENV === 'production') return 'info';
-  return 'debug';
-}
+const service = 'expense-sync-bot';
+const environment = process.env.NODE_ENV ?? 'production';
+const sanitizer = createLogSanitizer(JSON.parse, service);
 
 export const logger = pino({
-  level: getLogLevel(),
-  ...(process.env.NODE_ENV !== 'production' && process.env.NODE_ENV !== 'test'
+  level:
+    process.env['LOG_LEVEL'] ||
+    (environment === 'test' ? 'silent' : environment === 'production' ? 'info' : 'debug'),
+  base: {
+    service,
+    environment,
+    pid: process.pid,
+    hostname: hostname(),
+    ...(process.env['BUILD_SHA'] && { version: process.env['BUILD_SHA'] }),
+  },
+  serializers: { err: pino.stdSerializers.errWithCause, error: pino.stdSerializers.errWithCause },
+  hooks: { streamWrite: sanitizer.line },
+  ...(environment === 'development' && process.stdout.isTTY
     ? {
         transport: {
           target: 'pino-pretty',
-          options: { colorize: true, translateTime: 'SYS:HH:MM:ss' },
+          options: { colorize: true, translateTime: 'SYS:HH:mm:ss' },
         },
       }
     : {}),

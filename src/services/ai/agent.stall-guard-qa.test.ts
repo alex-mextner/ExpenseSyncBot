@@ -79,7 +79,11 @@ describe('ExpenseBotAgent', () => {
         // The tool results stay, so the re-run can answer without calling tools again.
         expect(rerun.filter((m) => m.role === 'tool')).toHaveLength(1);
         expect(logMock.warn).toHaveBeenCalledWith(
-          expect.objectContaining({ leak: expect.stringContaining('The assistant') }),
+          expect.objectContaining({
+            event: 'ai.reasoning_detected',
+            leakedTextLength: expect.any(Number),
+            action: 'retry',
+          }),
           expect.stringContaining('reasoning'),
         );
         expect(mockValidateResponse).not.toHaveBeenCalled();
