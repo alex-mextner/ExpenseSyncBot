@@ -140,8 +140,8 @@ describe('findReasoningLeak', () => {
     expect(findReasoningLeak(answer, question)).toBeNull();
   });
 
-  // Sizes where a quadratic scan takes seconds and the linear one milliseconds, so the loose bound
-  // tells them apart without failing on a busy CI machine.
+  // Keep the one-second CPU-work bound: scheduler contention on a shared CI runner is not
+  // scanner complexity. A quadratic scan still exceeds the same budget on these inputs.
   it.each([
     ['Cyrillic letters', `${'а'.repeat(100_000)} The user asks for totals. Let me answer.`],
     ['"<" without ">"', `Итого 5 EUR ${'<'.repeat(200_000)}`],
@@ -149,9 +149,10 @@ describe('findReasoningLeak', () => {
     ['<code> without a closing tag', `Итого 5 EUR ${'<code>'.repeat(30_000)}`],
     ['many closed <code> blocks', `Итого 5 EUR ${'<code>x</code> '.repeat(30_000)}`],
   ])('a long run of %s is scanned in linear time', (_label, answer) => {
-    const started = performance.now();
+    const started = process.cpuUsage();
     findReasoningLeak(answer, RU_QUESTION);
-    expect(performance.now() - started).toBeLessThan(1000);
+    const elapsed = process.cpuUsage(started);
+    expect((elapsed.user + elapsed.system) / 1000).toBeLessThan(1000);
   });
 
   it.each([

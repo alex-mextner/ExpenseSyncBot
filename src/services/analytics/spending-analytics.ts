@@ -1,9 +1,11 @@
 /** Spending analytics — computes financial snapshots with trends, anomalies, and budget burn rates */
+import Big from 'big.js';
 import { format, getDaysInMonth, startOfMonth, subDays, subMonths } from 'date-fns';
-import { BASE_CURRENCY, type CurrencyCode } from '../../config/constants';
+import { BASE_CURRENCY, type CurrencyCode, getCurrencyPrecision } from '../../config/constants';
 import { database } from '../../database';
 import type { Budget } from '../../database/types';
-import { convertCurrency } from '../currency/converter';
+import { convertCurrency, convertCurrencyBig } from '../currency/converter';
+import { sumExpensesInCurrency } from '../currency/totals';
 import {
   buildCategoryProfiles,
   buildIntervalProfiles,
@@ -209,7 +211,7 @@ interface MonthProgress {
 
 /** Per-category inputs for one budget's burn-rate computation (amounts in EUR). */
 interface CategorySpendInputs {
-  spentEur: number;
+  spent: number;
   txCount: number;
   profileEur: CategoryProfile | null;
   lastTxDay: number | undefined;
@@ -248,10 +250,8 @@ function computeBudgetBurnRate(
   inputs: CategorySpendInputs,
 ): BudgetBurnRate {
   const { dayOfMonth, daysInMonth, daysElapsed, daysRemaining } = month;
-  const { spentEur, txCount, profileEur, lastTxDay, intervalProfile } = inputs;
+  const { spent, txCount, profileEur, lastTxDay, intervalProfile } = inputs;
   const currency = budget.currency as CurrencyCode;
-  // Convert EUR spent to budget currency for comparison
-  const spent = convertCurrency(spentEur, BASE_CURRENCY, currency);
 
   const dailyBurnRate = daysElapsed > 0 ? Math.round((spent / daysElapsed) * 100) / 100 : 0;
 
@@ -283,6 +283,7 @@ function computeBudgetBurnRate(
     daily_burn_rate: Math.round(dailyBurnRate * 100) / 100,
     projected_total: Math.round(projectedTotal * 100) / 100,
     projected_overshoot: Math.round(projectedOvershoot * 100) / 100,
+    forecast_available: hasEnoughActivity,
     runway_days: runwayDays === Infinity ? 999 : Math.round(runwayDays * 10) / 10,
     status: classifyBurnStatus(
       spent,
@@ -389,10 +390,9 @@ export class SpendingAnalytics {
 
     const categoryTotals =
       prefetchedCategoryTotals ?? database.expenses.getCategoryTotals(groupId, monthStart, today);
-    const categorySpentEur: Record<string, number> = {};
+    const currencyTotals = database.expenses.getCategoryCurrencyTotals(groupId, monthStart, today);
     const categoryTxCount: Record<string, number> = {};
     for (const ct of categoryTotals) {
-      categorySpentEur[ct.category] = ct.total;
       categoryTxCount[ct.category] = ct.tx_count;
     }
 
@@ -418,7 +418,10 @@ export class SpendingAnalytics {
 
       results.push(
         computeBudgetBurnRate(budget, month, {
-          spentEur: categorySpentEur[budget.category] || 0,
+          spent: sumExpensesInCurrency(
+            currencyTotals.filter((row) => row.category === budget.category),
+            budget.currency,
+          ),
           txCount: categoryTxCount[budget.category] || 0,
           profileEur: categoryProfiles.get(budget.category) ?? null,
           lastTxDay: lastTxByCategory[budget.category],
@@ -721,7 +724,7 @@ export class SpendingAnalytics {
   }
 
   /**
-   * Budget utilization rate (total budget vs total spent)
+   * Utilization of stored category budgets; custom-prompt overall caps are not structured limits.
    */
   protected computeBudgetUtilization(
     groupId: number,
@@ -734,29 +737,33 @@ export class SpendingAnalytics {
       prefetchedBudgets ?? database.budgets.getAllBudgetsForMonth(groupId, currentMonth);
     if (budgets.length === 0) return null;
 
-    // Sum all budgets in EUR
-    let totalBudgetEur = 0;
-    for (const budget of budgets) {
-      const limitEur = convertCurrency(
-        budget.limit_amount,
-        budget.currency as CurrencyCode,
-        BASE_CURRENCY,
-      );
-      totalBudgetEur += limitEur;
-    }
-
-    const totalSpentEur = database.expenses.getTotalEurForRange(groupId, monthStart, today);
-
-    const remaining = totalBudgetEur - totalSpentEur;
-    const utilizationPercent = totalBudgetEur > 0 ? (totalSpentEur / totalBudgetEur) * 100 : 0;
-    const remainingPercent = totalBudgetEur > 0 ? (remaining / totalBudgetEur) * 100 : 0;
+    const currency = database.groups.findById(groupId)?.default_currency ?? BASE_CURRENCY;
+    const categories = [...new Set(budgets.map((budget) => budget.category))];
+    const categorySet = new Set(categories);
+    const totalBudget = budgets
+      .reduce(
+        (sum, budget) =>
+          sum.plus(convertCurrencyBig(new Big(budget.limit_amount), budget.currency, currency)),
+        new Big(0),
+      )
+      .round(getCurrencyPrecision(currency))
+      .toNumber();
+    const categoryTotals = database.expenses
+      .getCategoryCurrencyTotals(groupId, monthStart, today)
+      .filter((expense) => categorySet.has(expense.category));
+    const totalSpent = sumExpensesInCurrency(categoryTotals, currency);
+    const remaining = new Big(totalBudget).minus(totalSpent).toNumber();
+    const percentage = (amount: number) =>
+      totalBudget > 0 ? new Big(amount).div(totalBudget).times(100).round(1).toNumber() : 0;
 
     return {
-      total_budget: Math.round(totalBudgetEur * 100) / 100,
-      total_spent: Math.round(totalSpentEur * 100) / 100,
-      remaining: Math.round(remaining * 100) / 100,
-      utilization_percent: Math.round(utilizationPercent * 10) / 10,
-      remaining_percent: Math.round(remainingPercent * 10) / 10,
+      currency,
+      categories,
+      total_budget: totalBudget,
+      total_spent: totalSpent,
+      remaining,
+      utilization_percent: percentage(totalSpent),
+      remaining_percent: percentage(remaining),
     };
   }
 

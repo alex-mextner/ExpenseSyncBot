@@ -583,9 +583,9 @@ function buildAutoSyncExpensesMessage(result: SyncResult, cacheKey: string): Syn
 export async function ensureFreshExpenses(
   groupId: number,
   telegramGroupId?: number,
-): Promise<void> {
+): Promise<boolean | undefined> {
   const last = lastExpenseSyncByGroup.get(groupId) || 0;
-  if (Date.now() - last < SYNC_COOLDOWN_MS) return;
+  if (Date.now() - last < SYNC_COOLDOWN_MS) return false;
 
   try {
     lastExpenseSyncByGroup.set(groupId, Date.now());
@@ -607,6 +607,7 @@ export async function ensureFreshExpenses(
         ),
       );
     }
+    return hasChanges;
   } catch (err) {
     logger.error({ err }, `[AUTO-SYNC] Expenses failed for group ${groupId}`);
   }
