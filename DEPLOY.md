@@ -543,3 +543,9 @@ pm2 save
 3. **Self-hosted runner = code execution on the home server** — keep the fork-PR and bot-PR guards in `stage-bot.yml` and fork-PR workflow approval for all outside contributors
 4. **Database backups should be encrypted** if stored externally
 5. The origin Caddy is plain HTTP and reachable from the LAN and tailnet only (no router port forwards; cloudflared dials out)
+
+## Container image (Raspberry Pi cluster)
+
+`.github/workflows/image.yml` builds the `Dockerfile` for linux/arm64 on GitHub's native ARM runner and pushes `ghcr.io/alex-mextner/expensesyncbot:<full commit sha>` (`:latest` only from `main`). Pull requests build and smoke-test without pushing. The workflow is independent of `deploy.yml`: the odroid pm2 flow is unchanged.
+
+One image, two processes: the default command is the main bot (`bun run index.ts`: Telegram long polling and the HTTP API on port 3311, `GET /health`); the bank sync runs from the same image as `bun bank-sync.ts`. The image runs as uid/gid 10001, keeps the SQLite database and receipt photos in `/app/data` (a volume) and optional AI debug transcripts in `/app/logs`, and contains the built Mini App (`/app/miniapp/dist`) and `/app/public`. The bun server does not serve those static files (Caddy does on the odroid), so the cluster must serve them from the image. It holds no secrets: configuration is environment variables at runtime. `curl`, `sh` and `flock` are present.

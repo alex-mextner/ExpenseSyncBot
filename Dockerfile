@@ -35,6 +35,9 @@ RUN bun install --cwd src/services/bank/ZenPlugins
 # Stage 3: Mini App (Vite) static build -> miniapp/dist.
 FROM bun AS miniapp
 WORKDIR /app/miniapp
+# The Mini App's tsc finds `import.meta.env` through the @types/bun of the repo-root node_modules
+# (an ancestor directory, as in a normal checkout); mirror that layout here.
+COPY --from=deps /app/node_modules /app/node_modules
 COPY miniapp/package.json miniapp/bun.lock ./
 RUN bun install --frozen-lockfile
 COPY miniapp ./
@@ -44,9 +47,9 @@ RUN bun run build
 FROM debian:bookworm-slim AS runner
 WORKDIR /app
 # util-linux provides flock (the single-writer fence wrapper used by the cluster manifests);
-# tzdata keeps TZ=UTC explicit.
+# curl serves the cluster's liveness probe; tzdata keeps TZ=UTC explicit.
 RUN apt-get update && \
-    apt-get install -y --no-install-recommends ca-certificates tzdata util-linux && \
+    apt-get install -y --no-install-recommends ca-certificates curl tzdata util-linux && \
     rm -rf /var/lib/apt/lists/*
 COPY --from=bun /usr/local/bin/bun /usr/local/bin/bun
 

@@ -76,6 +76,8 @@ jobs:
           # Every check must pass: sh -c with `set -e` stops at the first missing piece.
           docker run --rm --entrypoint sh "$IMAGE" -ec '
             command -v flock
+            command -v curl
+            command -v sh
             bun --version
             test "$(id -u)" = 10001
             test -d /app/data && test -w /app/data
