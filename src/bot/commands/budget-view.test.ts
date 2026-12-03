@@ -1,6 +1,7 @@
 // Tests for the rich-text /budget view: Russian month, aligned <pre> table, totals, markers, 4096 split
 
 import { mock } from 'bun:test';
+import Big from 'big.js';
 import type { CurrencyCode } from '../../config/constants';
 import { createMockLogger } from '../../test-utils/mocks/logger';
 
@@ -11,12 +12,17 @@ interface BudgetStub {
 }
 
 const mockExpenses = {
-  getCategoryTotals: mock(
+  getCategoryCurrencyTotals: mock(
     (
       _groupId: number,
       _from: string,
       _to: string,
-    ): Array<{ category: string; total: number }> => [],
+    ): Array<{
+      category: string;
+      currency: CurrencyCode;
+      amount: number;
+      eur_amount: number;
+    }> => [],
   ),
 };
 const mockBudgets = {
@@ -61,16 +67,18 @@ function tableRows(text: string): string[] {
   return text
     .split('\n')
     .map((line) => line.replace(/<\/?pre>/g, ''))
-    .filter((line) => line.includes(' / ') && /[🟢🟡🔴]/u.test(line));
+    .filter((line) => line.includes(' / ') && /[🟢🟡🔴⚪]/u.test(line));
 }
 
 beforeEach(() => {
-  mockExpenses.getCategoryTotals.mockReset();
-  mockExpenses.getCategoryTotals.mockReturnValue([]);
+  mockExpenses.getCategoryCurrencyTotals.mockReset();
+  mockExpenses.getCategoryCurrencyTotals.mockReturnValue([]);
   mockBudgets.getAllBudgetsForMonth.mockReset();
   mockBudgets.getAllBudgetsForMonth.mockReturnValue([]);
   snapshotMock.mockReset();
   snapshotMock.mockReturnValue({ technicalAnalysis: null });
+  mockGroups.findById.mockReset();
+  mockGroups.findById.mockReturnValue({ id: 1, default_currency: 'EUR' });
   logMock.error.mockClear();
   logMock.warn.mockClear();
 });
@@ -105,7 +113,9 @@ describe('formatBudgetProgress', () => {
       budget('Transportation costs', 1200),
       budget('Hi', 50),
     ]);
-    mockExpenses.getCategoryTotals.mockReturnValue([{ category: 'Food', total: 77 }]);
+    mockExpenses.getCategoryCurrencyTotals.mockReturnValue([
+      { category: 'Food', currency: 'EUR', amount: 77, eur_amount: 77 },
+    ]);
     const rows = tableRows(allText());
     const positions = rows.map((row) => row.indexOf(' / '));
     expect(rows).toHaveLength(3);
@@ -124,24 +134,59 @@ describe('formatBudgetProgress', () => {
       budget('Food', 500, 'EUR'),
       budget('Taxi', 20000, 'RSD'),
     ]);
+    mockExpenses.getCategoryCurrencyTotals.mockReturnValue([
+      { category: 'Food', currency: 'EUR', amount: 50, eur_amount: 50 },
+      { category: 'Taxi', currency: 'RSD', amount: 1900, eur_amount: 16.33 },
+      { category: 'Unbudgeted', currency: 'RSD', amount: 9000, eur_amount: 77.4 },
+    ]);
     const text = allText();
-    expect(text).toContain('Итого EUR');
-    expect(text).toContain('Итого RSD');
-    expect(text).toContain('Всего');
+    const taxiRow = tableRows(text).find((row) => row.includes('Taxi'));
+    expect(taxiRow).toContain('1900.00');
+    expect(text).not.toContain('Unbudgeted');
+    expect(mockExpenses.getCategoryCurrencyTotals).toHaveBeenCalledWith(
+      1,
+      '2026-10-01',
+      '2026-10-31',
+    );
+    expect(text).toContain('Итого активные EUR');
+    expect(text).toContain('Итого активные RSD');
+    expect(text).toContain('Всего активные');
+  });
+
+  it('mixed-currency grand total preserves original amounts in the display currency', () => {
+    mockGroups.findById.mockReturnValue({ id: 1, default_currency: 'RSD' });
+    mockBudgets.getAllBudgetsForMonth.mockReturnValue([
+      budget('Food', 100, 'EUR'),
+      budget('Taxi', 10_000, 'RSD'),
+    ]);
+    mockExpenses.getCategoryCurrencyTotals.mockReturnValue([
+      { category: 'Food', currency: 'RSD', amount: 1901, eur_amount: 16.35 },
+      { category: 'Taxi', currency: 'EUR', amount: 10, eur_amount: 10 },
+      { category: 'Unbudgeted', currency: 'RSD', amount: 9000, eur_amount: 77.4 },
+    ]);
+    // Oracle uses original RSD plus the foreign EUR subtotal; never the rounded Food budget row.
+    const expectedSpent = new Big(1901).plus(new Big(10).div('0.0086')).round(2).toFixed(2);
+    const expectedLimit = new Big(100).div('0.0086').plus(10_000).round(2).toFixed(2);
+    const combined = allText()
+      .split('\n')
+      .find((line) => line.includes('Всего'));
+    expect(combined).toContain('RSD');
+    expect(combined).toContain(expectedSpent);
+    expect(combined).toContain(expectedLimit);
   });
 
   it('does not add a combined line for a single currency', () => {
     mockBudgets.getAllBudgetsForMonth.mockReturnValue([budget('Food', 500), budget('Rent', 900)]);
     const text = allText();
-    expect(text).toContain('Итого EUR');
+    expect(text).toContain('Итого активные EUR');
     expect(text).not.toContain('Всего');
   });
 
   it('orders rows by usage percentage, highest first', () => {
     mockBudgets.getAllBudgetsForMonth.mockReturnValue([budget('Low', 1000), budget('High', 100)]);
-    mockExpenses.getCategoryTotals.mockReturnValue([
-      { category: 'Low', total: 100 },
-      { category: 'High', total: 90 },
+    mockExpenses.getCategoryCurrencyTotals.mockReturnValue([
+      { category: 'Low', currency: 'EUR', amount: 100, eur_amount: 100 },
+      { category: 'High', currency: 'EUR', amount: 90, eur_amount: 90 },
     ]);
     const text = allText();
     expect(text.indexOf('High')).toBeLessThan(text.indexOf('Low'));
@@ -153,15 +198,58 @@ describe('formatBudgetProgress', () => {
       budget('Warn', 100),
       budget('Over', 100),
     ]);
-    mockExpenses.getCategoryTotals.mockReturnValue([
-      { category: 'Calm', total: 10 },
-      { category: 'Warn', total: 95 },
-      { category: 'Over', total: 150 },
+    mockExpenses.getCategoryCurrencyTotals.mockReturnValue([
+      { category: 'Calm', currency: 'EUR', amount: 10, eur_amount: 10 },
+      { category: 'Warn', currency: 'EUR', amount: 95, eur_amount: 95 },
+      { category: 'Over', currency: 'EUR', amount: 150, eur_amount: 150 },
     ]);
     const rows = tableRows(allText());
     expect(rows.find((r) => r.includes('Calm'))).toContain('🟢');
     expect(rows.find((r) => r.includes('Warn'))).toContain('🟡');
     expect(rows.find((r) => r.includes('Over'))).toContain('🔴');
+  });
+
+  it('active-only totals and disabled rows retain their own factual scopes', () => {
+    mockBudgets.getAllBudgetsForMonth.mockReturnValue([budget('Food', 100), budget('Rent', 0)]);
+    mockExpenses.getCategoryCurrencyTotals.mockReturnValue([
+      { category: 'Food', currency: 'EUR', amount: 50, eur_amount: 50 },
+      { category: 'Rent', currency: 'EUR', amount: 1000, eur_amount: 1000 },
+      { category: 'Unlisted', currency: 'EUR', amount: 2000, eur_amount: 2000 },
+    ]);
+    const text = allText();
+    const active = text.split('\n').find((line) => line.includes('Итого активные EUR'));
+    expect(active).toContain('50.00');
+    expect(active).toContain('100.00');
+    expect(active).toContain('50%');
+    const disabled = tableRows(text).find((row) => row.includes('Rent'));
+    expect(disabled).toContain('⚪');
+    expect(disabled).toContain('1000.00');
+    expect(disabled).toContain('выкл.');
+    expect(disabled).not.toContain('🔴');
+    expect(disabled).not.toContain('%');
+    expect(text).toContain('Расходы в отключённых категориях: 1000.00 EUR');
+    expect(text).toContain(
+      `Всего записано по указанным категориям: ${new Big(50).plus(1000).toFixed(2)} EUR`,
+    );
+    expect(text).not.toContain('Unlisted');
+  });
+
+  it('all disabled budgets retain recorded amounts without active utilization', () => {
+    mockBudgets.getAllBudgetsForMonth.mockReturnValue([budget('Rent', 0)]);
+    mockExpenses.getCategoryCurrencyTotals.mockReturnValue([
+      { category: 'Rent', currency: 'EUR', amount: 1000, eur_amount: 1000 },
+    ]);
+    const text = allText();
+    expect(text).toContain('Активные бюджеты не установлены.');
+    expect(text).toContain('Расходы в отключённых категориях: 1000.00 EUR');
+    expect(text).toContain('Всего записано по указанным категориям: 1000.00 EUR');
+    const disabled = tableRows(text).find((row) => row.includes('Rent'));
+    expect(disabled).toContain('⚪');
+    expect(disabled).toContain('1000.00');
+    expect(disabled).toContain('выкл.');
+    expect(disabled).not.toContain('🔴');
+    expect(disabled).not.toContain('%');
+    expect(text).not.toContain('Итого активные');
   });
 
   it('shows 0% when nothing was spent', () => {

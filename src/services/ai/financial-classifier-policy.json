@@ -1,0 +1,8 @@
+{
+  "schemaVersion": 2,
+  "model": "typesafe-ai/jev-1.14.0",
+  "rejectAtOrAbove": 0.5,
+  "calibration": "pending",
+  "datasetSha256": null,
+  "executionTraceSchemaVersion": 2
+}

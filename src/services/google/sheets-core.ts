@@ -260,15 +260,17 @@ export function isRateLimitError(err: unknown): boolean {
 export async function withSheetsRetry<T>(
   fn: () => Promise<T>,
   label: string,
-  opts?: { sleepFn?: (ms: number) => Promise<void>; randomFn?: () => number },
+  opts?: { sleepFn?: (ms: number) => Promise<void>; randomFn?: () => number; signal?: AbortSignal },
 ): Promise<T> {
   const sleepFn = opts?.sleepFn ?? sleep;
   const randomFn = opts?.randomFn ?? Math.random;
   let lastErr: unknown;
   for (let attempt = 0; attempt < GOOGLE_SHEETS_LIMITS.maxAttempts; attempt++) {
     try {
+      opts?.signal?.throwIfAborted();
       return await fn();
     } catch (err) {
+      opts?.signal?.throwIfAborted();
       lastErr = err;
       if (!isRateLimitError(err)) throw err;
       if (attempt === GOOGLE_SHEETS_LIMITS.maxAttempts - 1) break;
