@@ -135,11 +135,14 @@ function formatBurnRates(burnRates: BudgetBurnRate[], displayCurrency: CurrencyC
     // br amounts are in br.currency; convert to displayCurrency for consistent AI context
     const budgetCur = br.currency as CurrencyCode;
     const cv = (v: number) => convertCurrency(v, budgetCur, displayCurrency);
+    const forecast = br.forecast_available
+      ? `Прогноз к концу месяца: ${formatAmount(cv(br.projected_total), displayCurrency, true)}. ` +
+        `Запас: ${br.runway_days < 999 ? `${br.runway_days.toFixed(0)} дней` : '∞'}. `
+      : 'Недостаточно данных для прогноза и запаса. ';
     lines.push(
       `- ${br.category}: ТОЧНО ${formatAmount(cv(br.spent), displayCurrency, true)} потрачено из ${formatAmount(cv(br.budget_limit), displayCurrency, true)} (${percent}%). ` +
         `Темп: ${formatAmount(cv(br.daily_burn_rate), displayCurrency, true)}/день. ` +
-        `Прогноз к концу месяца: ${formatAmount(cv(br.projected_total), displayCurrency, true)}. ` +
-        `Запас: ${br.runway_days < 999 ? `${br.runway_days.toFixed(0)} дней` : '∞'}. ` +
+        forecast +
         `[${statusLabel}]`,
     );
   }

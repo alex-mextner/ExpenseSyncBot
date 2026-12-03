@@ -14,6 +14,8 @@ export interface BudgetBurnRate {
   daily_burn_rate: number;
   projected_total: number;
   projected_overshoot: number;
+  /** The existing activity gate permits forecast and runway claims only when true. */
+  forecast_available: boolean;
   runway_days: number;
   status: 'on_track' | 'warning' | 'critical' | 'exceeded';
 }

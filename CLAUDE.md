@@ -17,10 +17,8 @@ bun run dev
 # Run in production mode
 bun run start
 
-# Type checking
-bun run type-check
-# or directly:
-tsc --noEmit
+# Whole-repository type checking (managed RunPod)
+sh scripts/run-heavy-check.sh -- bun run type-check
 
 # Linting
 bun run lint          # check
@@ -31,33 +29,44 @@ bun run format        # format with Biome
 node_modules/.bin/lefthook install --force
 ```
 
-### Heavy work runs on the server
+### Heavy verification: CI or RunPod only
 
-This workstation is shared by many agent sessions, the review queue and the owner's own
-desktop; a full suite here starves all of them (it froze the machine twice on 2026-10-10).
-**Rule: locally, a single test file at most; the full suite, coverage, whole-repo typecheck and
-docker go to the owner's server** via the shared `server-offload` skill
-(script `~/.agents/skills/server-offload/server-run`, on PATH as `server-run`). Never the
-odroid for heavy work.
-
-Heavy here: `bun run test` (the isolated runner over every test file), `bun run
-test:coverage`.
+Full suites, coverage, whole-repository typechecks and unused-code checks, adversarial tests,
+and mutation tests run only in established CI jobs or managed RunPod. Never run them manually
+on RDC, a workstation, home or bread, including over SSH. Setting `CI=1` does not turn a shell
+command into a CI job. Local verification is limited to one focused test file and linting the
+changed files. These rules follow the owner's 2026-11-13 correction.
 
 ```bash
-server-run -- bun run test                  # full suite on the server
-server-run -- bun run test:coverage         # coverage
+runpod-run -- bun run test                  # full isolated suite
+runpod-run -- bun run test:coverage         # coverage
+runpod-run -- bun run type-check            # whole-repository typecheck
+runpod-run -- bunx knip                     # unused-code check before a commit
 bun test src/<area>/<one>.test.ts           # local: one file, that's the limit
 ```
 
-The pre-push hook (`lefthook.yml`) runs the same `server-run -- bun run test`
-(`~/.agents/skills/server-offload/server-run` by absolute path, else `server-run` on PATH; machines
-with neither run it locally). The
-sync copies every tracked and untracked-but-not-ignored file in the checkout to the server:
-keep secrets (only `.env`, `.env.development.local`, `.env.test.local` and `.env.production.local` are ignored; a stray `.env.staging.local`, `tokens.local`, downloaded credential, …) out of
-the checkout or git-ignored before offloading — tests need no credentials.
+The pre-commit typecheck and pre-push full suite use `scripts/run-heavy-check.sh`, which invokes
+`runpod-run` from `PATH`, preserves its exit status, and fails closed if it is unavailable.
+Install the managed `runpod-offload` skill and configure its credentials before committing or
+pushing; GUI/IDE Git must also have `runpod-run` on `PATH`. There is no `server-run` or local
+fallback. Existing CI jobs run the same underlying commands directly in their isolated runners.
+The global git-hook dispatcher and staged-file lint remain enabled. The wrapper prints its private
+`/tmp/esb-heavy-check.<run-id>/run.log` path at startup and completion, records safe stage/check
+labels and the real exit code, and leaves detailed command output to the managed runner's logs.
+Read and remove task-owned wrapper logs when the task is complete; never delete another run's logs.
 
-`server-run --status` lists the remote checkouts; run `server-run --clean` when you finish a task so
-stale checkouts do not pile up on the server.
+RunPod sync includes uncommitted changes and untracked files unless Git ignores them. The
+installed runner builds its rsync exclusions from both ignored untracked files and ignored tracked
+files, so a force-added file matching an ignore rule is excluded too. This repository ignores
+`.env` and every `.env.*` runtime variant, including `.env.staging` and `.env.staging.local`, while
+keeping `.env.example` templates available. Interrupted `.tmp-hooks-guard-*` and
+`.tmp-heavy-check-*` test sandboxes are excluded as well.
+
+Keep credentials with other filenames outside the checkout or add a specific ignore rule before
+offloading; the ordinary test suite needs no credentials. Additional non-Git `--sync-dir` folders
+receive only the runner's fixed exclusions and must not contain secrets. Follow the managed
+runner's budget and capacity limits. It terminates its pod after a run by default; verify
+`runpod-run --status` shows no pod owned by the task when done.
 
 ### Deployment
 
@@ -176,10 +185,10 @@ Bot has a full AI agent with tool calling, accessible by mentioning `@ExpenseSyn
 
 **Architecture:** `src/services/ai/`
 
-- [agent.ts](src/services/ai/agent.ts) - `ExpenseBotAgent` — Anthropic Claude agent with tool calling loop. Streams text to Telegram, executes tools, manages conversation. Only final text responses saved to chat history.
+- [agent.ts](src/services/ai/agent.ts) - `ExpenseBotAgent` — Anthropic Claude agent with tool calling loop. Shows tool progress, executes tools, and validates final text before publishing it to Telegram. Only final text responses are saved to chat history.
 - [tools.ts](src/services/ai/tools.ts) - Tool definitions (get expenses, budgets, stats, bank balances, etc.)
 - [tool-executor.ts](src/services/ai/tool-executor.ts) - Executes AI tool calls against the database
-- [telegram-stream.ts](src/services/ai/telegram-stream.ts) - Streams AI responses to Telegram in real-time via message editing
+- [telegram-stream.ts](src/services/ai/telegram-stream.ts) - Updates Telegram messages; the agent holds candidate answer text until financial validation completes
 - [response-validator.ts](src/services/ai/response-validator.ts) - Validates AI output (no markdown, no hallucinated links)
 - [debug-logger.ts](src/services/ai/debug-logger.ts) - Full request/response logging to `logs/chats/`
 
@@ -196,7 +205,9 @@ Bot has a full AI agent with tool calling, accessible by mentioning `@ExpenseSyn
 - There is no fixed round cap: the stall guard ([stall-guard.ts](src/services/ai/stall-guard.ts), spec `docs/specs/2026-10-13-agent-stall-guard.md`) judges every tool round. Signals: the same call+result 3×, 4 `calculate`-only rounds in a row, 3 all-error rounds, A/B alternation, 3 rounds with nothing new. First signal → a `[SYSTEM]` nudge; later ones → handoff: the provider that answered the stalled round is excluded for the rest of the run (`aiStreamRound({ excludeProviders })`, retries and the forced round included), the next one of the health-ordered smart chain continues with the whole history, and the work log shows `🔄 Передаю задачу <provider>…`. After 2 handoffs, or with no provider left, the run must answer. Safety caps: 40 tool rounds; answer once only 45 s (one provider timeout) are left of the 240 s run deadline. Thresholds were checked against the 2026-10-12 runs and the 171 healthy prod runs (zero false alarms) — re-check against `agent_trajectories` before changing them.
 - A nudge does not reset the guard's streaks: a round right after it that keeps the same pattern hands off at once (stage QA of PR #170: a post-nudge `calculate` had counted as a fresh start). Nudge, handoff note and forced final prompt all carry the partial-data rule: never present a sum of part of the data as the total.
 - `get_expenses` detail pages always state `Showing a–b of N expenses (page p of P)`, `Total for all N expenses: …` (the authoritative total, also in the group currency when another one was requested) and, while pages remain, a `More pages` line with the exact next call. Models summed page 1 of 8 as the month total before this (stage QA of PR #170).
-- When the stall guard ends the tool rounds, one forced final round runs with the tools still declared and `toolChoice: 'none'` (accepted by z.ai and Claude in the 2026-10-12 live check; dropping the tools made Claude refuse to sum, since rule 7 sends all arithmetic to `calculate`). Tool calls returned anyway are ignored. A mention, a run with a write tool, or a forced run never ends silently.
+- When the stall guard ends the tool rounds, one forced final round runs with the tools still declared and `toolChoice: 'none'` (accepted by z.ai and Claude in the 2026-10-12 live check). It may quote values already computed by successful tools; it may not add, convert, or invent missing values. Tool calls returned anyway are ignored. A mention, a run with a write tool, or a forced run never ends silently.
+- [financial-evidence.ts](src/services/ai/financial-evidence.ts) keeps successful financial evidence for the current run. Mutations invalidate previous reads/calculations, while confirmed write receipts survive. [financial-response-guard.ts](src/services/ai/financial-response-guard.ts) rejects unsupported or ambiguous financial text before publication, allows one read-only repair, and otherwise returns source receipts/results. The repair cannot repeat writes; provider failures retain saved receipts and their IDs.
+- `/advice` also holds candidate text until validation against its authoritative analytics snapshot. Budget forecast/runway claims are available only when the existing activity gate passes; missing analytics must never trigger an ungated linear forecast.
 - Empty or tools-only replies are never shipped (`TelegramStreamWriter.finalize`): silence is allowed only for non-mention chatter with no write tool and no forced answer — a blank/`...`/`[SKIP]` answer if no tools ran, only the bare `[SKIP]` marker after read-only tools; otherwise the user sees the no-answer message. The work log is always rendered as a collapsed `<blockquote expandable>` at the TOP of the reply.
 - Every `run()` writes one `agent_trajectories` row and one `agent_trajectory_rounds` row per tool round (dataset for the learned stall classifier, phases 1–3 of the spec): tool names, per-run-seeded arg/result hashes, providers, timings, decisions, outcome, and the gap to the group's next question if under 5 min. Never store message text, tool arguments or results there.
 - Every provider **attempt** of `aiStreamRound` writes one `ai_usage_events` row (migration 053; [usage-recorder.ts](src/services/ai/usage-recorder.ts)): `at`, `provider` (`zai`/`claude`/`hf`/`openrouter`; rows written before Groq was dropped carry `groq` and still render), `model`, `chain` (`smart`/`fast`/`ocr`), `purpose` (required `purpose` option of `aiStreamRound`: `agent`, `agent_final`, `agent_batch`, `advice`, `validator`, `advice_validator`, `prefill`, `merchant`, `receipt_parse`, `receipt_summary`, `ocr`, `dev_agent`, `code_review`, `replay`, `probe`), `outcome` (`ok`/`error`/`skipped`), `error_class` + `http_status` for errors (`timeout`, `rate_limit`, `quota`, `auth`, `server`, `empty`, `aborted`, `bad_request`, `other`, derived from the SDK error's status/code/name — never its body), `duration_ms`, token counts and a per-round `request_id` that links a failed attempt to the fallback that answered. Token columns are **NULL when the provider did not report usage — never 0** (a reported 0 stays 0); every request carries `stream_options: { include_usage: true }`, and a provider that answers 400 to it is remembered and retried at once without it (one attempt, one row, tokens unknown). `skipped` rows are the slots a stall handoff excluded (`excludeProviders`) or a local Claude credential cooldown omitted without HTTP; a slot whose key is absent is not in the chain and leaves no row. The insert runs on a later event-loop turn: a storage failure is `logger.warn`-ed and never reaches the answer. No prompts, completions, user ids or chat ids are stored. A daily cron (03:30 UTC, plus once at startup) prunes rows older than 180 days. **Role, preset and cost** (migration 054, stage B4; nullable, appended — never renumber): `role` (`planner`/`executor`/`repair` of a role-routed slot, NULL on legacy-chain rows and rows from before 054), `preset` (registry preset id of a role-routed `provider:preset` slot), `cost_micro_usd` = prompt × price_in + completion × price_out of the preset price table in [model-presets.ts](src/services/ai/model-presets.ts) (`priceUsdPerMTok`, list price, dated `asOf`, valid for its `via` provider; found by provider + model so a legacy chain naming a priced OpenRouter model is priced too). Cost is NULL — never 0 — when the route has no price or a token count was not reported; the reports sum the known rows and print `n/a` / `(?N)` for the unknown ones. `/ai_stats` and `bun run scripts/report-ai-usage.ts` show cost per model and a per-role, per-provider block (p50/p95 latency, tokens, cost; legacy rows are `legacy`) that appears only once some row carries a role.
@@ -320,11 +331,11 @@ Telegram Mini App for expense input with receipt scanning. Located in `miniapp/`
 6. OMR has three decimal places. Use `getCurrencyPrecision`/`formatAmount` for original
    amounts; keep receipt sums, original-currency reports and Sheets row matching precise.
    A fixed half-cent match can delete an adjacent OMR row. Preserve the established
-   EUR normalization contract. Native GEL/OMR/THB/MYR/KHR/TRY reports use original
-   amounts plus converted foreign EUR subtotals, via `usesOriginalCurrencyAmounts`;
-   do not reconstruct these amounts from rounded EUR cents (even 1 KHR can become
-   zero EUR). Older currencies retain their existing reporting semantics. MYR, KHR
-   and TRY have two fractional digits; KHR cash habits must not erase fractions.
+   EUR normalization contract for storage. Reports in every display currency use
+   original amounts in that currency plus converted foreign EUR subtotals through
+   `sumExpensesInCurrency`. Never reconstruct native amounts from rounded EUR cents:
+   this changes RSD totals and can turn a small KHR expense into zero. MYR, KHR and
+   TRY have two fractional digits; KHR cash habits must not erase fractions.
 
 ### Google Sheets Structure
 
@@ -599,7 +610,7 @@ ssh root@odroidn2 'su - www-data -c "pm2 list"'
 
 AI-статистика по провайдерам (read-only, дёшево): `ssh root@odroidn2 'su - www-data -c "cd /var/www/ExpenseSyncBot && bun scripts/report-ai-usage.ts --days 7"'` (`DATABASE_PATH` берётся из окружения, иначе `./data/expenses.db`; на проде БД лежит в `/var/www/ExpenseSyncBot/data/expenses.db`).
 
-**Никаких тяжёлых проверок на odroid.** У odroidn2 ~1 GB свободной RAM, а 2 GB swap уже заняты: 2026-10-12 агент запустил там бенчмарк ONNX-эмбеддингов (модель 118 MB) — нехватка памяти и перезагрузка сервера с прод-ботом. Не загружай модели, не гоняй бенчмарки и браузерные проверки на odroid — тяжёлую работу гоняй на сервере владельца (`server-run`, § Heavy work runs on the server). Любая проверка на самом устройстве — только в окне, согласованном с владельцем.
+**Никаких тяжёлых проверок на odroid.** У odroidn2 ~1 GB свободной RAM, а 2 GB swap уже заняты: 2026-10-12 агент запустил там бенчмарк ONNX-эмбеддингов (модель 118 MB) — нехватка памяти и перезагрузка сервера с прод-ботом. Не загружай модели, не гоняй бенчмарки и браузерные проверки на odroid — тяжёлые проверки запускай только в CI или RunPod (§ Heavy verification: CI or RunPod only). Любая проверка на самом устройстве — только в окне, согласованном с владельцем.
 
 ### AI chat logs
 
@@ -693,11 +704,11 @@ AI-статистика по провайдерам (read-only, дёшево): `
 - **Changing tests to match code is a red flag**: always analyze WHY.
 - **Every commit must have tests**: no committing code without corresponding test coverage. Tests are NOT a "separate task" — they are part of the same unit of work as the code they cover. Never defer tests to a follow-up.
 - **Regression tests for every bugfix**: reproduce the exact bug scenario in a test BEFORE fixing.
-- **Maintain ~80% test coverage**: run `bun run test:coverage` regularly (on the server — § Heavy work runs on the server). New files must have corresponding test files.
+- **Maintain ~80% test coverage**: run `bun run test:coverage` regularly (in established CI or RunPod — § Heavy verification: CI or RunPod only). New files must have corresponding test files.
 - **Commit atomically and often**: after each logical unit of work (feature, bugfix, refactor), commit immediately. Don't accumulate 30+ changed files.
 - **`mock.module()` is safe** — each test file runs in its own process via `scripts/test-runner.ts`. Use `mock.module()` freely for mocking dependencies. Use `spyOn` when you need to assert call counts or arguments on a real implementation.
 - **Database in tests uses `:memory:`** — `initDatabase()` detects `NODE_ENV=test` and uses in-memory SQLite instead of file-based `./data/expenses.db`. This prevents `SQLITE_BUSY_RECOVERY` errors when 14 parallel test processes compete for the same database file. Never change this to file-based in tests.
-- **Always run tests via `bun run test`** (isolated runner, on the server — § Heavy work runs on the server), not `bun test` directly — the latter runs all files in one process and mock.module leaks between files. Use `bun test <file>` only for running a single file.
+- **Always run tests via `bun run test`** (isolated runner, in established CI or RunPod — § Heavy verification: CI or RunPod only), not `bun test` directly — the latter runs all files in one process and mock.module leaks between files. Use `bun test <file>` only for running a single file.
 - **Coverage**: run `bun run test:coverage` — uses single-process `bun test --coverage` (coverage requires single process). Isolated runner does not collect coverage.
 - **Test logging discipline**: every test that exercises code with logging MUST mock the logger:
   - Error-path tests: mock logger AND assert expected error/warn calls (`expect(logMock.error).toHaveBeenCalled()`)
@@ -773,9 +784,9 @@ const logger = createLogger('my-module');
 ## Git Hooks (Lefthook)
 
 `lefthook.yml` configures pre-commit and pre-push hooks:
-- **pre-commit**: typecheck + biome lint on staged files
-- **pre-push**: full test suite — on the server where `server-run` is installed (the shared
-  workstation; § Heavy work runs on the server), locally elsewhere
+- **pre-commit**: typecheck through managed RunPod + biome lint on staged files
+- **pre-push**: full isolated test suite through managed RunPod; a missing runner blocks the push
+- Both hooks preserve the global git-hook dispatcher. Heavy checks have no manual server or local fallback.
 
 Install hooks after clone: `node_modules/.bin/lefthook install --force`
 
