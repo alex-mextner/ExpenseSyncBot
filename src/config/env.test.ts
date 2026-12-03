@@ -38,7 +38,7 @@ function loadEnv(vars: Record<string, string>): LoadResult {
   try {
     // The child reports the loaded config on stdout; the parent parses it.
     const script = `const { env } = await import(${JSON.stringify(ENV_MODULE)});
-process.stdout.write('REPORT:' + JSON.stringify({ keys: Object.keys(env), claudeVisionModel: env.CLAUDE_VISION_MODEL, claudeSecondary: env.CLAUDE_API_TOKEN2 ?? null, openrouter: [env.OPENROUTER_BASE_URL, env.OPENROUTER_MODEL, env.OPENROUTER_FAST_MODEL], routing: { mode: env.AI_ROUTING, userIds: env.AI_ROUTING_USER_IDS ?? null, chains: Object.fromEntries(Object.entries(env.AI_ROLE_CHAINS).map(([role, entries]) => [role, entries.map((e) => e.provider + (e.preset ? ':' + e.preset.id : ''))])) }, toolSchema: { mode: env.AI_TOOL_SCHEMA_MODE, userIds: env.AI_TOOL_SCHEMA_USER_IDS ?? null }, smartChain: env.AI_SMART_CHAIN, fastChain: env.AI_FAST_CHAIN }) + '\\n');`;
+process.stdout.write('REPORT:' + JSON.stringify({ keys: Object.keys(env), jev: { configured: !!env.JEV_API_KEY, canonical: env.JEV_API_KEY === 'canonical-test', alias: env.JEV_API_KEY === 'alias-test', gateway: !!env.AI_GATEWAY_API_KEY }, claudeVisionModel: env.CLAUDE_VISION_MODEL, claudeSecondary: env.CLAUDE_API_TOKEN2 ?? null, openrouter: [env.OPENROUTER_BASE_URL, env.OPENROUTER_MODEL, env.OPENROUTER_FAST_MODEL], routing: { mode: env.AI_ROUTING, userIds: env.AI_ROUTING_USER_IDS ?? null, chains: Object.fromEntries(Object.entries(env.AI_ROLE_CHAINS).map(([role, entries]) => [role, entries.map((e) => e.provider + (e.preset ? ':' + e.preset.id : ''))])) }, toolSchema: { mode: env.AI_TOOL_SCHEMA_MODE, userIds: env.AI_TOOL_SCHEMA_USER_IDS ?? null }, smartChain: env.AI_SMART_CHAIN, fastChain: env.AI_FAST_CHAIN }) + '\\n');`;
     const child = spawnSync(process.execPath, ['-e', script], {
       cwd,
       env: { PATH: process.env['PATH'] ?? '', ...vars },
@@ -58,6 +58,7 @@ interface ChainOrderJson {
 
 function loadedConfig(result: LoadResult): {
   keys: string[];
+  jev: { configured: boolean; canonical: boolean; alias: boolean; gateway: boolean };
   claudeVisionModel: string;
   claudeSecondary: string | null;
   openrouter: string[];
@@ -197,12 +198,14 @@ describe('env config loading', () => {
     const { keys, claudeVisionModel } = loadedConfig(loadEnv(REQUIRED_ENV));
     // The full credential set: a provider dropped from the chains must not linger in the config.
     expect(keys.filter((key) => /_(API_KEY|TOKEN)\d*$/.test(key)).sort()).toEqual([
+      'AI_GATEWAY_API_KEY',
       'ANTHROPIC_API_KEY',
       'BOT_TOKEN',
       'CLAUDE_API_TOKEN',
       'CLAUDE_API_TOKEN2',
       'GITHUB_TOKEN',
       'HF_TOKEN',
+      'JEV_API_KEY',
       'OPENROUTER_API_KEY',
     ]);
     // Claude stays optional: CLAUDE_API_TOKEN is exposed (empty) and its slots are skipped.
@@ -223,6 +226,36 @@ describe('env config loading', () => {
       loadEnv({ ...REQUIRED_ENV, CLAUDE_VISION_MODEL: 'claude-vision-override' }),
     );
     expect(claudeVisionModel).toBe('claude-vision-override');
+  });
+
+  it('keeps Jev optional and supports the owner alias without overriding a canonical key', () => {
+    expect(loadedConfig(loadEnv(REQUIRED_ENV)).jev).toEqual({
+      configured: false,
+      canonical: false,
+      alias: false,
+      gateway: false,
+    });
+    expect(loadedConfig(loadEnv({ ...REQUIRED_ENV, VERCEL_JEV: 'alias-test' })).jev).toEqual({
+      configured: true,
+      canonical: false,
+      alias: true,
+      gateway: false,
+    });
+    expect(
+      loadedConfig(
+        loadEnv({
+          ...REQUIRED_ENV,
+          JEV_API_KEY: 'canonical-test',
+          VERCEL_JEV: 'alias-test',
+          AI_GATEWAY_API_KEY: 'gateway-test',
+        }),
+      ).jev,
+    ).toEqual({
+      configured: true,
+      canonical: true,
+      alias: false,
+      gateway: true,
+    });
   });
 
   it('still fails fast when a required provider variable is missing', () => {

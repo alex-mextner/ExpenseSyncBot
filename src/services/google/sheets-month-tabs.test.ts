@@ -188,6 +188,53 @@ describe('readMonthBudget', () => {
     ]);
   });
 
+  test.each([
+    false,
+    true,
+  ])('retains finite numeric category cells as labels from raw values (strict: %s)', async (strict) => {
+    mockValuesGet.mockResolvedValueOnce({
+      data: {
+        values: [
+          [2025, 500.25, 'EUR'],
+          [13, 0, 'RSD'],
+        ],
+      },
+    });
+
+    expect(await readMonthBudget(TEST_CONN, TEST_SPREADSHEET, 'Apr', { strict })).toEqual([
+      { category: '2025', limit: 500.25, currency: 'EUR' },
+      { category: '13', limit: 0, currency: 'RSD' },
+    ]);
+    expect(mockValuesGet.mock.calls[0]?.[0]).toEqual({
+      spreadsheetId: TEST_SPREADSHEET,
+      range: 'Apr!A2:C',
+      valueRenderOption: 'UNFORMATTED_VALUE',
+    });
+    expect(logMock.error).not.toHaveBeenCalled();
+    expect(logMock.warn).not.toHaveBeenCalled();
+  });
+
+  test.each([
+    false,
+    true,
+  ])('normalizes supported currency code casing before validation (strict: %s)', async (strict) => {
+    mockValuesGet.mockResolvedValueOnce({
+      data: {
+        values: [
+          ['Food', 500.25, 'eur'],
+          ['Transport', 0, ' rSd '],
+        ],
+      },
+    });
+
+    expect(await readMonthBudget(TEST_CONN, TEST_SPREADSHEET, 'Apr', { strict })).toEqual([
+      { category: 'Food', limit: 500.25, currency: 'EUR' },
+      { category: 'Transport', limit: 0, currency: 'RSD' },
+    ]);
+    expect(logMock.error).not.toHaveBeenCalled();
+    expect(logMock.warn).not.toHaveBeenCalled();
+  });
+
   test('defaults currency to EUR when missing', async () => {
     mockValuesGet.mockResolvedValueOnce({
       data: { values: [['Food', '250']] },

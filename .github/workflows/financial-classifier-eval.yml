@@ -1,0 +1,67 @@
+name: Financial classifier evaluation
+
+on:
+  workflow_dispatch:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+    paths:
+      - src/services/ai/financial-*.ts
+      - src/services/ai/agent.ts
+      - src/services/ai/agent-helpers.ts
+      - src/services/ai/claude-native-content.ts
+      - src/services/ai/tool-operation-input.ts
+      - src/services/ai/types.ts
+      - src/config/env.ts
+      - src/config/constants.ts
+      - src/services/currency/tokens.ts
+      - package.json
+      - bun.lock
+      - src/services/ai/financial-classifier-policy.json
+      - scripts/financial-classifier-cases.ts
+      - scripts/evaluate-financial-classifier.ts
+      - .github/workflows/financial-classifier-eval.yml
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  evaluate:
+    # Draft PRs perform no paid inference. Manual evaluation remains explicit.
+    # Keep fork and bot-origin pull requests outside credential-bearing evaluation.
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event_name == 'pull_request' &&
+       !github.event.pull_request.draft &&
+       github.event.pull_request.head.repo.full_name == github.repository &&
+       github.event.pull_request.user.type != 'Bot' &&
+       github.event.sender.type != 'Bot')
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          submodules: false
+          persist-credentials: false
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6
+      - run: bun install --frozen-lockfile
+      - name: Check qualification source and dataset pins
+        run: bun scripts/evaluate-financial-classifier.ts --verify-committed-policy --dry-run
+      - name: Verify committed runtime policy on synthetic traces
+        env:
+          JEV_API_KEY: ${{ secrets.JEV_API_KEY }}
+        run: bun scripts/evaluate-financial-classifier.ts --verify-committed-policy --output-dir evaluation/financial-classifier
+      - name: Preserve actual decisions and execution log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: financial-classifier-evaluation-${{ github.run_id }}
+          path: |
+            evaluation/financial-classifier/
+            /tmp/financial-classifier-eval-*/execution.log
+          if-no-files-found: warn
+          retention-days: 30
