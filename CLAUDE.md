@@ -780,8 +780,10 @@ const logger = createLogger('my-module');
 
 `lefthook.yml` configures pre-commit and pre-push hooks:
 - **pre-commit**: typecheck + biome lint on staged files
-- **pre-push**: full test suite — on the server where `server-run` is installed (the shared
-  workstation; § Heavy work runs on the server), locally elsewhere
+- **pre-push**: full test suite (`scripts/pre-push-tests.sh`) — on the server where `server-run` is
+  installed (the shared workstation; § Heavy work runs on the server), locally elsewhere. A push
+  whose every ref is a preservation ref (`refs/wip/*` checkpoints, `refs/heads/archive/*`
+  branches) skips it: those hold work as it was left, and no workflow runs on a push of them.
 
 Install hooks after clone: `node_modules/.bin/lefthook install --force`
 
