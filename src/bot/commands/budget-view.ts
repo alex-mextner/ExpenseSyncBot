@@ -9,6 +9,7 @@ import type { Budget } from '../../database/types';
 import { spendingAnalytics } from '../../services/analytics/spending-analytics';
 import type { CategoryTaAnalysis } from '../../services/analytics/ta/analyzer';
 import { convertCurrency, formatAmount } from '../../services/currency/converter';
+import { sumExpensesInCurrency } from '../../services/currency/totals';
 import { escapeHtml, packHtmlBlocks } from '../../utils/html';
 import { formatMonthYearRu } from '../../utils/ru-date';
 
@@ -64,16 +65,14 @@ function wrapPre(lines: string[]): string {
 }
 
 function loadRows(groupId: number, budgets: Budget[], now: Date): CategoryRow[] {
-  const totals = database.expenses.getCategoryTotals(
+  const totals = database.expenses.getCategoryCurrencyTotals(
     groupId,
     format(startOfMonth(now), 'yyyy-MM-dd'),
     format(endOfMonth(now), 'yyyy-MM-dd'),
   );
-  const spentEur = new Map(totals.map((row) => [row.category, row.total]));
   const rows = budgets.map((budget) => {
-    const spent = convertCurrency(
-      spentEur.get(budget.category) ?? 0,
-      BASE_CURRENCY,
+    const spent = sumExpensesInCurrency(
+      totals.filter((row) => row.category === budget.category),
       budget.currency,
     );
     const progress = computeBudgetProgress(budget, spent);

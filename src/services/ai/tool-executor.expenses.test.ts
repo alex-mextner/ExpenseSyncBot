@@ -133,7 +133,7 @@ describe('executeGetExpenses', () => {
 
     await executeTool('get_expenses', { period: '2025-12' }, ctx);
 
-    expect(mockExpenses.findByDateRange).toHaveBeenCalledWith(1, '2025-12-01', '2025-12-31');
+    expect(mockExpenses.findByDateRange).toHaveBeenCalledWith(1, '2025-12-01', '2025-12-31', -1);
   });
 
   test('paginates results with page and page_size', async () => {
@@ -401,26 +401,30 @@ describe('executeGetExpenses — batch periods and stats', () => {
         { period: '2026-10', summary_only: true },
         ctx,
       );
-      const rsd = formatAmount(convertCurrency(874.59, 'EUR', 'RSD'), 'RSD', true);
+      // Keep 101629.45 original RSD; only the USD record's stored 8 EUR is converted.
+      const rsd = formatAmount(101629.45 + convertCurrency(8, 'EUR', 'RSD'), 'RSD', true);
       expect(result.output).toContain(`Total: ${rsd}`);
     });
 
-    test('converts totals to a requested currency other than EUR from the EUR sum', async () => {
+    test('preserves native USD and converts only the foreign EUR subtotal', async () => {
       useRsdGroup();
       const result = await executeTool(
         'get_expenses',
         { period: '2026-10', summary_only: true, currency: 'USD' },
         ctx,
       );
-      const usd = (eur: number) => formatAmount(convertCurrency(eur, 'EUR', 'USD'), 'USD', true);
-      expect(result.output).toContain(`Total: ${usd(874.59)}`);
+      const usd = (foreignEur: number, nativeUsd = 0) =>
+        formatAmount(nativeUsd + convertCurrency(foreignEur, 'EUR', 'USD'), 'USD', true);
+      expect(result.output).toContain(`Total: ${usd(866.59, 10)}`);
       expect(result.output).toContain(`Квартира: ${usd(450)} (1 ops)`);
-      expect(result.output).toContain(`Алекс: ${usd(424.59)} (2 ops)`);
+      expect(result.output).toContain(`Алекс: ${usd(416.59, 10)} (2 ops)`);
+      expect(result.output).toContain('min: 10.00 USD');
     });
 
     test('treats a null or blank currency as not given', async () => {
       useRsdGroup();
-      const rsd = formatAmount(convertCurrency(874.59, 'EUR', 'RSD'), 'RSD', true);
+      // Keep 101629.45 original RSD; only the USD record's stored 8 EUR is converted.
+      const rsd = formatAmount(101629.45 + convertCurrency(8, 'EUR', 'RSD'), 'RSD', true);
       for (const currency of [null, '', '  ']) {
         const result = await executeTool(
           'get_expenses',

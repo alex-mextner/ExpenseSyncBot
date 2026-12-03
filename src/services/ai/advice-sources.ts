@@ -1,0 +1,129 @@
+/** Builds complete user-facing advice facts from typed analytics without model arithmetic. */
+import Big from 'big.js';
+import { BASE_CURRENCY, getCurrencyPrecision } from '../../config/constants';
+import { neutralizeHtml } from '../../utils/html';
+import type { FinancialSnapshot, TriggerResult } from '../analytics/types';
+
+function label(value: string): string {
+  return neutralizeHtml(value.replace(/\s+/g, ' ').trim());
+}
+
+function money(amount: number, currency: string): string {
+  return `${new Big(amount).toFixed(getCurrencyPrecision(currency))} ${currency}`;
+}
+
+function validAmounts(...amounts: number[]): boolean {
+  return amounts.every(Number.isFinite);
+}
+
+function budgetFacts(snapshot: FinancialSnapshot, category?: string): string[] {
+  const facts: string[] = [];
+  const forecasts: string[] = [];
+  for (const budget of snapshot.burnRates) {
+    if (category !== undefined && budget.category !== category) continue;
+    if (!validAmounts(budget.spent, budget.budget_limit)) continue;
+    const name = label(budget.category);
+    facts.push(
+      `За текущий месяц, «${name}»: потрачено ${money(budget.spent, budget.currency)}; бюджет ${money(budget.budget_limit, budget.currency)}.`,
+    );
+    if (budget.forecast_available && Number.isFinite(budget.projected_total)) {
+      forecasts.push(
+        `Прогноз до конца текущего месяца, «${name}»: ${money(budget.projected_total, budget.currency)}.`,
+      );
+    }
+  }
+  return [...facts, ...forecasts];
+}
+
+function anomalyFacts(snapshot: FinancialSnapshot, category: string): string[] {
+  const anomaly = snapshot.anomalies.find((entry) => entry.category === category);
+  if (!anomaly || !validAmounts(anomaly.current_month_total, anomaly.avg_3_month)) return [];
+  return [
+    `За текущий месяц, «${label(category)}»: расходы ${money(anomaly.current_month_total, BASE_CURRENCY)}; среднее за месяц за предыдущие три месяца — ${money(anomaly.avg_3_month, BASE_CURRENCY)}.`,
+  ];
+}
+
+function overviewFacts(snapshot: FinancialSnapshot): string[] {
+  const facts = budgetFacts(snapshot);
+  const utilization = snapshot.budgetUtilization;
+  if (
+    utilization?.categories.length &&
+    validAmounts(utilization.total_spent, utilization.total_budget, utilization.remaining)
+  ) {
+    const categories = utilization.categories.map((category) => `«${label(category)}»`).join(', ');
+    facts.unshift(
+      `За текущий месяц по категориям с бюджетом (${categories}): потрачено ${money(utilization.total_spent, utilization.currency)} из ${money(utilization.total_budget, utilization.currency)}; остаток ${money(utilization.remaining, utilization.currency)}.`,
+    );
+  }
+  if (Number.isFinite(snapshot.monthTrend.current_total)) {
+    facts.push(
+      `Все расходы за текущий месяц: ${money(snapshot.monthTrend.current_total, BASE_CURRENCY)}.`,
+    );
+  }
+  if (Number.isFinite(snapshot.weekTrend.current_total)) {
+    facts.push(
+      `Все расходы за последние семь дней: ${money(snapshot.weekTrend.current_total, BASE_CURRENCY)}.`,
+    );
+  }
+  return facts;
+}
+
+/** Trigger data here is produced by deterministic repository/analytics reads, never by a model. */
+function triggerFacts(snapshot: FinancialSnapshot, trigger: TriggerResult): string[] {
+  const category =
+    typeof trigger.data['category'] === 'string' ? trigger.data['category'] : undefined;
+  if (trigger.type === 'budget_threshold') return category ? budgetFacts(snapshot, category) : [];
+  if (trigger.type === 'anomaly') return category ? anomalyFacts(snapshot, category) : [];
+  if (trigger.type === 'velocity_spike') {
+    const { period_1_daily_avg: earlier, period_2_daily_avg: recent } = snapshot.velocity;
+    return validAmounts(earlier, recent)
+      ? [
+          `Средние расходы в день за последние семь дней: ${money(recent, BASE_CURRENCY)}; за предыдущие семь дней: ${money(earlier, BASE_CURRENCY)}.`,
+        ]
+      : [];
+  }
+  if (trigger.type === 'recurring_missed') {
+    const { expected_amount: amount, currency, next_expected_date: date } = trigger.data;
+    return category &&
+      typeof amount === 'number' &&
+      Number.isFinite(amount) &&
+      typeof currency === 'string' &&
+      /^[A-Z]{3}$/.test(currency) &&
+      typeof date === 'string' &&
+      /^\d{4}-\d{2}-\d{2}$/.test(date)
+      ? [
+          `Ожидаемый платёж по категории «${label(category)}» на ${date}: ${money(amount, currency)}; подтверждённая запись пока не найдена.`,
+        ]
+      : [];
+  }
+  if (trigger.type === 'pending_bank_transactions') {
+    const count = trigger.data['count'];
+    return typeof count === 'number' && Number.isInteger(count) && count > 0
+      ? [`Банковские операции, ожидающие подтверждения: ${count}.`]
+      : [];
+  }
+  if (trigger.type === 'ta_anomaly' || trigger.type === 'ta_trend_change') {
+    const analysis = snapshot.technicalAnalysis?.categories.find(
+      (entry) => entry.category === category,
+    );
+    if (!analysis || !category) return [];
+    if (trigger.type === 'ta_anomaly' && analysis.anomaly.isAnomaly) {
+      return [
+        `По текущему анализу расходов в категории «${label(category)}» есть необычное отклонение.`,
+      ];
+    }
+    if (trigger.type === 'ta_trend_change' && analysis.trend.direction === 'rising') {
+      return [`По текущему анализу расходы в категории «${label(category)}» растут.`];
+    }
+    return [];
+  }
+  return overviewFacts(snapshot);
+}
+
+export function buildAdviceSourceFacts(
+  snapshot: FinancialSnapshot,
+  trigger: TriggerResult,
+): string[] {
+  // Keep complete facts: a long category must never truncate an amount or its scope.
+  return [...new Set(triggerFacts(snapshot, trigger))].filter((fact) => fact.length <= 2000);
+}
