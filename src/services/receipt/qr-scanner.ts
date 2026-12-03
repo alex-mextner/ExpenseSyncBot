@@ -62,11 +62,11 @@ const IMAGE_VARIANTS: ImageVariant[] = [
   },
 ];
 
-/** Log a successful decode: length and a 200-char preview of the payload. */
+/** Report decode metadata while the caller retains the private receipt payload. */
 function logQRFound(source: string, qrData: string): void {
-  logger.info(`[QR_SCANNER] ✅ QR code found with ${source}! Length: ${qrData.length} chars`);
   logger.info(
-    `[QR_SCANNER] QR data preview: ${qrData.substring(0, 200)}${qrData.length > 200 ? '...' : ''}`,
+    { event: 'receipt.qr_decoded', source, payloadLength: qrData.length },
+    'QR code decoded',
   );
 }
 
@@ -192,7 +192,10 @@ async function scanQRWithExternalAPI(imageBuffer: Buffer): Promise<string | null
     symbol: Array<{ data: string | null; error: string | null }>;
   }>;
 
-  logger.info(`[QR_SCANNER] API response: ${JSON.stringify(result, null, 2)}`);
+  logger.info(
+    { event: 'receipt.qr_provider_response', resultCount: result?.length ?? 0 },
+    'QR provider response',
+  );
 
   if (!result || result.length === 0) {
     logger.info(`[QR_SCANNER] API returned empty result array`);
@@ -207,8 +210,14 @@ async function scanQRWithExternalAPI(imageBuffer: Buffer): Promise<string | null
 
   const symbolData = firstResult.symbol[0];
   if (!symbolData || symbolData.error) {
-    logger.info(`[QR_SCANNER] External API error: ${symbolData?.error}`);
-    logger.info(`[QR_SCANNER] Full symbol data: ${JSON.stringify(symbolData, null, 2)}`);
+    logger.info(
+      {
+        event: 'receipt.qr_decode_failed',
+        source: 'external_api',
+        hasError: Boolean(symbolData?.error),
+      },
+      'QR provider could not decode a symbol',
+    );
     return null;
   }
 

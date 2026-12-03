@@ -217,6 +217,16 @@ describe('deploy.yml and the pm2 ecosystem agree', () => {
   const apps = field(ecosystem, 'apps');
   if (!Array.isArray(apps)) throw new Error('ecosystem.config.cjs has no apps list');
 
+  test('PM2 preserves Pino JSON lines without its own timestamp or JSON wrapper', async () => {
+    for (const app of apps) {
+      expect(field(app, 'time')).toBe(false);
+      expect(field(app, 'log_date_format')).toBe('');
+      expect(field(app, 'log_type')).not.toBe('json');
+    }
+    const stage = await Bun.file(join(WORKFLOWS, 'stage-bot.yml')).text();
+    expect(stage).not.toMatch(/--(?:time|log-date-format|log-type)(?:\s|=)/);
+  });
+
   test('the apps the deploy saves and verifies are the apps the ecosystem runs', async () => {
     const script = runScript(
       stepNamed(await workflow('deploy.yml'), 'deploy', 'Deploy via git pull'),
@@ -244,15 +254,13 @@ describe('deploy.yml and the pm2 ecosystem agree', () => {
   });
 });
 
-describe('pm2-logrotate keeps what log retention alone may delete', () => {
-  test('keeps every rotated file, rotating at 20M and compressing', async () => {
+describe('machine-managed log rotation', () => {
+  test('application deployment cannot reinstall a competing count-based pruner', async () => {
     const script = runScript(
       stepNamed(await workflow('deploy.yml'), 'deploy', 'Deploy via git pull'),
     );
-    // A count no logs directory reaches: pm2-logrotate documents only numbers for `retain`.
-    expect(script).toContain('$PM2 set pm2-logrotate:retain 100000');
-    expect(script).not.toMatch(/pm2-logrotate:retain (?!100000\b)/);
-    expect(script).toContain('$PM2 set pm2-logrotate:max_size 20M');
-    expect(script).toContain('$PM2 set pm2-logrotate:compress true');
+    expect(script).not.toContain('$PM2 install pm2-logrotate');
+    expect(script).not.toContain('$PM2 set pm2-logrotate:');
+    expect(script).toContain('bot-log-retention.timer');
   });
 });

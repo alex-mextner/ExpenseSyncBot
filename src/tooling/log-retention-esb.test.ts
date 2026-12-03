@@ -1,10 +1,5 @@
-// scripts/run-log-retention.sh runs scripts/log-retention.py (a byte-identical copy of
-// HyperCalendarBot's, which carries the full criteria tests) over this repository's logs/.
-// These tests cover what is specific to ExpenseSyncBot: logs/ is pm2's directory, so the
-// script must manage only rotated files and evidence directories (pm2 holds the CURRENT
-// out/error logs open; compressing or deleting them would silently lose everything written
-// after), deletion must follow the criteria (size, free space) and spare the last deploy's and
-// the last failure's evidence, and the alert must find the admin chat under ESB's key name.
+// Legacy cleanup archives closed rotations without deleting history or reading bot credentials.
+// The shared machine timer owns all age-and-volume retention decisions.
 import { afterEach, describe, expect, setDefaultTimeout, test } from 'bun:test';
 import { spawnSync } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
@@ -37,10 +32,13 @@ interface Sandbox {
 }
 
 let box: Sandbox | null = null;
+const runLogDirectories = new Set<string>();
 
 afterEach(() => {
   if (box) rmSync(box.dir, { recursive: true, force: true });
   box = null;
+  for (const path of runLogDirectories) rmSync(path, { recursive: true, force: true });
+  runLogDirectories.clear();
 });
 
 function sandbox(): Sandbox {
@@ -117,10 +115,21 @@ interface Run {
 
 function retain(b: Sandbox, args: string[] = [], env: Record<string, string> = {}): Run {
   const done = spawnSync('bash', [WRAPPER, ...args], {
-    env: { ...process.env, LOGS_ROOT: b.logs, ENV_FILE: b.env, ...env },
+    env: {
+      ...process.env,
+      LOGS_ROOT: b.logs,
+      ENV_FILE: b.env,
+      BOT_LOG_RETENTION_CONFIG: join(b.dir, 'absent.json'),
+      ...env,
+    },
     encoding: 'utf8',
     timeout: 60_000,
   });
+  for (const match of done.stderr.matchAll(
+    /LOG_PATH=(\/tmp\/esb-log-retention-[^/\s]+)\/run.log/g,
+  )) {
+    if (match[1]) runLogDirectories.add(match[1]);
+  }
   return { status: done.status, stdout: done.stdout, stderr: done.stderr };
 }
 
@@ -137,7 +146,18 @@ describe('run-log-retention.sh over an ESB-shaped logs directory', () => {
     const b = sandbox();
     const plain = file(b, 'healthcheck_2026-10-04_03-00-00.log', 64 * 1024, 3);
     const original = readFileSync(plain);
-    const run = retain(b, [], freeSpace(b, PLENTY));
+    const code = [
+      'import importlib.util,sys',
+      'spec=importlib.util.spec_from_file_location("retention_fixture",sys.argv[1])',
+      'module=importlib.util.module_from_spec(spec);sys.modules[spec.name]=module;spec.loader.exec_module(module)',
+      'module.open_file_identities=lambda:set()',
+      'raise SystemExit(module.main(["--root",sys.argv[2]]))',
+    ].join('\n');
+    const run = spawnSync(
+      'python3',
+      ['-c', code, join(import.meta.dir, '../../scripts/log-retention.py'), b.logs],
+      { encoding: 'utf8' },
+    );
     expect(run.status).toBe(0);
     expect(existsSync(plain)).toBe(false);
     expect(gunzipSync(readFileSync(`${plain}.gz`)).equals(original)).toBe(true);
@@ -159,16 +179,16 @@ describe('run-log-retention.sh over an ESB-shaped logs directory', () => {
       expect(existsSync(path)).toBe(true);
   });
 
-  test('size limit: the oldest rotated files and old evidence go first, pm2 current logs and chats never', () => {
+  test('legacy size limit preserves all rotations and evidence as well as current logs and chats', () => {
     const b = sandbox();
     const tree = esbLogsDir(b);
     const sizes = Object.fromEntries(tree.current.map((p) => [p, statSync(p).size]));
     // 5 rotated x 400 KB + 4 dirs x 300 KB is about 3.2 MB: allow 2 MB.
     const run = retain(b, ['--max-dir-mb', '2'], freeSpace(b, PLENTY));
     expect(run.status).toBe(0);
-    expect(run.stdout).toContain('DELETED');
-    expect(existsSync(tree.oldRelease)).toBe(false);
-    expect(existsSync(tree.rotated[0] ?? '')).toBe(false);
+    expect(run.stdout).not.toContain('DELETED');
+    expect(existsSync(tree.oldRelease)).toBe(true);
+    expect(existsSync(tree.rotated[0] ?? '')).toBe(true);
     expect(existsSync(tree.lastRelease)).toBe(true);
     expect(existsSync(tree.lastFailure)).toBe(true);
     for (const path of tree.current) {
@@ -181,33 +201,36 @@ describe('run-log-retention.sh over an ESB-shaped logs directory', () => {
     );
   });
 
-  test('low free space deletes oldest-first and still spares the last deploy and the last failure', () => {
+  test('low free space cannot authorize deletion by the legacy entrypoint', () => {
     const b = sandbox();
     const tree = esbLogsDir(b);
     const run = retain(b, [], freeSpace(b, 50 * MB));
-    // Free space cannot recover in this fixture, so everything deletable goes and the sweep says so.
-    expect(run.status).toBe(2);
-    expect(run.stdout).toContain('violations=free');
-    expect(run.stdout).toContain('protected=last-deploy');
-    expect(run.stdout).toContain('protected=last-failure');
+    // Only the shared policy may consider volume and minimum age together.
+    expect(run.status).toBe(0);
+    expect(run.stdout).toContain('archive-only');
+    expect(run.stdout).not.toContain('DELETED');
     for (const gone of [tree.oldRelease, tree.oldFailure, ...tree.rotated])
-      expect(existsSync(gone)).toBe(false);
+      expect(existsSync(gone)).toBe(true);
     expect(existsSync(tree.lastRelease)).toBe(true);
     expect(existsSync(tree.lastFailure)).toBe(true);
     for (const path of [...tree.current, tree.chat]) expect(existsSync(path)).toBe(true);
   });
 
-  test('the evidence of a failed deploy is never what a size sweep removes first', () => {
+  test('all failed-deploy and release evidence survives a zero legacy size limit', () => {
     const b = sandbox();
     const tree = esbLogsDir(b);
-    // Only the newest failure and release may survive a limit nothing can satisfy.
+    // Historical evidence remains intact regardless of the retired size threshold.
     const run = retain(b, ['--max-dir-mb', '0'], freeSpace(b, PLENTY));
-    expect(run.status).toBe(2);
+    expect(run.status).toBe(0);
     expect(
       readdirSync(b.logs)
         .filter((n) => /^(release|failed)-/.test(n))
         .sort(),
-    ).toEqual([tree.lastRelease, tree.lastFailure].map((p) => p.split('/').at(-1) ?? '').sort());
+    ).toEqual(
+      [tree.oldRelease, tree.oldFailure, tree.lastRelease, tree.lastFailure]
+        .map((p) => p.split('/').at(-1) ?? '')
+        .sort(),
+    );
   });
 
   test('nothing modified in the last five minutes is deleted, even when the limits are violated', () => {
@@ -215,7 +238,7 @@ describe('run-log-retention.sh over an ESB-shaped logs directory', () => {
     esbLogsDir(b);
     const fresh = file(b, 'out__2026-10-25_12-00-00.log.gz', 400 * 1024, 0);
     const run = retain(b, ['--max-dir-mb', '0'], freeSpace(b, PLENTY));
-    expect(run.status).toBe(2);
+    expect(run.status).toBe(0);
     expect(existsSync(fresh)).toBe(true);
   });
 
@@ -224,15 +247,14 @@ describe('run-log-retention.sh over an ESB-shaped logs directory', () => {
     esbLogsDir(b);
     const before = readdirSync(b.logs).sort();
     const run = retain(b, ['--max-dir-mb', '0', '--dry-run'], freeSpace(b, PLENTY));
-    expect(run.stdout).toContain('DRY-RUN DELETED');
+    expect(run.stdout).toContain('DRY-RUN SUMMARY');
+    expect(run.stdout).not.toContain('DELETED');
     expect(readdirSync(b.logs).sort()).toEqual(before);
   });
 });
 
-describe('run-log-retention.sh alert wiring', () => {
-  // ESB's admin chat is BOT_ADMIN_CHAT_ID; log-retention.py reads BOT_ADMIN_ID. The wrapper
-  // hands the script a private env file under the name it reads, and the run's own stub python
-  // records what it was given (the real script would post to Telegram).
+describe('run-log-retention.sh credential independence', () => {
+  // A stub records arguments without making any network requests.
   const STUB_PYTHON = `#!/usr/bin/env bash
 printf '%s\\n' "$@" > "$STUB_ARGS"
 while [ $# -gt 0 ]; do
@@ -265,22 +287,22 @@ exit "\${STUB_EXIT:-0}"
     return {
       ...run,
       args: readFileSync(out('args'), 'utf8').split('\n').filter(Boolean),
-      envCopy: readFileSync(out('env-copy'), 'utf8'),
-      envMode: readFileSync(out('env-mode'), 'utf8').trim(),
-      envPath: readFileSync(out('env-path'), 'utf8').trim(),
+      envCopy: existsSync(out('env-copy')) ? readFileSync(out('env-copy'), 'utf8') : '',
+      envMode: existsSync(out('env-mode')) ? readFileSync(out('env-mode'), 'utf8').trim() : '',
+      envPath: existsSync(out('env-path')) ? readFileSync(out('env-path'), 'utf8').trim() : '',
     };
   }
 
-  test('passes the token and the admin chat under the names log-retention.py reads, privately', () => {
+  test('does not forward credentials or create temporary credential copies', () => {
     const b = sandbox();
     const r = withStub(b, 0);
-    expect(r.envCopy).toBe('BOT_TOKEN=stage-and-prod-token\nBOT_ADMIN_ID=-100777\n');
-    expect(r.envMode).toBe('600');
+    expect(r.envCopy).toBe('');
+    expect(r.envMode).toBe('');
     expect(existsSync(r.envPath)).toBe(false); // removed once the sweep is done
     expect(readFileSync(b.env, 'utf8')).toContain('BOT_ADMIN_CHAT_ID'); // the source file is left alone
   });
 
-  test('scopes the sweep to pm2-rotated files and evidence directories, with the alert on', () => {
+  test('scopes archival to closed rotations and evidence without enabling alerts', () => {
     const b = sandbox();
     const { args } = withStub(b, 0);
     const pairs = (flag: string) => args.flatMap((a, i) => (a === flag ? [args[i + 1]] : []));
@@ -292,7 +314,8 @@ exit "\${STUB_EXIT:-0}"
       '*_????-??-??_??-??-??.log.gz',
     ]);
     expect(args).toContain('--manage-evidence-dirs');
-    expect(args).toContain('--alert');
+    expect(args).not.toContain('--alert');
+    expect(args).not.toContain('--env-file');
     expect(args).toContain('--extra-flag');
   });
 
@@ -301,10 +324,11 @@ exit "\${STUB_EXIT:-0}"
     expect(withStub(b, 2).status).toBe(2);
   });
 
-  test('without credentials the sweep still runs and says why no alert can go out', () => {
+  test('without credentials archival runs without any alert attempt', () => {
     const b = sandbox();
     esbLogsDir(b);
     const run = retain(b, ['--max-dir-mb', '0'], freeSpace(b, PLENTY));
-    expect(run.stdout).toContain('ALERT_FAILED MissingCredentials');
+    expect(run.status).toBe(0);
+    expect(run.stdout).not.toContain('ALERT');
   });
 });

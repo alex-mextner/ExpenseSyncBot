@@ -1,6 +1,13 @@
 // Tests for AiDebugLogger and AiDebugRunContext — file-per-chat session logging.
 // Mocks node:fs to avoid real filesystem writes.
 import { beforeEach, describe, expect, mock, test } from 'bun:test';
+import { createMockLogger } from '../../test-utils/mocks/logger';
+
+const diagnosticMock = createMockLogger();
+mock.module('../../utils/logger', () => ({
+  createLogger: () => diagnosticMock,
+  logger: diagnosticMock,
+}));
 
 // ── fs mock ───────────────────────────────────────────────────────────────
 // Track all fs calls; individual tests can override behavior per-call.
@@ -15,6 +22,8 @@ let appendImpl: (file: string, data: string) => void = () => {};
 let mkdirImpl: (dir: string) => void = () => {};
 
 mock.module('node:fs', () => ({
+  existsSync: () => false,
+  chmodSync: () => {},
   appendFileSync: (file: string, data: string) => {
     appendCalls.push({ file, data: String(data) });
     appendImpl(file, String(data));
@@ -36,6 +45,7 @@ function resetFsMock(): void {
 
 beforeEach(() => {
   resetFsMock();
+  diagnosticMock.warn.mockClear();
 });
 
 // ── AiDebugLogger.createRunContext ────────────────────────────────────────
@@ -150,7 +160,7 @@ describe('AiDebugRunContext content', () => {
   test('logHistory records count and per-message content (truncated to 500 chars)', () => {
     const logger = new AiDebugLogger(true, '/tmp/logs');
     const ctx = logger.createRunContext(1, -1, undefined, 'U', 'x');
-    const long = 'a'.repeat(700);
+    const long = 'History fixture text. '.repeat(35);
     ctx?.logHistory([
       { role: 'user', content: 'hi' },
       { role: 'assistant', content: long },
@@ -161,9 +171,9 @@ describe('AiDebugRunContext content', () => {
     expect(written).toContain('## HISTORY [2 messages]');
     expect(written).toContain('[user]');
     expect(written).toContain('[assistant]');
-    // Long content truncated — 700 chars reduced to 500
-    expect(written).toContain('a'.repeat(500));
-    expect(written).not.toContain('a'.repeat(501));
+    // Long non-credential content retains the existing 500-character limit.
+    expect(written).toContain(long.slice(0, 500));
+    expect(written).not.toContain(long.slice(0, 501));
     expect(written).toContain('## END HISTORY');
   });
 

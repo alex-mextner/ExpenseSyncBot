@@ -245,8 +245,16 @@ export class ExpenseBotAgent {
       { role: 'user', content: userMessage },
     ];
 
-    logger.info('[AGENT] Starting (smart chain)');
-    logger.info(`[AGENT] Question: "${userMessage.substring(0, 150)}"`);
+    logger.info(
+      {
+        event: 'ai.run_started',
+        chatId: this.ctx.chatId,
+        userId: this.ctx.userId,
+        messageLength: userMessage.length,
+        historyCount: conversationHistory.length,
+      },
+      'AI run started',
+    );
 
     debugCtx?.logSystemPrompt(systemMessage.content);
     debugCtx?.logHistory(conversationHistory.map((m) => ({ role: m.role, content: m.content })));
@@ -327,7 +335,12 @@ export class ExpenseBotAgent {
     if (!leak) return;
     answer.leakRerunDone = true;
     logger.warn(
-      { leak: leak.slice(0, 200) },
+      {
+        event: 'ai.reasoning_detected',
+        chatId: this.ctx.chatId,
+        leakedTextLength: leak.length,
+        action: 'retry',
+      },
       '[AGENT] Answer contains the model reasoning — re-running once without it',
     );
     const retry = await this.rerunWithNote({
@@ -344,7 +357,12 @@ export class ExpenseBotAgent {
     const leakAgain = findReasoningLeak(retry.text, userMessage);
     if (leakAgain) {
       logger.warn(
-        { leak: leakAgain.slice(0, 200) },
+        {
+          event: 'ai.reasoning_detected',
+          chatId: this.ctx.chatId,
+          leakedTextLength: leakAgain.length,
+          action: 'surface_retry',
+        },
         '[AGENT] The re-run answer still contains the model reasoning — surfacing it',
       );
     }
@@ -519,7 +537,15 @@ export class ExpenseBotAgent {
       return initial;
     }
 
-    logger.info(`[AGENT] Validation REJECTED: ${validation.reason} — re-running once`);
+    logger.info(
+      {
+        event: 'ai.validation_rejected',
+        chatId: this.ctx.chatId,
+        reasonLength: validation.reason.length,
+      },
+      'AI response validation rejected; retrying',
+    );
+    debugCtx?.logError(`Validation rejection: ${validation.reason}`);
     const retry = await this.rerunWithNote({
       messages,
       writer,
@@ -541,7 +567,11 @@ export class ExpenseBotAgent {
       // a quality cap, not a failure — no exception, and since no tools were called nothing was
       // mutated/persisted — so it stays a warn, not an admin failure report.
       logger.warn(
-        { reason: validation.reason },
+        {
+          event: 'ai.validation_retry_capped',
+          chatId: this.ctx.chatId,
+          reasonLength: validation.reason.length,
+        },
         '[AGENT] Validator rejected and the retry still used no tools — capping, surfacing best-effort answer',
       );
     }
@@ -602,7 +632,12 @@ export class ExpenseBotAgent {
         toolFree,
       );
       logger.info(
-        `[AGENT] Retry response (${retry.text.length} chars): "${retry.text.substring(0, 200)}${retry.text.length > 200 ? '...' : ''}"`,
+        {
+          event: 'ai.response_retried',
+          chatId: this.ctx.chatId,
+          responseLength: retry.text.length,
+        },
+        'AI response retry completed',
       );
       return retry;
     } finally {
@@ -702,7 +737,13 @@ export class ExpenseBotAgent {
 
     const finalText = writer.getText();
     logger.info(
-      `[AGENT] Final response (${finalText.length} chars): "${finalText.substring(0, 200)}${finalText.length > 200 ? '...' : ''}"`,
+      {
+        event: 'ai.response_completed',
+        chatId: this.ctx.chatId,
+        responseLength: finalText.length,
+        toolCount: totalToolCalls,
+      },
+      'AI response completed',
     );
 
     return { text: finalText, toolCount: totalToolCalls, assistantMessage };
@@ -752,7 +793,14 @@ export class ExpenseBotAgent {
       const input = parseToolInput(tc.arguments);
       if (input === null) {
         logger.error(
-          `[AGENT] Malformed tool arguments for ${tc.name}: ${tc.arguments?.substring(0, 200)}`,
+          {
+            event: 'ai.tool_arguments_invalid',
+            chatId: this.ctx.chatId,
+            tool: tc.name,
+            callId: tc.id,
+            argumentLength: tc.arguments?.length ?? 0,
+          },
+          'Malformed tool arguments',
         );
         // The model is guessing arguments for a tool it has no schema for: load the schema so the
         // retry is informed (the result is moot — this call already failed as malformed).
@@ -787,7 +835,16 @@ export class ExpenseBotAgent {
     writer: TelegramStreamWriter,
     debugCtx: AiDebugRunContext | null,
   ): Promise<{ entry: ExecutedToolCall; repeated: boolean; counted: boolean }> {
-    logger.info(`[AGENT] Tool call: ${tc.name} ${JSON.stringify(input)}`);
+    logger.info(
+      {
+        event: 'ai.tool_call',
+        chatId: this.ctx.chatId,
+        tool: tc.name,
+        callId: tc.id,
+        argumentCount: Object.keys(input).length,
+      },
+      'AI tool call',
+    );
     debugCtx?.logToolCall(tc.name, input);
 
     writer.setToolLabel(tc.name, input);
@@ -804,15 +861,19 @@ export class ExpenseBotAgent {
       unexposed,
     );
 
-    if (toolResult.success) {
-      const preview = toolResult.output ? toolResult.output.substring(0, 300) : '(no output)';
-      const total = toolResult.output?.length ?? 0;
-      logger.info(
-        `[AGENT] Tool result: ${tc.name} OK (${total} chars) preview: ${preview}${total > 300 ? '...' : ''}`,
-      );
-    } else {
-      logger.info(`[AGENT] Tool result: ${tc.name} ERR: ${toolResult.error}`);
-    }
+    logger.info(
+      {
+        event: 'ai.tool_result',
+        chatId: this.ctx.chatId,
+        tool: tc.name,
+        callId: tc.id,
+        success: toolResult.success,
+        outputLength: toolResult.output?.length ?? 0,
+        errorLength: toolResult.error?.length ?? 0,
+        repeated,
+      },
+      'AI tool result',
+    );
 
     debugCtx?.logToolResult(
       tc.name,

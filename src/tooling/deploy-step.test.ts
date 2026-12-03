@@ -268,7 +268,7 @@ describe('deploy.yml deploy step: runner and pm2 plumbing', () => {
     expect(r.status).toBe(0);
     const calls = pm2Calls(r);
     expect(calls.some((call) => call.startsWith('pm2 reload ecosystem.config.cjs'))).toBe(true);
-    expect(calls.some((call) => call.startsWith('pm2 set pm2-logrotate'))).toBe(true);
+    expect(calls.some((call) => call.startsWith('pm2 set pm2-logrotate'))).toBe(false);
     for (const call of calls) expect(call).toContain('tracking= ');
   });
 
@@ -387,13 +387,10 @@ describe('deploy.yml deploy step: logs and evidence', () => {
     everyLiveLogSurvives(r.logs);
   });
 
-  test('keeps every pm2-logrotate rotation: retention is the only thing that deletes', async () => {
+  test('does not reactivate the competing PM2 count-based pruner', async () => {
     const r = await runDeployStep();
     const calls = pm2Calls(r).map((c) => c.split(' | ')[0]);
-    expect(calls).toContain('pm2 set pm2-logrotate:retain 100000');
-    expect(calls).toContain('pm2 set pm2-logrotate:max_size 20M');
-    expect(calls).toContain('pm2 set pm2-logrotate:compress true');
-    expect(calls.some((c) => c?.includes('retain 14'))).toBe(false);
+    expect(calls.some((c) => c?.includes('pm2-logrotate'))).toBe(false);
   });
 
   test('a verified deploy ends with the log retention sweep, which may not fail the deploy', async () => {

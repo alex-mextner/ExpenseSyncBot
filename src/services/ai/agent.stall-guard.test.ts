@@ -360,7 +360,10 @@ describe('ExpenseBotAgent', () => {
           tool_calls: 4,
         }),
       ]);
-      expect(logMock.error).toHaveBeenCalledWith(expect.stringContaining('Malformed'));
+      expect(logMock.error).toHaveBeenCalledWith(
+        expect.objectContaining({ event: 'ai.tool_arguments_invalid' }),
+        expect.stringContaining('Malformed'),
+      );
     });
 
     it('cuts a tool round that runs into the final-round reserve and forces the answer in time', async () => {

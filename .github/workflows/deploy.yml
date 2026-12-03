@@ -128,7 +128,7 @@ jobs:
 
             # The runner SIGKILLs every process still carrying this job's tracking id when
             # the job ends ("Terminate orphan process"); pm2 would hand it to the apps it
-            # (re)starts here, e.g. pm2-logrotate after `pm2 set`. Only pm2 runs without
+            # (re)starts here. Only pm2 runs without
             # it: install and build scripts keep the runner's orphan cleanup.
             # pm2 also runs without the lock's file descriptor: a pm2 daemon started from
             # here would inherit it and keep the host lock after this step has ended.
@@ -173,18 +173,8 @@ jobs:
             echo "🔄 Reloading Caddy..."
             caddy reload --config /etc/caddy/Caddyfile
 
-            # pm2-logrotate deletes the oldest rotated files beyond `retain`; a count no logs
-            # directory ever reaches keeps every one (the README documents only numbers, so no
-            # undocumented "all"). The only thing that deletes logs is scripts/run-log-retention.sh,
-            # by size and free space.
-            echo "📜 Ensuring pm2-logrotate module is installed and configured..."
-            if ! $PM2 list 2>/dev/null | grep -q pm2-logrotate; then
-              $PM2 install pm2-logrotate
-            fi
-            $PM2 set pm2-logrotate:max_size 20M
-            $PM2 set pm2-logrotate:retain 100000
-            $PM2 set pm2-logrotate:compress true
-            $PM2 set pm2-logrotate:dateFormat YYYY-MM-DD_HH-mm-ss
+            # The host logrotate configuration and bot-log-retention.timer own rotation and
+            # archival retention. Deploys must not reinstall a competing count-based pruner.
 
             # Set the current logs aside right before the reload so the new release starts on empty
             # files. Only renamed here (mv -n never overwrites), compressed after the reload: the old
@@ -242,7 +232,7 @@ jobs:
             fi
 
             # After a verified deploy only; a retention problem must not fail the deploy.
-            echo "🧹 Log retention (deletes only when a size or free-space limit is violated)..."
+            echo "🗃️ Log archival compatibility (shared timer owns retention)..."
             timeout 300 bash scripts/run-log-retention.sh || echo "⚠️ log retention exited with $? (the deploy is unaffected)"
 
             echo "✅ Deployment completed successfully!"
