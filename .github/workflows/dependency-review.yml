@@ -22,25 +22,24 @@
 #   the forbidden `bun install` — `setup-bun` runs no project code and no lifecycle scripts;
 #   only the trusted base dep-audit.sh runs, and `bun audit` merely READS the lockfile.
 #
-# TAMPER-RESISTANCE — why `pull_request_target` (agent-tools#129):
-#   A merge-BLOCKING gate must not run a script the PR itself can edit (a PR could weaken the
-#   very gate it has to pass). This gate now mirrors ci/leftover-grep: under
-#   `pull_request_target` the BASE-branch (trusted) copy of this workflow AND of
-#   `dep-audit.sh` run — the PR's version is ignored. The PR's MANIFESTS/LOCKFILES are
-#   fetched as DATA into a side path and audited there: native auditors (npm/pnpm/yarn/bun
-#   audit, pip-audit, cargo-audit) only READ the lockfile and query an advisory DB — they do
-#   not run the package's install/lifecycle scripts — so no PR-controlled code executes.
+# TRIGGER — `pull_request` (#342; was `pull_request_target`, agent-tools#129):
+#   GitHub's 2026-12-02 default Actions policy makes `pull_request_target` runs in a public
+#   repository end in startup_failure, so the gate never ran. A `pull_request` run uses the
+#   PR's copy of this workflow file (review its diff), but the checkout below pins the BASE
+#   branch, so the `dep-audit.sh` that runs is the base copy, not the PR's. The PR's
+#   MANIFESTS/LOCKFILES are fetched as DATA into a side path and audited there: native
+#   auditors (npm/pnpm/yarn/bun audit, pip-audit, cargo-audit) only READ the lockfile and
+#   query an advisory DB — they do not run the package's install/lifecycle scripts.
 #   HARD RULE: do NOT add an `npm install` / `bun install` / build step here, and do NOT
-#   check out the PR head onto the workspace — that WOULD execute PR code under the
-#   privileged trigger. We only `git worktree` the fetched head into a sibling dir and audit
-#   its lockfiles with the trusted script.
-#   Caveat: like any base-run gate, it does NOT run on the PR that first introduces it.
+#   check out the PR head onto the workspace. We only `git worktree` the fetched head into a
+#   sibling dir and audit its lockfiles with the base script.
+#   Caveat: the base script must exist, so it does NOT run on the PR that first adds it.
 
 name: dependency-review
 
 on:
-  pull_request_target:
-  # Pushes to main only: a PR branch is audited by its pull_request_target run. A push run on
+  pull_request:
+  # Pushes to main only: a PR branch is audited by its pull_request run. A push run on
   # every branch doubled the queue, and on Forgejo a runner heal job cancels such a waiting
   # duplicate and never replaces its status, leaving the PR head a red "(push)" check.
   push:
@@ -61,9 +60,12 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout BASE branch (trusted script)
-        # Default ref under pull_request_target = base. The gate SCRIPT that runs is the
-        # trusted base copy, not the PR's.
+        # Pin the BASE branch: under pull_request the default ref is the PR merge commit,
+        # which holds the PR's edits to the gate script. On push/manual runs base.ref is
+        # empty and checkout uses the pushed/dispatched branch.
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ github.event.pull_request.base.ref }}
 
       # Toolchain the auditors need. `setup-bun` is ON by default: without it a `bun.lock`
       # repo fail-CLOSES (dep-audit.sh can't find `bun` -> gate red). This installs a trusted,

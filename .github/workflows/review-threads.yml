@@ -10,20 +10,19 @@
 # it; vendor the ci/ dir, or copy both files and adjust the run: path). To make it a HARD block, add the check "review-threads" to branch
 # protection (admin-only, one-time).
 #
-# TAMPER-RESISTANCE — why `pull_request_target` AND a pinned base checkout:
-#   A merge-BLOCKING gate must not run a script the PR itself can edit (a PR could weaken the
-#   very gate it has to pass). Under `pull_request_target` the BASE-branch (trusted) copy of
-#   this workflow runs and the default checkout is the base branch. The review/comment
-#   triggers below ALSO run the trusted DEFAULT-branch copy of THIS workflow file — BUT their
-#   default checkout ref is the PR MERGE ref (refs/pull/N/merge), which CONTAINS the PR's
-#   edits to the gate script. So the checkout step pins `ref` to the PR BASE branch (trusted)
-#   for every trigger, guaranteeing the base copy of review-threads.sh runs, never the PR's.
-#   The job reads ONLY the PR NUMBER from the event payload; it never checks out or executes
-#   PR-head code, and `permissions` stay read-only.
-#   Caveat: like any base-run gate, it does NOT run on the PR that first introduces it.
+# TRIGGER — `pull_request`, not `pull_request_target` (#342):
+#   Since GitHub's 2026-12-02 default Actions policy, `pull_request_target` runs in a public
+#   repository end in startup_failure unless an Actions policy allows the event, so this
+#   required status never posted and no PR could merge. This repo's PRs come from its own
+#   branches, whose `pull_request` runs get the read token the gate needs.
+#   A `pull_request` run uses the PR's copy of this workflow file, so a PR can edit the
+#   workflow it has to pass; review the workflow diff. The checkout step still pins `ref` to
+#   the PR BASE branch for every trigger, so the gate SCRIPT that runs is the base copy of
+#   review-threads.sh, never the PR's. The job reads ONLY the PR NUMBER from the event
+#   payload, and `permissions` stay read-only.
 #
 # RE-EVALUATION — closing the stale-green gap (agent-tools#65):
-#   `pull_request_target` alone only fires on PR lifecycle (open/synchronize/...), so a review
+#   PR lifecycle events alone (open/synchronize/...) fire too rarely: a review
 #   thread ADDED AFTER an earlier green check left the required `review-threads` status
 #   DISHONESTLY green — a PR could be merged via the GitHub UI over a fresh unresolved thread
 #   (the ship gate re-checks at merge time, but the required STATUS lied). We now also re-run
@@ -49,7 +48,7 @@
 name: review-threads
 
 on:
-  pull_request_target:
+  pull_request:
     types: [opened, synchronize, reopened, ready_for_review]
   # A new review / review comment is exactly when an unresolved thread appears AFTER an
   # earlier green check — re-run so the required status can't stay stale-green (#65).
@@ -85,14 +84,11 @@ jobs:
     steps:
       - name: Checkout the trusted BASE-branch gate script
         # Pin `ref` to the PR's BASE branch (trusted) — NEVER the default ref. Under
-        # pull_request_target the default is already base, but under pull_request_review /
-        # pull_request_review_comment the default checkout ref is the PR MERGE ref
-        # (refs/pull/N/merge), which CONTAINS the PR's edits to this very gate script. Pinning
-        # to base.ref makes every trigger run the trusted base copy of review-threads.sh,
-        # preserving the tamper-resistance of pull_request_target. base.ref is the PR base
-        # branch (an attacker can't push to it via a PR); on a manual workflow_dispatch it's
-        # empty, so checkout falls back to the default branch (also trusted). Do NOT use
-        # head.ref/head.sha/merge here — that would run PR-controlled code.
+        # pull_request, pull_request_review and pull_request_review_comment the default
+        # checkout ref is the PR MERGE ref (refs/pull/N/merge), which CONTAINS the PR's edits
+        # to this very gate script. Pinning to base.ref makes every trigger run the base copy
+        # of review-threads.sh. On a manual workflow_dispatch it's empty, so checkout falls
+        # back to the dispatched (default) branch. Do NOT use head.ref/head.sha/merge here.
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           ref: ${{ github.event.pull_request.base.ref }}
@@ -100,7 +96,7 @@ jobs:
       - name: Fail on unresolved review threads
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          # PR number: every pull_request-family event (pull_request_target,
+          # PR number: every pull_request-family event (pull_request,
           # pull_request_review, pull_request_review_comment) carries
           # github.event.pull_request.number; a manual run falls back to the required input.
           PR_NUMBER: ${{ github.event.pull_request.number || inputs.pr_number }}

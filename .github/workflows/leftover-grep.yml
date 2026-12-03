@@ -11,19 +11,19 @@
 # KNOBS (env on the step): LEFTOVER_INCLUDE / LEFTOVER_EXCLUDE (which files), TICKET_REGEX
 # (what makes a TODO "tracked"), ALLOW_CONSOLE=1 (console.log -> warning not failure).
 #
-# TAMPER-RESISTANCE — `pull_request_target`: a merge-BLOCKING gate must run the trusted
-# BASE-branch copy of its script (a PR could otherwise edit the script to bypass its own
-# gate). Unlike the metadata-only gates, this one needs the PR's CODE — but only to READ it:
-# we fetch the PR head SHA and `git diff`/grep it as DATA (`git diff` never runs PR code).
-# The trusted base script runs; the PR's content is only scanned. The token is read-only.
-#   HARD RULE: do NOT add a build/test/install step here — that WOULD execute PR code under
-#   the privileged trigger. This job only diffs + greps.
-#   Caveat: it does NOT run on the PR that first adds it (base has no gate yet).
+# TRIGGER — `pull_request` (#342): GitHub's 2026-12-02 default Actions policy makes
+# `pull_request_target` runs in a public repository end in startup_failure, so the gate never
+# ran. A `pull_request` run uses the PR's copy of this workflow file (review its diff), but the
+# checkout below pins the BASE branch, so the gate SCRIPT that runs is the base copy, not the
+# PR's. This gate needs the PR's CODE only to READ it: we fetch the PR head SHA and
+# `git diff`/grep it as DATA (`git diff` never runs PR code). The token is read-only.
+#   HARD RULE: do NOT add a build/test/install step here — this job only diffs + greps.
+#   Caveat: the base script must exist, so it does NOT run on the PR that first adds it.
 
 name: leftover-grep
 
 on:
-  pull_request_target:
+  pull_request:
   workflow_dispatch:
     inputs:
       head_sha:
@@ -40,14 +40,16 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout BASE branch (trusted script) with full history
-        # Default ref under pull_request_target = base. The gate SCRIPT that runs is the
-        # trusted base copy, not the PR's. fetch-depth: 0 so the base ref resolves.
+        # Pin the BASE branch: under pull_request the default ref is the PR merge commit,
+        # which holds the PR's edits to the gate script. On a manual run base.ref is empty
+        # and checkout uses the dispatched branch. fetch-depth: 0 so the base ref resolves.
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
+          ref: ${{ github.event.pull_request.base.ref }}
           fetch-depth: 0
 
       # codeql[actions/untrusted-checkout/medium]
-      # Justified: under pull_request_target this fetches the PR head as a git OBJECT only —
+      # Justified: this fetches the PR head as a git OBJECT only —
       # it is never checked out and never executed (see the HARD RULE in the header: no
       # build/test/install step). The PR content is read as DATA by `git diff`/grep. The
       # CodeQL `actions` self-gate flags any PR-head fetch in a privileged trigger; this one
