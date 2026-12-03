@@ -454,6 +454,8 @@ export async function importExpensesFromSheet(
 // ── Auto-sync with cooldown ──
 
 const lastExpenseSyncByGroup = new Map<number, number>();
+const pendingExpensesSync = new Map<number, Promise<boolean | undefined>>();
+const failedExpensesSync = new Set<number>();
 const SYNC_COOLDOWN_MS = 10 * 60 * 1000; // 10 minutes
 
 // ── Notify cache for pagination buttons ──
@@ -583,32 +585,48 @@ function buildAutoSyncExpensesMessage(result: SyncResult, cacheKey: string): Syn
 export async function ensureFreshExpenses(
   groupId: number,
   telegramGroupId?: number,
-): Promise<void> {
+): Promise<boolean | undefined> {
+  const current = pendingExpensesSync.get(groupId);
+  if (current) return current;
   const last = lastExpenseSyncByGroup.get(groupId) || 0;
-  if (Date.now() - last < SYNC_COOLDOWN_MS) return;
+  if (Date.now() - last < SYNC_COOLDOWN_MS)
+    return failedExpensesSync.has(groupId) ? undefined : false;
 
-  try {
-    lastExpenseSyncByGroup.set(groupId, Date.now());
-    const result = await syncExpenses(groupId);
-    const hasChanges =
-      result.added.length > 0 || result.deleted.length > 0 || result.updated.length > 0;
+  const operation = (async () => {
+    try {
+      const result = await syncExpenses(groupId);
+      const hasChanges =
+        result.added.length > 0 || result.deleted.length > 0 || result.updated.length > 0;
 
-    if (hasChanges && telegramGroupId) {
-      cleanSyncCache();
-      const cacheKey = Math.random().toString(36).slice(2, 10);
-      syncNotifyCache.set(cacheKey, { result, expires: Date.now() + NOTIFY_CACHE_TTL_MS });
-      const msgData = buildAutoSyncExpensesMessage(result, cacheKey);
-      const group = database.groups.findById(groupId);
-      const threadId = group?.active_topic_id ?? null;
-      await withChatContext(telegramGroupId, threadId, () =>
-        sendMessage(
-          msgData.text,
-          msgData.reply_markup ? { reply_markup: msgData.reply_markup } : {},
-        ),
-      );
+      if (hasChanges && telegramGroupId) {
+        cleanSyncCache();
+        const cacheKey = Math.random().toString(36).slice(2, 10);
+        syncNotifyCache.set(cacheKey, { result, expires: Date.now() + NOTIFY_CACHE_TTL_MS });
+        const msgData = buildAutoSyncExpensesMessage(result, cacheKey);
+        const group = database.groups.findById(groupId);
+        const threadId = group?.active_topic_id ?? null;
+        await withChatContext(telegramGroupId, threadId, () =>
+          sendMessage(
+            msgData.text,
+            msgData.reply_markup ? { reply_markup: msgData.reply_markup } : {},
+          ),
+        );
+      }
+      failedExpensesSync.delete(groupId);
+      return hasChanges;
+    } catch (err) {
+      failedExpensesSync.add(groupId);
+      logger.error({ err }, `[AUTO-SYNC] Expenses failed for group ${groupId}`);
+      return undefined;
+    } finally {
+      lastExpenseSyncByGroup.set(groupId, Date.now());
     }
-  } catch (err) {
-    logger.error({ err }, `[AUTO-SYNC] Expenses failed for group ${groupId}`);
+  })();
+  pendingExpensesSync.set(groupId, operation);
+  try {
+    return await operation;
+  } finally {
+    pendingExpensesSync.delete(groupId);
   }
 }
 
@@ -645,6 +663,7 @@ export async function handleSyncCommand(
 
     const result = await syncExpenses(group.id);
     lastExpenseSyncByGroup.set(group.id, Date.now());
+    failedExpensesSync.delete(group.id);
 
     if (result.errors.length > 0) {
       const errorLines = result.errors.map(

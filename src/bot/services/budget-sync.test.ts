@@ -453,3 +453,30 @@ describe('getBudgetSyncCachedResult', () => {
     expect(getBudgetSyncCachedResult('nonexistent-key')).toBeNull();
   });
 });
+
+it('waits for an in-flight budget sync before reporting its change result', async () => {
+  resetAllMocks();
+  let release = () => {};
+  const pending = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  mockReadMonthBudget.mockImplementation(async () => {
+    await pending;
+    return [{ category: 'Food', limit: 300, currency: 'EUR' as CurrencyCode }];
+  });
+  const first = ensureFreshBudgets(1004);
+  let secondSettled = false;
+  const second = ensureFreshBudgets(1004).then((value) => {
+    secondSettled = true;
+    return value;
+  });
+  try {
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(secondSettled).toBe(false);
+  } finally {
+    release();
+    expect(await Promise.all([first, second])).toEqual([true, true]);
+  }
+  expect(mockReadMonthBudget).toHaveBeenCalledTimes(1);
+});

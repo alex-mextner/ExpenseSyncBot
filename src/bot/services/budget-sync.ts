@@ -27,6 +27,8 @@ const EMPTY_SYNC_RESULT: BudgetSyncResult = {
 // ── Auto-sync budgets with cooldown ──
 
 const lastBudgetSyncByGroup = new Map<number, number>();
+const pendingBudgetsSync = new Map<number, Promise<boolean | undefined>>();
+const failedBudgetsSync = new Set<number>();
 const BUDGET_SYNC_COOLDOWN_MS = 10 * 60 * 1000; // 10 minutes
 
 // ── Notify cache for pagination buttons ──
@@ -274,32 +276,54 @@ export async function syncBudgetsDiff(groupId: number): Promise<BudgetSyncResult
 /**
  * Sync budgets if stale. Blocking. Notifies chat only if changes detected.
  */
-export async function ensureFreshBudgets(groupId: number, telegramGroupId?: number): Promise<void> {
+export async function ensureFreshBudgets(
+  groupId: number,
+  telegramGroupId?: number,
+): Promise<boolean | undefined> {
+  const current = pendingBudgetsSync.get(groupId);
+  if (current) return current;
   const last = lastBudgetSyncByGroup.get(groupId) || 0;
-  if (Date.now() - last < BUDGET_SYNC_COOLDOWN_MS) return;
+  if (Date.now() - last < BUDGET_SYNC_COOLDOWN_MS)
+    return failedBudgetsSync.has(groupId) ? undefined : false;
 
-  try {
-    lastBudgetSyncByGroup.set(groupId, Date.now());
-    const result = await syncBudgetsDiff(groupId);
-    const hasChanges =
-      result.added.length > 0 || result.deleted.length > 0 || result.updated.length > 0;
+  const operation = (async () => {
+    try {
+      const result = await syncBudgetsDiff(groupId);
+      const hasChanges =
+        result.added.length > 0 || result.deleted.length > 0 || result.updated.length > 0;
 
-    if (hasChanges && telegramGroupId) {
-      cleanBudgetCache();
-      const cacheKey = `bs_${Date.now()}_${cacheKeyCounter++}`;
-      budgetNotifyCache.set(cacheKey, { result, expires: Date.now() + BUDGET_NOTIFY_CACHE_TTL_MS });
-      const msgData = buildAutoSyncBudgetsMessage(result, cacheKey);
-      const group = database.groups.findById(groupId);
-      const threadId = group?.active_topic_id ?? null;
-      await withChatContext(telegramGroupId, threadId, () =>
-        sendMessage(
-          msgData.text,
-          msgData.reply_markup ? { reply_markup: msgData.reply_markup } : {},
-        ),
-      );
+      if (hasChanges && telegramGroupId) {
+        cleanBudgetCache();
+        const cacheKey = `bs_${Date.now()}_${cacheKeyCounter++}`;
+        budgetNotifyCache.set(cacheKey, {
+          result,
+          expires: Date.now() + BUDGET_NOTIFY_CACHE_TTL_MS,
+        });
+        const msgData = buildAutoSyncBudgetsMessage(result, cacheKey);
+        const group = database.groups.findById(groupId);
+        const threadId = group?.active_topic_id ?? null;
+        await withChatContext(telegramGroupId, threadId, () =>
+          sendMessage(
+            msgData.text,
+            msgData.reply_markup ? { reply_markup: msgData.reply_markup } : {},
+          ),
+        );
+      }
+      failedBudgetsSync.delete(groupId);
+      return hasChanges;
+    } catch (err) {
+      failedBudgetsSync.add(groupId);
+      logger.error({ err }, `[AUTO-SYNC] Budgets failed for group ${groupId}`);
+      return undefined;
+    } finally {
+      lastBudgetSyncByGroup.set(groupId, Date.now());
     }
-  } catch (err) {
-    logger.error({ err }, `[AUTO-SYNC] Budgets failed for group ${groupId}`);
+  })();
+  pendingBudgetsSync.set(groupId, operation);
+  try {
+    return await operation;
+  } finally {
+    pendingBudgetsSync.delete(groupId);
   }
 }
 
