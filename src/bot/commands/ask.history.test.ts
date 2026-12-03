@@ -60,7 +60,11 @@ mock.module('../../database', () => ({
       getRecentMessagesBefore: getRecentBeforeMock,
       pruneOldMessagesIfNeeded: pruneMock,
     },
-    adviceLogs: { create: mock(), getRecentTopics: mock(() => []) },
+    adviceLogs: {
+      create: mock(),
+      getRecentTopics: mock(() => []),
+      hasTopicThisMonth: mock(() => false),
+    },
   },
 }));
 
@@ -79,7 +83,11 @@ mock.module('../../services/ai/agent', () => ({
   UNCLASSIFIED_FAILURE_MESSAGE: '❌ Ошибка при обработке вопроса. Попробуй еще раз.',
 }));
 mock.module('../../services/analytics/spending-analytics', () => ({
-  spendingAnalytics: { getFinancialSnapshot: mock(() => ({})) },
+  spendingAnalytics: {
+    getFinancialSnapshot: mock(() => ({
+      anomalies: [{ category: 'Food', current_month_total: 120, avg_3_month: 40 }],
+    })),
+  },
 }));
 const checkSmartTriggersMock = mock(
   () => null as import('../../services/analytics/types').TriggerResult | null,
@@ -104,7 +112,9 @@ mock.module('../../services/ai/streaming', () => ({
   aiStreamRound: aiStreamRoundMock,
   stripThinkingTags: (text: string) => text,
 }));
+const { ADVICE_ACTIONS } = await import('../../services/ai/advice-validator');
 mock.module('../../services/ai/advice-validator', () => ({
+  ADVICE_ACTIONS,
   validateAdvice: mock(async () => ({ approved: true })),
 }));
 class FakeStatusWriter {
@@ -247,7 +257,7 @@ describe('handleAskQuestion — recent history scoping', () => {
       type: 'anomaly',
       tier: 'quick',
       topic: 'test-advice',
-      data: {},
+      data: { category: 'Food' },
     });
 
     let releaseAdvice!: () => void;
