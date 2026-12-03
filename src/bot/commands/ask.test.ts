@@ -112,8 +112,10 @@ mock.module('../../services/receipt/status-writer', () => ({
   StatusWriter: StubStatusWriter,
 }));
 
-// Advice validator — always approve so these tests focus on streaming safety, not validation.
+// Advice validator — preserve its source-selection vocabulary; mock only approval for delivery tests.
+const adviceValidation = await import('../../services/ai/advice-validator');
 mock.module('../../services/ai/advice-validator', () => ({
+  ...adviceValidation,
   validateAdvice: mock(async () => ({ approved: true })),
 }));
 
@@ -222,12 +224,12 @@ describe('handleAdviceCommand — stream abort safety', () => {
     expect(opts.temperature).toBe(0.6);
   });
 
-  test('propagates text deltas to the status writer and finalizes the cleaned advice', async () => {
+  test('holds text deltas until validation and finalizes the cleaned advice', async () => {
     successfulStream(['Ситуация', ' нормальная']);
 
     await handleAdviceCommand(fakeCtx(), fakeGroup());
 
-    expect(writerCalls.appended).toEqual(['Ситуация', ' нормальная']);
+    expect(writerCalls.appended).toEqual([]);
     expect(writerCalls.finalized).toHaveLength(1);
     expect(writerCalls.finalized[0]).toContain('Финансовый обзор');
     expect(writerCalls.finalized[0]).toContain('Ситуация нормальная');
@@ -252,7 +254,7 @@ describe('handleAdviceCommand — stream abort safety', () => {
     expect(logMock.warn).toHaveBeenCalled();
   });
 
-  test('shows error after both attempts fail', async () => {
+  test('retains source data after both generation attempts fail', async () => {
     // Both attempts fail
     mockAiStreamRound.mockImplementationOnce(async (_opts, callbacks) => {
       callbacks?.onTextDelta?.('Critical situati');
@@ -265,11 +267,14 @@ describe('handleAdviceCommand — stream abort safety', () => {
     await handleAdviceCommand(fakeCtx(), fakeGroup());
 
     expect(mockAiStreamRound).toHaveBeenCalledTimes(2);
-    // First writer was closed (deleted), second writer shows error
+    // Retry stays bounded; the final message contains the known source, never a partial draft.
     expect(writerCalls.closed).toBe(1);
-    expect(writerCalls.finalized).toHaveLength(0);
-    expect(writerCalls.finalizedErrors).toHaveLength(1);
-    expect(writerCalls.finalizedErrors[0]).toContain('Генерация прервана');
+    expect(writerCalls.appended).toEqual([]);
+    expect(writerCalls.finalized).toHaveLength(1);
+    expect(writerCalls.finalized[0]).toContain('Все расходы за текущий месяц: 0.00 EUR.');
+    expect(writerCalls.finalized[0]).not.toContain('Critical situati');
+    expect(writerCalls.finalizedErrors).toHaveLength(0);
+    expect(mockAdviceLogs.create).toHaveBeenCalledTimes(1);
     expect(logMock.error).toHaveBeenCalled();
   });
 });
@@ -311,7 +316,7 @@ describe('handleAdviceCommand — validation and logging', () => {
     expect(logArg.advice_text).toContain('Совет');
   });
 
-  test('does NOT record advice when validator rejects', async () => {
+  test('records only the delivered source fallback when validator rejects', async () => {
     successfulStream(['hallucinated text']);
     (validatorModule.validateAdvice as ReturnType<typeof mock>).mockImplementation(async () => ({
       approved: false,
@@ -320,21 +325,26 @@ describe('handleAdviceCommand — validation and logging', () => {
 
     await handleAdviceCommand(fakeCtx(), fakeGroup());
 
-    expect(mockAdviceLogs.create).not.toHaveBeenCalled();
-    // Writer is closed without finalize (streamed placeholder is deleted)
-    expect(writerCalls.finalized).toHaveLength(0);
-    expect(writerCalls.closed).toBeGreaterThanOrEqual(1);
+    expect(mockAdviceLogs.create).toHaveBeenCalledTimes(1);
+    const saved = mockAdviceLogs.create.mock.calls[0]?.[0];
+    expect(saved?.['advice_text']).toContain('Все расходы за текущий месяц: 0.00 EUR.');
+    expect(saved?.['advice_text']).not.toContain('hallucinated text');
+    expect(writerCalls.appended).toEqual([]);
+    expect(writerCalls.finalized).toHaveLength(1);
+    expect(writerCalls.finalized[0]).toContain('Все расходы за текущий месяц: 0.00 EUR.');
+    expect(writerCalls.finalized[0]).not.toContain('hallucinated text');
+    expect(writerCalls.closed).toBe(0);
     expect(logMock.warn).toHaveBeenCalled();
   });
 
-  test('empty advice text (<10 chars after sanitize) short-circuits', async () => {
+  test('empty advice text produces a recorded source fallback', async () => {
     successfulStream(['', '']); // empty stream
 
     await handleAdviceCommand(fakeCtx(), fakeGroup());
 
-    // No finalize, no advice log entry
-    expect(writerCalls.finalized).toHaveLength(0);
-    expect(mockAdviceLogs.create).not.toHaveBeenCalled();
+    expect(writerCalls.finalized).toHaveLength(1);
+    expect(writerCalls.finalized[0]).toContain('Все расходы за текущий месяц: 0.00 EUR.');
+    expect(mockAdviceLogs.create).toHaveBeenCalledTimes(1);
   });
 
   test('strips <think>...</think> blocks from the final message', async () => {
@@ -497,13 +507,14 @@ describe('maybeSmartAdvice', () => {
     expect(mockAiStreamRound).not.toHaveBeenCalled();
     // Cooldown recorded so same tier doesn't re-fire within 4h
     expect(recordAdviceSentMock).toHaveBeenCalledWith(1, 'quick');
-    // advice_log written so monthly dedup works
+    // A suppressed context is durable without claiming delivery of the original topic.
     expect(mockAdviceLogs.create).toHaveBeenCalledTimes(1);
     const arg = mockAdviceLogs.create.mock.calls[0]?.[0] as Record<string, unknown>;
-    expect(arg['advice_text']).toBe('[auto-advice suppressed]');
-    // Full context logged for offline analysis
+    expect(arg['advice_text']).toBe('[auto-advice suppressed: disabled]');
+    expect(arg['topic']).toStartWith('suppressed:velocity_spike:');
+    expect(arg['trigger_data']).toBe(JSON.stringify({ status: 'suppressed', reason: 'disabled' }));
     const suppressedLog = logMock.info.mock.calls.find((c) =>
-      JSON.stringify(c).includes('Auto-advice suppressed'),
+      JSON.stringify(c).includes('Automatic advice suppressed'),
     );
     expect(suppressedLog).toBeDefined();
     expect(logMock.error).not.toHaveBeenCalled();
