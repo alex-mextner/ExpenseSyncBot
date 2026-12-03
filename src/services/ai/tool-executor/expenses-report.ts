@@ -15,7 +15,7 @@ import { createLogger } from '../../../utils/logger.ts';
 import { normalizeArrayParam, resolvePeriodDates } from '../../../utils/period';
 import { formatReceiptCommentForTelegram } from '../../../utils/receipt-display';
 import { formatAmount } from '../../currency/converter';
-import { sumExpensesInCurrency, usesOriginalCurrencyAmounts } from '../../currency/totals';
+import { sumExpensesInCurrency } from '../../currency/totals';
 import {
   computeExpenseStats,
   type ExpenseStats,
@@ -77,7 +77,7 @@ export async function executeGetExpenses(
   for (const period of periods) {
     const { startDate, endDate } = resolvePeriodDates(period);
     const expenses = filterByCategories(
-      database.expenses.findByDateRange(ctx.groupId, startDate, endDate),
+      database.expenses.findByDateRange(ctx.groupId, startDate, endDate, -1),
       categories,
     );
 
@@ -141,11 +141,7 @@ function renderPeriodSummary(
       data,
       displayTotal: sumExpensesInCurrency(data.expenses, displayCurrency),
     }))
-    .sort((a, b) =>
-      usesOriginalCurrencyAmounts(displayCurrency)
-        ? b.displayTotal - a.displayTotal
-        : b.data.eur_total - a.data.eur_total,
-    );
+    .sort((a, b) => b.displayTotal - a.displayTotal);
   for (const { category: cat, data, displayTotal } of sorted) {
     const amountParts = Object.entries(data.amounts)
       .map(([c, a]) => formatAmount(a, c as CurrencyCode, true))
