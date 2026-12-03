@@ -15,14 +15,11 @@ logs
 _.log
 report.[0-9]_.[0-9]_.[0-9]_.[0-9]_.json
 
-# dotenv environment variable files
+# Runtime dotenv files stay local during managed RunPod sync; templates remain available.
 .env
-.env.development.local
-.env.test.local
-.env.production.local
-.env.local
-.env.stage
-# hand-made server backups, e.g. .env.bak.providers-…, .env.stage.bak-finbot-…
+.env.*
+!.env.example
+# hand-made server backups, including names without a dot after .env
 .env*.bak*
 
 # caches
@@ -57,3 +54,4 @@ __pycache__/
 
 # Temporary git-hook test sandboxes; interrupted runs must remain untracked.
 /.tmp-hooks-guard-*/
+/.tmp-heavy-check-*/
