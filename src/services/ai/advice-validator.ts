@@ -1,78 +1,54 @@
-/**
- * Advice-specific validation: checks AI-generated financial advice for errors before sending.
- * Separate from response-validator.ts which handles interactive Q&A validation.
- * Routes through the shared `aiStreamRound` (fast chain) — no direct SDK access.
- */
-import { createLogger } from '../../utils/logger.ts';
-import type { AdviceTier, TriggerResult } from '../analytics/types';
-import { aiStreamRound } from './streaming';
+/** Validates advice as complete, contextual source facts and a fixed nonfinancial action. */
+import type { AdviceTier } from '../analytics/types';
 
-const logger = createLogger('advice-validator');
-
-const VALIDATION_TIMEOUT_MS = 15_000;
-const VALIDATION_MAX_TOKENS = 256;
-
-const ADVICE_VALIDATION_PROMPT = `You are a strict QA validator for a financial bot's proactive advice messages.
-
-Your job: check the advice for problems BEFORE it's sent to users. Be fast and decisive.
-
-## AUTOMATIC REJECT reasons:
-1. **Hallucinated numbers** — amounts, percentages, or dates that weren't provided in the trigger data and likely came from nowhere.
-2. **Internal contradictions** — e.g. "spending is down" but then "spending increased significantly".
-3. **Generic filler** — advice that could apply to anyone without specific numbers. Every claim must have a number.
-4. **Invented links or URLs** — any URL is suspicious.
-5. **Wrong language** — advice must be in Russian.
-6. **Unreasonable claims** — e.g. "save 50% of income" without context, or mathematically impossible suggestions.
-
-## AUTOMATIC APPROVE:
-- Advice contains specific numbers from the trigger data.
-- Advice is actionable with concrete suggestions.
-- No contradictions or hallucinations detected.
-
-Respond with EXACTLY one line:
-APPROVE
-or
-REJECT: <short reason in Russian>`;
+export const ADVICE_ACTIONS = [
+  'Проверь последние расходы в /stats.',
+  'Перед следующей покупкой сверься с бюджетом.',
+  'Проверь, нет ли повторных списаний.',
+  'Проверь ожидаемый платёж перед повторной записью.',
+] as const;
 
 interface AdviceValidationInput {
   tier: AdviceTier;
-  trigger: TriggerResult;
   advice: string;
+  /** Complete user-facing lines rendered from typed analytics, including category and period. */
+  sourceFacts: readonly string[];
 }
 
 export type ValidationResult = { approved: true } | { approved: false; reason: string };
 
-export async function validateAdvice(input: AdviceValidationInput): Promise<ValidationResult> {
-  const userContent = `TIER: ${input.tier}
-TRIGGER: ${input.trigger.type} — ${JSON.stringify(input.trigger.data)}
+const FACT_LIMITS: Record<AdviceTier, number> = { quick: 1, alert: 2, deep: 5 };
 
-ADVICE TEXT (first 2000 chars):
-${input.advice.substring(0, 2000)}`;
-
-  try {
-    const result = await aiStreamRound({
-      messages: [
-        { role: 'system', content: ADVICE_VALIDATION_PROMPT },
-        { role: 'user', content: userContent },
-      ],
-      maxTokens: VALIDATION_MAX_TOKENS,
-      chain: 'fast',
-      purpose: 'advice_validator',
-      signal: AbortSignal.timeout(VALIDATION_TIMEOUT_MS),
-    });
-
-    const text = result.text.trim();
-    logger.info(`[ADVICE-VALIDATOR] Result: ${text} (via ${result.providerUsed})`);
-
-    if (/^APPROVE\b/.test(text)) {
-      return { approved: true };
-    }
-
-    const reason = text.replace(/^REJECT:\s*/i, '').trim() || 'Validation failed';
-    return { approved: false, reason };
-  } catch (error) {
-    logger.error({ err: error }, '[ADVICE-VALIDATOR] Validation pass failed');
-    // Agent used tools → data is probably real, approve by default on validator failure
-    return { approved: true };
+export function validateAdvice(input: AdviceValidationInput): ValidationResult {
+  const lines = input.advice
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter(Boolean);
+  if (!lines.length || input.advice.length > 2800) {
+    return { approved: false, reason: 'Advice is empty or exceeds the message limit' };
   }
+
+  const facts = new Set(input.sourceFacts);
+  const actions = new Set<string>(ADVICE_ACTIONS);
+  const selected = new Set<string>();
+  let factCount = 0;
+  let actionCount = 0;
+  for (const line of lines) {
+    if (selected.has(line)) {
+      return { approved: false, reason: 'Advice repeats a source fact or action' };
+    }
+    selected.add(line);
+    if (facts.has(line)) factCount++;
+    else if (actions.has(line)) actionCount++;
+    else {
+      return { approved: false, reason: 'Advice changes a source fact or adds unsupported text' };
+    }
+  }
+  if (!factCount || factCount > FACT_LIMITS[input.tier] || actionCount > 1) {
+    return {
+      approved: false,
+      reason: 'Advice must select bounded source facts and at most one action',
+    };
+  }
+  return { approved: true };
 }
