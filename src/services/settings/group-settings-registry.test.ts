@@ -337,3 +337,22 @@ describe('aiValueHint contracts', () => {
     expect(GROUP_SETTINGS.default_currency.aiValueHint).toContain('built-in');
   });
 });
+
+describe('setting failure stages', () => {
+  test('reports validation rejection before calling the persistence path', async () => {
+    const result = await applyGroupSetting(
+      GROUP_SETTINGS.default_currency,
+      fakeGroup(),
+      'unknown_currency',
+    );
+    expect(result).toMatchObject({ ok: false, stage: 'validation' });
+    expect(updateMock).not.toHaveBeenCalled();
+  });
+
+  test('reports persistence failure separately from a parse rejection', async () => {
+    updateMock.mockReturnValue(null);
+    const result = await applyGroupSetting(GROUP_SETTINGS.custom_prompt, fakeGroup(), 'Be brief');
+    expect(result).toMatchObject({ ok: false, stage: 'persistence' });
+    expect(updateMock).toHaveBeenCalledTimes(1);
+  });
+});

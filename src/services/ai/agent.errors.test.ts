@@ -5,11 +5,13 @@ import { afterEach, beforeEach, describe, expect, it, mock, spyOn } from 'bun:te
 import type { Bot } from 'gramio';
 import {
   ExpenseBotAgent,
+  logMock,
   makeCtx,
   makeMockBot,
   makeTextResult,
   mockAiStreamRound,
   mockClassifyAiError,
+  mockExecuteTool,
   mockGetBackoffDelay,
   mockIsRetryableError,
   mockReportAiFailureToAdmin,
@@ -488,7 +490,9 @@ describe('ExpenseBotAgent', () => {
       expect(shown.endsWith('⏳ Слишком много запросов к AI. Подожди минуту.')).toBe(true);
     });
 
-    it('a write tool, then AI errors through every retry: the work log still shows the write', async () => {
+    it('a write tool, then AI errors through every retry: the saved receipt survives', async () => {
+      const receipt = 'Expense added: 5.00 EUR (EUR 5.00 EUR) in Еда on 2026-11-15. ID: 41';
+      mockExecuteTool.mockResolvedValueOnce({ success: true, output: receipt });
       mockIsRetryableError.mockReturnValue(true);
       mockClassifyAiError.mockReturnValue({
         kind: 'rate_limit',
@@ -497,36 +501,43 @@ describe('ExpenseBotAgent', () => {
       mockAiStreamRound.mockRejectedValue(Object.assign(new Error('429'), { status: 429 }));
       mockToolCallRound('add_expense', '{"amount":5,"currency":"EUR","category":"Еда"}');
 
-      await agent.run('запиши 5 евро еда', [], mockBot as unknown as Bot).catch(() => {});
+      const result = await agent.run('запиши 5 евро еда', [], mockBot as unknown as Bot);
 
+      expect(result).toContain(receipt);
+      expect(mockExecuteTool).toHaveBeenCalledTimes(1);
       expect(mockBot.api.deleteMessage).not.toHaveBeenCalled();
       const edits = mockBot.api.editMessageText.mock.calls as unknown as Array<[{ text: string }]>;
       const shown = edits.at(-1)?.[0].text ?? '';
       expect(shown).toContain('Записываю расход: 5 EUR, Еда');
-      expect(shown.endsWith('⏳ Слишком много запросов к AI. Подожди минуту.')).toBe(true);
+      expect(shown).toContain(receipt);
+      expect(mockReportAiFailureToAdmin).not.toHaveBeenCalled();
     });
 
-    it('a write tool, then an unclassified non-AI error: the work log stays, failure under it', async () => {
+    it('a write tool, then an unclassified non-AI error: the saved receipt survives and the bug is logged', async () => {
+      const receipt = 'Expense added: 5.00 EUR (EUR 5.00 EUR) in Еда on 2026-11-15. ID: 42';
+      mockExecuteTool.mockResolvedValueOnce({ success: true, output: receipt });
       mockIsRetryableError.mockReturnValue(false);
       mockClassifyAiError.mockReturnValue(null);
       const bug = new TypeError('bug after the write');
       mockToolCallRound('add_expense', '{"amount":5,"currency":"EUR","category":"Еда"}');
       mockAiStreamRound.mockRejectedValueOnce(bug);
 
-      const { AgentError } = await import('../../errors');
-      let thrown: unknown;
-      await agent.run('запиши 5 евро еда', [], mockBot as unknown as Bot).catch((e) => {
-        thrown = e;
-      });
+      const result = await agent.run('запиши 5 евро еда', [], mockBot as unknown as Bot);
 
-      // The caller must not send a second, duplicate failure message: the agent already
-      // rendered it under the preserved work log.
-      expect(thrown).toBeInstanceOf(AgentError);
+      // Returning the confirmed receipt keeps the caller from sending a duplicate failure.
+      expect(result).toContain(receipt);
+      expect(mockExecuteTool).toHaveBeenCalledTimes(1);
+      expect(logMock.error).toHaveBeenCalledWith(
+        expect.objectContaining({ err: bug }),
+        expect.stringContaining('non-AI error after write'),
+      );
+      expect(mockReportAiFailureToAdmin).not.toHaveBeenCalled();
       expect(mockBot.api.deleteMessage).not.toHaveBeenCalled();
       const edits = mockBot.api.editMessageText.mock.calls as unknown as Array<[{ text: string }]>;
       const shown = edits.at(-1)?.[0].text ?? '';
       expect(shown).toContain('Записываю расход: 5 EUR, Еда');
-      expect(shown).toContain('Ошибка при обработке вопроса');
+      expect(shown).toContain(receipt);
+      expect(shown).not.toContain('Ошибка при обработке вопроса');
     });
   });
 });
