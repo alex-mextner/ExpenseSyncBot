@@ -4,6 +4,7 @@
  * mocks without duplicating them. Must be imported BEFORE './sheets' is loaded.
  */
 import { mock } from 'bun:test';
+import type { sheets_v4 } from 'googleapis';
 import { createMockLogger } from '../../test-utils/mocks/logger';
 import type { GoogleConn } from './sheets';
 
@@ -47,10 +48,11 @@ export const mockSpreadsheetsBatchUpdate = mock(
   (..._args: unknown[]): Promise<{ data: Record<string, unknown> }> =>
     Promise.resolve({ data: {} }),
 );
-export const mockSpreadsheetsGet = mock(() =>
-  Promise.resolve({
-    data: { sheets: [{ properties: { sheetId: 0, title: 'Expenses' } }] },
-  }),
+export const mockSpreadsheetsGet = mock(
+  (..._args: unknown[]): Promise<{ data: sheets_v4.Schema$Spreadsheet }> =>
+    Promise.resolve({
+      data: { sheets: [{ properties: { sheetId: 0, title: 'Expenses' } }] },
+    }),
 );
 export const mockSpreadsheetsCreate = mock(
   (
@@ -105,6 +107,44 @@ mock.module('../currency/converter', () => ({
     return amount;
   },
 }));
+
+/** Build the documented GridData shape; assertions keep independent literal expectations. */
+export function budgetGridResponse(
+  month: string,
+  rows: unknown[][],
+  formattedRows: unknown[][] = rows,
+): { data: sheets_v4.Schema$Spreadsheet } {
+  return {
+    data: {
+      sheets: [
+        {
+          properties: { title: month },
+          data: [
+            {
+              startRow: 1,
+              rowData: rows.map((row, rowIndex) => ({
+                values: row.map((value, columnIndex) => {
+                  if (value == null) return {};
+                  const formatted = formattedRows[rowIndex]?.[columnIndex];
+                  const effectiveValue: sheets_v4.Schema$ExtendedValue =
+                    typeof value === 'number'
+                      ? { numberValue: value }
+                      : typeof value === 'string'
+                        ? { stringValue: value }
+                        : typeof value === 'boolean'
+                          ? { boolValue: value }
+                          : // Deliberately malformed API fixtures must reach real validation.
+                            (value as sheets_v4.Schema$ExtendedValue);
+                  return { effectiveValue, formattedValue: String(formatted ?? value) };
+                }),
+              })),
+            },
+          ],
+        },
+      ],
+    },
+  };
+}
 
 export const TEST_CONN: GoogleConn = { refreshToken: 'token', oauthClient: 'legacy' };
 export const TEST_SPREADSHEET = 'sheet-123';

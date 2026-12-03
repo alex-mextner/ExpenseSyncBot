@@ -348,7 +348,9 @@ export function isEditableGroupSettingKey(key: string): key is EditableGroupSett
   return Object.hasOwn(GROUP_SETTINGS, key);
 }
 
-export type ApplyGroupSettingResult = { ok: true } | { ok: false; error: string };
+export type ApplyGroupSettingResult =
+  | { ok: true }
+  | { ok: false; error: string; stage: 'validation' | 'persistence' };
 
 /**
  * Parse a raw (LLM- or user-supplied) string for a setting and persist it.
@@ -390,11 +392,15 @@ async function runSetting<V>(
 ): Promise<ApplyGroupSettingResult> {
   const parsed = def.parse(raw, group);
   if (!parsed.ok) {
-    return { ok: false, error: parsed.error };
+    return { ok: false, error: parsed.error, stage: 'validation' };
   }
   const persisted = await def.apply(group, parsed.value);
   if (!persisted) {
-    return { ok: false, error: 'Не удалось сохранить настройку — попробуй ещё раз.' };
+    return {
+      ok: false,
+      error: 'Не удалось сохранить настройку — попробуй ещё раз.',
+      stage: 'persistence',
+    };
   }
   return { ok: true };
 }

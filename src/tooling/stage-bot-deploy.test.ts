@@ -35,6 +35,8 @@ echo "git $*" >> "$CALLS"
 [ "$1" = submodule ] && echo "git-cwd $PWD" >> "$CALLS"
 case "$1" in
   worktree) [ "$2" = add ] && for a in "$@"; do case "$a" in /*) mkdir -p "$a" ;; esac; done ;;
+  branch) echo "main" ;;
+  merge-base) exit "\${FAST_FORWARD_EXIT:-0}" ;;
   rev-parse) echo "${HEAD_SHA}" ;;
   log) echo "commit message" ;;
 esac
@@ -102,6 +104,16 @@ function eventContext(action: PullRequestAction): data.Dictionary {
   return dictionary({
     github,
     secrets: dictionary({ BOT_ADMIN_CHAT_ID: new data.StringData('7') }),
+    steps: dictionary({
+      qualification: dictionary({
+        outputs: dictionary({
+          target_sha: new data.StringData(HEAD_SHA),
+          decision_path: new data.StringData('/fixture/qualified.json'),
+          decision_sha256: new data.StringData('fixture-decision'),
+          helper_path: new data.StringData('/fixture/check-stage-classifier-qualification.py'),
+        }),
+      }),
+    }),
   });
 }
 
@@ -125,7 +137,11 @@ function evaluateEnv(env: Record<string, string>, context: data.Dictionary) {
     Object.entries(env).map(([key, value]) => {
       const expr = value.match(/^\$\{\{\s*(.+?)\s*\}\}$/)?.[1];
       if (!expr) return [key, value];
-      const parsed = new Parser(new Lexer(expr).lex().tokens, ['github', 'secrets'], []).parse();
+      const parsed = new Parser(
+        new Lexer(expr).lex().tokens,
+        ['github', 'secrets', 'steps'],
+        [],
+      ).parse();
       return [key, new Evaluator(parsed, context).evaluate().coerceString()];
     }),
   );
@@ -133,6 +149,8 @@ function evaluateEnv(env: Record<string, string>, context: data.Dictionary) {
 
 interface DeployOptions {
   worktreeExists: boolean;
+  qualificationStatus?: number;
+  fastForward?: boolean;
   action?: PullRequestAction;
   stageStatus?: string;
   /** Ship scripts/odroid-deploy-lock.sh in the main checkout (default true). */
@@ -143,6 +161,8 @@ interface DeployOptions {
 
 async function runDeploy({
   worktreeExists,
+  qualificationStatus = 0,
+  fastForward = true,
   action = worktreeExists ? 'synchronize' : 'opened',
   stageStatus = 'online',
   lockLib = true,
@@ -152,12 +172,15 @@ async function runDeploy({
   const www = join(root, 'var/www');
   const bunBin = join(www, '.bun/bin');
   const stubs = join(root, 'stubs');
+  const stageDir = join(www, 'ExpenseSyncBot-stage');
   const mainDir = join(www, 'ExpenseSyncBot');
   const worktree = join(mainDir, '.claude/worktrees', BRANCH);
   const calls = join(root, 'calls');
   const lockFile = join(root, 'lock/odroid-deploy.lock');
   mkdirSync(bunBin, { recursive: true });
   mkdirSync(stubs);
+  mkdirSync(stageDir, { recursive: true });
+  writeFileSync(join(stageDir, '.env'), 'STAGE_SENTINEL=unchanged\n');
   mkdirSync(join(mainDir, 'scripts'), { recursive: true });
   if (worktreeExists) mkdirSync(worktree, { recursive: true });
   if (lockLib) {
@@ -170,6 +193,9 @@ async function runDeploy({
   writeFileSync(join(stubs, 'git'), GIT_STUB, { mode: 0o755 });
   writeFileSync(join(stubs, 'curl'), LOGGING_STUB('curl'), { mode: 0o755 });
   writeFileSync(join(stubs, 'sleep'), '#!/bin/sh\n', { mode: 0o755 });
+  writeFileSync(join(stubs, 'python3'), '#!/bin/sh\nexit "$QUALIFICATION_STATUS"\n', {
+    mode: 0o755,
+  });
 
   const holder = lockHeldByOther ? await holdLock(lockFile) : null;
   try {
@@ -181,6 +207,8 @@ async function runDeploy({
         ...evaluateEnv(step.env, eventContext(action)),
         PATH: `${stubs}:${process.env['PATH']}`,
         CALLS: calls,
+        QUALIFICATION_STATUS: String(qualificationStatus),
+        FAST_FORWARD_EXIT: fastForward ? '0' : '1',
         // Set by the self-hosted runner on every step; at job end it SIGKILLs any process
         // still carrying this value ("Terminate orphan process").
         RUNNER_TRACKING_ID: 'github_test-job',
@@ -201,6 +229,7 @@ async function runDeploy({
       stderr: result.stderr,
       worktree,
       mainDir,
+      stageEnv: readFileSync(join(stageDir, '.env'), 'utf8'),
       lockFile,
       log,
       locks: lines(`${calls}.locks`),
@@ -228,6 +257,29 @@ async function holdLock(lockFile: string) {
 }
 
 describe('stage-bot deploy step', () => {
+  test.each([
+    'opened',
+    'closed',
+  ] as const)('%s: an unqualified target cannot touch the live checkout, env, or process', async (action) => {
+    const r = await runDeploy({ worktreeExists: true, action, qualificationStatus: 1 });
+    expect(r.status).not.toBe(0);
+    expect(r.git).toEqual([]);
+    expect(r.pm2).toEqual([]);
+    expect(r.log.some((line) => line.startsWith('bun install'))).toBe(false);
+    expect(r.log.some((line) => line.startsWith('curl '))).toBe(false);
+    expect(r.stageEnv).toBe('STAGE_SENTINEL=unchanged\n');
+  });
+
+  test('closed main must fast-forward to the qualified target before teardown', async () => {
+    const r = await runDeploy({ worktreeExists: true, action: 'closed', fastForward: false });
+    expect(r.status).not.toBe(0);
+    expect(r.git.some((line) => line.startsWith('git worktree remove'))).toBe(false);
+    expect(r.git.some((line) => line.startsWith('git merge --ff-only'))).toBe(false);
+    expect(r.git.some((line) => line.startsWith('git pull'))).toBe(false);
+    expect(r.pm2).toEqual([]);
+    expect(r.stageEnv).toBe('STAGE_SENTINEL=unchanged\n');
+  });
+
   test('a new worktree is created at the event head commit, not the branch tip', async () => {
     const r = await runDeploy({ worktreeExists: false });
     expect(r.status).toBe(0);

@@ -6,6 +6,8 @@
  */
 
 import { mock } from 'bun:test';
+import type { TelegramParams } from '@gramio/types';
+import type { Hooks } from 'gramio';
 import { createMockLogger } from '../../test-utils/mocks/logger';
 import type { Role } from './model-presets';
 import type { ChainName, StreamRoundResult } from './streaming';
@@ -17,6 +19,8 @@ mock.module('../../utils/logger.ts', () => ({
   createLogger: () => logMock,
   logger: logMock,
 }));
+
+const { stripThinkingTags } = await import('./streaming');
 
 export const mockAiStreamRound =
   mock<
@@ -34,6 +38,7 @@ export const mockNextProvider =
   mock<(chain: ChainName, exclude: readonly string[], role?: Role) => string | null>();
 
 mock.module('./streaming', () => ({
+  stripThinkingTags,
   aiStreamRound: mockAiStreamRound,
   isRetryableError: mockIsRetryableError,
   getBackoffDelay: mockGetBackoffDelay,
@@ -50,6 +55,15 @@ export const mockValidateResponse = mock<
 >(async () => ({ approved: true }));
 mock.module('./response-validator', () => ({
   validateResponse: mockValidateResponse,
+}));
+
+// Ordinary agent tests stay offline even when the process has a configured gateway key.
+// Jev integration tests may explicitly override this mock after resetAgentMocks().
+export const mockClassifyFinancialResponse = mock<
+  typeof import('./financial-response-classifier').classifyFinancialResponse
+>(async () => ({ status: 'unavailable', reason: 'mocked_classifier_unavailable' }));
+mock.module('./financial-response-classifier', () => ({
+  classifyFinancialResponse: mockClassifyFinancialResponse,
 }));
 
 export const mockReportAiFailureToAdmin = mock<(input: unknown) => Promise<void>>(() =>
@@ -202,16 +216,37 @@ export function systemText(opts: import('./streaming').StreamRoundOptions): stri
     .join('\n\n');
 }
 
+/** Explicit text-boundary hooks for isolated bots; real-wire tests use actual GramIO. */
+export function createMockBotHooks() {
+  const hooks: Hooks.PreRequest[] = [];
+  return {
+    preRequest(hook: Hooks.PreRequest): void {
+      hooks.push(hook);
+    },
+    async apply(context: Parameters<Hooks.PreRequest>[0]): Promise<void> {
+      let current = context;
+      for (const hook of hooks) current = await hook(current);
+      if (context.params && current.params && context.params !== current.params) {
+        Object.assign(context.params, current.params);
+      }
+    },
+  };
+}
+
 // Minimal bot stub with tracked calls
 export function makeMockBot() {
+  const hooks = createMockBotHooks();
   return {
+    preRequest: hooks.preRequest,
     api: {
-      sendMessage: mock(() =>
-        Promise.resolve({ message_id: 1, chat: { id: 1 }, date: 0, text: '' }),
-      ),
-      editMessageText: mock(() =>
-        Promise.resolve({ message_id: 1, chat: { id: 1 }, date: 0, text: '' }),
-      ),
+      sendMessage: mock(async (params: TelegramParams.SendMessageParams) => {
+        await hooks.apply({ method: 'sendMessage', params });
+        return { message_id: 1, chat: { id: 1 }, date: 0, text: '' };
+      }),
+      editMessageText: mock(async (params: TelegramParams.EditMessageTextParams) => {
+        await hooks.apply({ method: 'editMessageText', params });
+        return { message_id: 1, chat: { id: 1 }, date: 0, text: '' };
+      }),
       sendChatAction: mock(() => Promise.resolve(true)),
       deleteMessage: mock(() => Promise.resolve(true)),
     },
@@ -232,6 +267,11 @@ export function resetAgentMocks() {
   // mockReset (not mockClear) so any queued one-shot impl can't leak into the next test.
   mockValidateResponse.mockReset();
   mockValidateResponse.mockResolvedValue({ approved: true });
+  mockClassifyFinancialResponse.mockReset();
+  mockClassifyFinancialResponse.mockResolvedValue({
+    status: 'unavailable',
+    reason: 'mocked_classifier_unavailable',
+  });
   mockExecuteTool.mockReset();
   mockExecuteTool.mockResolvedValue({
     success: true,

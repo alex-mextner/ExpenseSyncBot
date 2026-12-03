@@ -3,6 +3,12 @@
 // Handlers: middleware sets context automatically. Workers: use withChatContext() first.
 import type { TelegramMessage, TelegramParams } from '@gramio/types';
 import type { InputRichMessage } from '../../bot/telegram-rich-message';
+import {
+  callWithCurrentRichMessage,
+  callWithPreparedText,
+  type PrepareMessageText,
+  TextDeliveryCancelledError,
+} from '../../bot/telegram-text-boundary';
 import type { BotInstance } from '../../bot/types';
 import { chatStorage, withChatContext } from '../../utils/chat-context';
 import { createLogger } from '../../utils/logger.ts';
@@ -29,7 +35,9 @@ function getContext() {
   return ctx;
 }
 
-type SendOptions = Omit<TelegramParams.SendMessageParams, 'chat_id' | 'text'>;
+type SendOptions = Omit<TelegramParams.SendMessageParams, 'chat_id' | 'text'> & {
+  prepareText?: PrepareMessageText;
+};
 
 /**
  * Run a send call; on 429 retry once (rateLimitOnResponseError already set the global
@@ -42,10 +50,12 @@ async function sendWithRetry(
   try {
     return await call();
   } catch (error) {
+    if (error instanceof TextDeliveryCancelledError) return null;
     if (error instanceof Error && 'code' in error && error.code === 429) {
       try {
         return await call();
       } catch (retryError) {
+        if (retryError instanceof TextDeliveryCancelledError) return null;
         logger.warn({ err: retryError }, `${method} retry failed`);
         return null;
       }
@@ -61,8 +71,11 @@ export async function sendMessage(
   options?: SendOptions,
 ): Promise<TelegramMessage | null> {
   const { chatId } = getContext();
+  const { prepareText, ...telegramOptions } = options ?? {};
   return sendWithRetry('sendMessage', () =>
-    getBot().api.sendMessage({ chat_id: chatId, text, parse_mode: 'HTML', ...options }),
+    callWithPreparedText(getBot(), 'sendMessage', prepareText, () =>
+      getBot().api.sendMessage({ chat_id: chatId, text, parse_mode: 'HTML', ...telegramOptions }),
+    ),
   );
 }
 
@@ -72,10 +85,13 @@ export async function sendMessage(
  */
 export async function sendRichMessage(
   richMessage: InputRichMessage,
+  isCurrent: () => boolean,
 ): Promise<TelegramMessage | null> {
   const { chatId } = getContext();
   return sendWithRetry('sendRichMessage', () =>
-    getBot().api.sendRichMessage({ chat_id: chatId, rich_message: richMessage }),
+    callWithCurrentRichMessage(getBot(), isCurrent, () =>
+      getBot().api.sendRichMessage({ chat_id: chatId, rich_message: richMessage }),
+    ),
   );
 }
 
@@ -93,20 +109,25 @@ export async function editMessageText(
   text: string,
   options?: Omit<TelegramParams.EditMessageTextParams, 'chat_id' | 'message_id' | 'text'> & {
     throwOnError?: boolean;
+    prepareText?: PrepareMessageText;
   },
 ): Promise<void> {
   const { chatId } = getContext();
-  const { throwOnError, ...telegramOptions } = options ?? {};
+  const { throwOnError, prepareText, ...telegramOptions } = options ?? {};
   try {
-    await getBot().api.editMessageText({
-      chat_id: chatId,
-      message_id: messageId,
-      text,
-      parse_mode: 'HTML',
-      ...telegramOptions,
-    });
+    await callWithPreparedText(getBot(), 'editMessageText', prepareText, () =>
+      getBot().api.editMessageText({
+        chat_id: chatId,
+        message_id: messageId,
+        text,
+        parse_mode: 'HTML',
+        ...telegramOptions,
+      }),
+    );
   } catch (error) {
-    logger.warn({ err: error, messageId }, 'editMessageText failed');
+    if (!(error instanceof TextDeliveryCancelledError)) {
+      logger.warn({ err: error, messageId }, 'editMessageText failed');
+    }
     if (throwOnError) {
       throw error;
     }

@@ -1,7 +1,7 @@
 /**
  * ExpenseBotAgent — OpenAI SDK agent with tool calling for expense management
  *
- * Streams text to Telegram, executes tools, and manages the conversation loop.
+ * Streams tool progress, executes tools, and publishes validated final text to Telegram.
  * Only final text responses are saved to chat history (not intermediate tool_use rounds).
  * A run always ends in a real answer, a short failure message, or (for unaddressed chatter
  * without tool calls only) intentional silence — never in an empty or tools-only message.
@@ -11,6 +11,7 @@
 
 import type { Bot } from 'gramio';
 import type OpenAI from 'openai';
+import { TextDeliveryCancelledError } from '../../bot/telegram-text-boundary';
 import { SUPPORTED_CURRENCIES } from '../../config/constants';
 import { env } from '../../config/env';
 import { database } from '../../database';
@@ -18,16 +19,18 @@ import type { AgentRunOutcome } from '../../database/repositories/agent-trajecto
 import type { ChatMessage } from '../../database/types';
 import { AgentError } from '../../errors';
 import { createLogger } from '../../utils/logger.ts';
-import {
-  amountCurrencies,
-  canonicalJson,
-  parseToolInput,
-  sanitizeAssistantToolCalls,
-  toolResultContent,
-} from './agent-helpers';
+import { amountCurrencies, sanitizeAssistantToolCalls, toolResultContent } from './agent-helpers';
+import { AgentToolExecution, type ExecutedRound } from './agent-tool-execution';
+import { newTrajectory, type RunTrajectory, recordTrajectory } from './agent-trajectory';
 import { cacheableSystemMessage } from './claude-cache-prefix';
 import { AiDebugLogger, type AiDebugRunContext } from './debug-logger';
 import { reportAiFailureToAdmin } from './error-reporter';
+import {
+  checkFinancialResponse,
+  FinancialEvidence,
+  monetaryRequestContext,
+} from './financial-evidence';
+import { guardFinancialAnswer } from './financial-response-guard';
 import type { Role } from './model-presets';
 import { findReasoningLeak } from './reasoning-leak';
 import { validateResponse } from './response-validator';
@@ -38,7 +41,6 @@ import {
   hashFeature,
   RUN_DEADLINE_MS,
   type StallDecision,
-  StallGuard,
   type StallSignal,
   type ToolCallRecord,
 } from './stall-guard';
@@ -53,16 +55,28 @@ import {
 } from './streaming';
 import { buildSystemPrompt, buildSystemPromptPrefix } from './system-prompt';
 import { isSkipSignal, NO_ANSWER_MESSAGE, TelegramStreamWriter } from './telegram-stream';
-import { executeTool } from './tool-executor';
 import { buildToolIndex, createToolExposure, type ToolExposure } from './tool-exposure';
 import { type ToolSchemaMode, toolSchemaModeFor } from './tool-schema-mode';
-import { READ_ONLY_TOOL_NAMES, SYNCING_READ_TOOL_NAMES } from './tools';
-import type { AgentContext, ToolCallResult, ToolResult } from './types';
+import { READ_ONLY_TOOL_NAMES } from './tools';
+import type { AgentContext } from './types';
 
 const logger = createLogger('agent');
 
 /** Failure text for a non-AI error mid-run; ask.ts shows the same one when it owns the reply. */
 export const UNCLASSIFIED_FAILURE_MESSAGE = '❌ Ошибка при обработке вопроса. Попробуй еще раз.';
+
+/** Trusted terminal notice; saved operations must not look like a complete answer. */
+const INCOMPLETE_RUN_MESSAGE =
+  '⚠️ Ответ не завершён из-за ошибки. Остальную часть запроса подтвердить не удалось.';
+
+const PARTIAL_DELIVERY_MESSAGE =
+  '⚠️ Часть ответа доставлена. Оставшуюся часть отправить не удалось.';
+
+/** Acknowledged final text must never be replaced by the ordinary run-failure path. */
+class PartialAnswerDeliveryError extends AgentError {}
+class FirstAnswerDeliveryError extends AgentError {}
+
+const DELIVERY_FAILURE_MESSAGE = '⚠️ Ответ подготовлен, но доставить его не удалось.';
 
 /** Singleton debug logger — writes full AI conversations to logs/chats/ when enabled */
 export const aiDebugLogger = new AiDebugLogger(env.AI_DEBUG_LOGS, 'logs');
@@ -78,7 +92,7 @@ const PARTIAL_DATA_RULE =
  * with no escalation left): the next round forbids tool calls, so the model has to answer from
  * what it already gathered instead of ending with no text.
  */
-const FINAL_ANSWER_PROMPT = `[SYSTEM] The tool-call limit for this question is reached. Do NOT call any more tools. Answer the user now, using only the tool results above. Never write an amount or a currency that is not in the tool results — do not convert currencies yourself. Adding up amounts that ARE in the tool results is allowed here (no calculate call is possible now): show the amounts you add. ${PARTIAL_DATA_RULE} If some numbers are missing, give what you have and say what is missing.`;
+const FINAL_ANSWER_PROMPT = `[SYSTEM] The tool-call limit for this question is reached. Do NOT call any more tools. Answer the user now, using only the tool results above. Never write an amount or a currency that is not in the tool results — do not convert currencies yourself. No arithmetic is allowed here, including adding amounts from tool results. Quote only values already computed by successful tools; if a calculation is missing, say it is unavailable. ${PARTIAL_DATA_RULE} If some numbers are missing, give what you have and say what is missing.`;
 /**
  * Sent when the model wrote its own notes about the task into the answer (seen on stage,
  * PR #170 QA). The leaked answer itself is not sent back.
@@ -98,35 +112,6 @@ const STALL_DESCRIPTIONS: Record<StallSignal, string> = {
   no_new_info: 'tool calls that return nothing new',
 };
 const MAX_API_RETRIES = 2; // 3 attempts total (1 initial + 2 retries)
-
-/** One agent run as the stall guard and the trajectory log see it. */
-interface RunTrajectory {
-  startedAt: number;
-  /** Seed of this run's feature hashes (hashFeature); never stored. */
-  hashSeed: number;
-  guard: StallGuard;
-  /** Providers the run was handed away from; every later round skips them. */
-  excludedProviders: string[];
-  /** Providers that answered a round, in first-use order. */
-  providers: string[];
-  lastProvider: string | null;
-  finalizeReason: FinalizeReason | null;
-  /** The stall guard intervened (nudge or handoff): later rounds run on the repair role. */
-  repairing: boolean;
-}
-
-function newTrajectory(startedAt: number): RunTrajectory {
-  return {
-    startedAt,
-    hashSeed: Math.floor(Math.random() * 2 ** 32),
-    guard: new StallGuard(),
-    excludedProviders: [],
-    providers: [],
-    lastProvider: null,
-    finalizeReason: null,
-    repairing: false,
-  };
-}
 
 /** A system message whose content is known to be a string (`ChatCompletionSystemMessageParam` also allows parts). */
 interface SystemMessage {
@@ -155,39 +140,17 @@ interface RunAnswer extends LoopAnswer {
   leakRerunDone: boolean;
 }
 
-type ExecutedToolCall = ToolCallResult & { tool: string; argsKey: string };
-
-/** The tool calls of one round, in order. */
-interface ExecutedRound {
-  results: ExecutedToolCall[];
-  /** Ids answered from the run's cache (the model repeated the call). */
-  repeatedCallIds: Set<string>;
-  /** Calls that read or changed data (not discovery, not rejected). */
-  dataCalls: number;
-}
-
-export class ExpenseBotAgent {
-  private ctx: AgentContext;
+export class ExpenseBotAgent extends AgentToolExecution {
   /** Tool schemas the model sees in this run (hybrid/lazy modes reveal more on request). */
-  private exposure: ToolExposure;
-  /**
-   * Results of read-only tool calls in the current run, keyed by tool name + canonical args.
-   * Models without parallel tool calls repeat identical calls and burn the
-   * round budget; a repeat gets the stored result back instead of running the tool again.
-   */
-  private readonly readOnlyToolResults = new Map<string, ToolResult>();
-  /**
-   * A write tool ran somewhere in the current run — also in an attempt runWithRetry threw away
-   * (the data change stays). Such a run must answer; it never ends in silence.
-   */
-  private writeToolRan = false;
+  protected override exposure: ToolExposure;
+  private lastRunOutcome: AgentRunOutcome | null = null;
   /** Currency codes seen in this run's tool results (see amountCurrencies). */
   private readonly toolResultCurrencies = new Set<string>();
   /** Stall guard state and features of the current run (reset at the start of each run). */
   private trajectory: RunTrajectory = newTrajectory(0);
 
   constructor(_apiKey: string, ctx: AgentContext) {
-    this.ctx = ctx;
+    super(ctx);
     this.exposure = this.newExposure();
   }
 
@@ -203,24 +166,46 @@ export class ExpenseBotAgent {
     return createToolExposure(this.toolSchemaMode());
   }
 
+  /** Terminal outcome is independent of whether a failed run could publish saved receipts. */
+  getRunOutcome(): AgentRunOutcome | null {
+    return this.lastRunOutcome;
+  }
+
   /**
-   * Run the full agent loop: stream text, execute tools, update Telegram message
+   * Run the full agent loop: show tool progress, execute tools, and validate the final answer
    */
-  async run(userMessage: string, conversationHistory: ChatMessage[], bot: Bot): Promise<string> {
-    const writer = new TelegramStreamWriter(bot, this.ctx.chatId);
-    const debugCtx = aiDebugLogger.createRunContext(
-      this.ctx.userId,
-      this.ctx.chatId,
-      this.ctx.userName,
-      this.ctx.userFullName,
-      userMessage,
-    );
-
-    const messages = this.beginRun(userMessage, conversationHistory, debugCtx);
+  async run(
+    userMessage: string,
+    conversationHistory: ChatMessage[],
+    bot: Bot,
+    provenance?: { userMessage: string; history: readonly { role: string; content: string }[] },
+  ): Promise<string> {
+    const writer = new TelegramStreamWriter(bot, this.ctx.chatId, true);
+    let debugCtx: AiDebugRunContext | null = null;
     const toolCallNames: string[] = [];
-    this.resetRunState();
-
     try {
+      this.resetRunState();
+      debugCtx = aiDebugLogger.createRunContext(
+        this.ctx.userId,
+        this.ctx.chatId,
+        this.ctx.userName,
+        this.ctx.userFullName,
+        userMessage,
+      );
+      const messages = this.beginRun(userMessage, conversationHistory, debugCtx);
+      const monetaryRequest = monetaryRequestContext(
+        provenance?.userMessage ?? userMessage,
+        provenance?.history ?? conversationHistory,
+      );
+      this.monetaryMessage = monetaryRequest.text;
+      this.monetaryCurrency = monetaryRequest.currency;
+      this.monetaryCurrencyRequired = monetaryRequest.currencyRequired === true;
+      this.financialEvidence = new FinancialEvidence(
+        this.monetaryMessage,
+        monetaryRequest.currency ||
+          database.groups.findById(this.ctx.groupId)?.default_currency ||
+          'EUR',
+      );
       const result = await this.runWithRetry(messages, writer, debugCtx, toolCallNames);
       return await this.completeRun(
         { userMessage, messages, writer, debugCtx, toolCallNames },
@@ -255,15 +240,32 @@ export class ExpenseBotAgent {
 
   /** Fresh per-run state; the previous run of the group counts as followed up by this one. */
   private resetRunState(): void {
-    this.readOnlyToolResults.clear();
-    this.writeToolRan = false;
+    this.lastRunOutcome = null;
+    this.resetToolState();
     this.toolResultCurrencies.clear();
     this.trajectory = newTrajectory(this.now());
+    // Clear all previous-run state before a fallible source read or startup lookup.
+    this.initializeFinancialRevision();
     try {
       database.agentTrajectories.markFollowUp(this.ctx.groupId, this.trajectory.startedAt);
     } catch (err) {
       logger.error({ err }, '[AGENT] Failed to mark the previous run trajectory as followed up');
     }
+  }
+
+  /** Unknown freshness withholds mutable facts; confirmed receipts survive a broken reader. */
+  private refreshFailureEvidence(): boolean {
+    try {
+      return this.refreshFinancialRevision();
+    } catch {
+      return true;
+    }
+  }
+
+  /** A revision cannot replace an ordinary greeting; financial candidates still fail closed. */
+  private refreshFinancialAnswer(response: string): boolean {
+    const financial = this.financialEvidence.checkResponse(response).financial;
+    return this.refreshFinancialRevision() && financial;
   }
 
   /** Leak re-run, validation, skip handling and trajectory record for a finished agent loop. */
@@ -283,7 +285,12 @@ export class ExpenseBotAgent {
     // available) --- If the model called tools the data is real (a leak re-run reuses those
     // results); if no tools existed there's nothing to validate against. An intentional [SKIP]
     // is not an answer, so it is not validated.
-    if (answer.toolCount === 0 && this.exposure.tools().length > 0 && !isSkipSignal(answer.text)) {
+    if (
+      answer.toolCount === 0 &&
+      !this.writeToolRan &&
+      this.exposure.tools().length > 0 &&
+      !isSkipSignal(answer.text)
+    ) {
       const validated = await this.finalizeWithValidation({
         userMessage,
         messages,
@@ -302,7 +309,11 @@ export class ExpenseBotAgent {
     // failure message unless silence is allowed (no mention, no write tool, no forced answer;
     // after reads only an explicit [SKIP]), so a skip here is always intentional — including
     // one emitted by the validator re-run (#108).
-    if (isSkipSignal(answer.text)) {
+    if (
+      isSkipSignal(answer.text) &&
+      !this.financialEvidence.hasFailures() &&
+      !this.financialEvidence.hasCompletedOperations()
+    ) {
       logger.info('[AGENT] Skip signal — staying silent');
       debugCtx?.logFinal(answer.text, answer.toolCount);
       debugCtx?.flush();
@@ -311,13 +322,54 @@ export class ExpenseBotAgent {
       return '';
     }
 
+    await this.enforceFinancialEvidence(io, answer);
+    // finalize awaited an outstanding work-log update; check again at the delivery boundary.
+    if (this.refreshFinancialAnswer(answer.text)) {
+      answer.text = this.financialEvidence.fallback();
+      writer.reset();
+      writer.appendText(answer.text);
+    }
+    await this.publishFinalAnswer(writer, answer.text, debugCtx);
+
     debugCtx?.logAiText(answer.text);
     debugCtx?.logFinal(answer.text, answer.toolCount);
     debugCtx?.flush();
     this.recordTrajectory(answer.text === NO_ANSWER_MESSAGE ? 'no_answer' : 'answered');
-
-    await writer.sendRemainingChunks();
     return answer.text;
+  }
+
+  /** Every candidate remains buffered until the complete financial check or source fallback. */
+  private async enforceFinancialEvidence(io: RunIo, answer: RunAnswer): Promise<void> {
+    this.refreshFinancialRevision();
+    answer.text = await guardFinancialAnswer({
+      response: answer.text,
+      userMessage: this.monetaryMessage,
+      refreshEvidence: () => this.refreshFinancialRevision(),
+      evidence: this.financialEvidence,
+      executionTrace: this.financialExecutionTrace,
+      classifierUserMessage: this.monetaryMessage,
+      classifier: { apiKey: env.JEV_API_KEY || env.AI_GATEWAY_API_KEY },
+      repair: async (reason) => {
+        // A new provider attempt needs the existing final-round reserve. A started repair
+        // still propagates genuine provider errors through the normal terminal failure path.
+        if (RUN_DEADLINE_MS - (this.now() - this.trajectory.startedAt) < FINAL_ROUND_RESERVE_MS)
+          return this.financialEvidence.fallback();
+        this.readOnlyRepair = true;
+        this.trajectory.repairing = true;
+        const retry = await this.rerunWithNote({
+          ...io,
+          rejectedText: null,
+          note: `[SYSTEM] The answer was withheld: ${reason}. Use calculate for every new numerical value, then quote only successful current-run results. Read-only tools are allowed; write tools are forbidden. Do not invent causes, forecasts, or totals from partial pages.`,
+          toolFree: false,
+        });
+        answer.toolCount += retry.toolCount;
+        return retry.text;
+      },
+    });
+    if (this.refreshFinancialAnswer(answer.text)) answer.text = this.financialEvidence.fallback();
+    io.writer.reset();
+    io.writer.appendText(answer.text);
+    await io.writer.finalize();
   }
 
   private async handleReasoningLeak(io: RunIo, answer: RunAnswer): Promise<void> {
@@ -353,38 +405,70 @@ export class ExpenseBotAgent {
     answer.assistantMessage = retry.assistantMessage;
   }
 
-  /** Report a failed run to the user (and the admin when genuine); always throws. */
+  /** Once publication is acknowledged, a later delivery error keeps every acknowledged chunk. */
+  private async publishFinalAnswer(
+    writer: TelegramStreamWriter,
+    response: string,
+    debugCtx: AiDebugRunContext | null = null,
+    guard = this.financialEvidence.checkResponse(response).financial
+      ? this.financialPublicationGuard()
+      : () => true,
+  ): Promise<void> {
+    try {
+      await writer.publish(guard);
+    } catch (error) {
+      if (error instanceof TextDeliveryCancelledError) throw error;
+      logger.error({ err: error }, '[AGENT] Final answer delivery failed');
+      debugCtx?.logError('delivery: final answer was not acknowledged');
+      debugCtx?.flush();
+      if (this.lastRunOutcome !== 'error') this.recordTrajectory('error', 'delivery');
+      this.refreshFailureEvidence();
+      const history =
+        this.financialEvidence.hasCompletedOperations() || this.financialEvidence.hasFailures()
+          ? this.financialEvidence.operationFallback().text + '\n\n' + DELIVERY_FAILURE_MESSAGE
+          : DELIVERY_FAILURE_MESSAGE;
+      await writer.reportPartialDelivery(DELIVERY_FAILURE_MESSAGE);
+      throw new FirstAnswerDeliveryError(history, error);
+    }
+    try {
+      await writer.sendRemainingChunks();
+    } catch (error) {
+      logger.error({ err: error }, '[AGENT] Final answer was only partially delivered');
+      debugCtx?.logError(`delivery: ${error instanceof Error ? error.message : String(error)}`);
+      debugCtx?.flush();
+      // Receipt fallback may already have recorded the original run failure.
+      if (this.lastRunOutcome !== 'error') this.recordTrajectory('error', 'delivery');
+      await writer.reportPartialDelivery(PARTIAL_DELIVERY_MESSAGE);
+      throw new PartialAnswerDeliveryError(PARTIAL_DELIVERY_MESSAGE, error);
+    }
+  }
+
+  /** Preserve completed receipts on failure; otherwise report the classified failure. */
   private async failRun(
     error: unknown,
     userMessage: string,
     writer: TelegramStreamWriter,
     debugCtx: AiDebugRunContext | null,
-  ): Promise<never> {
+  ): Promise<string> {
+    if (error instanceof PartialAnswerDeliveryError || error instanceof FirstAnswerDeliveryError)
+      throw error;
+    this.refreshFailureEvidence();
+    if (error instanceof TextDeliveryCancelledError && !this.writeToolRan) {
+      const response = this.financialEvidence.fallback();
+      writer.reset();
+      writer.appendText(response);
+      await writer.finalize();
+      await this.publishFinalAnswer(writer, response, debugCtx);
+      this.recordTrajectory('no_answer');
+      return response;
+    }
     const classification = classifyAiError(error);
     debugCtx?.logError(
       `${classification?.kind ?? 'unclassified'}: ${error instanceof Error ? error.message : String(error)}`,
     );
     debugCtx?.flush();
     this.recordTrajectory('error', classification?.kind ?? 'unclassified');
-    if (!classification) {
-      // Not a recognizable AI/network/timeout failure — a bug or an unrelated error.
-      // (No admin AI-failure report here: it isn't an AI failure.)
-      if (this.writeToolRan) {
-        // A write tool already changed data: the work log is the user's only record of
-        // what was done, so keep it and show the failure under it (issue #182). The
-        // AgentError tells the caller the message is already on screen — no duplicate.
-        logger.error(
-          { err: error },
-          '[AGENT] non-AI error after write tools — keeping the work log, failure under it',
-        );
-        await writer.fail(UNCLASSIFIED_FAILURE_MESSAGE);
-        throw new AgentError(UNCLASSIFIED_FAILURE_MESSAGE, error);
-      }
-      // Nothing user-visible was done — propagate so the caller (and logs) see the
-      // real, unrelated error instead of a masked generic one.
-      await writer.deleteSentMessage();
-      throw error;
-    }
+    if (!classification) return this.failUnclassifiedRun(error, writer);
 
     // Only genuine failures page the admin: provider_down (chain unreachable / 5xx) and generic
     // (a recognized-but-uncategorized API error, including an exhausted-chain empty-response). The
@@ -414,9 +498,50 @@ export class ExpenseBotAgent {
     } else {
       logger.warn(logFields, logMsg);
     }
+    if (
+      this.financialEvidence.hasCompletedOperations() ||
+      (this.writeToolRan && this.financialEvidence.hasFailures())
+    )
+      return this.publishSavedReceipts(writer);
     // Under the work log when tools ran (they may have changed data), else as a plain message
     await writer.fail(classification.userMessage);
     throw new AgentError(classification.userMessage);
+  }
+
+  private async failUnclassifiedRun(error: unknown, writer: TelegramStreamWriter): Promise<string> {
+    // Not a recognizable AI/network/timeout failure — a bug or an unrelated error.
+    // (No admin AI-failure report here: it isn't an AI failure.)
+    if (this.writeToolRan) {
+      // A write tool already changed data: the work log is the user's only record of
+      // what was done, so keep it and show the failure under it (issue #182). The
+      // AgentError tells the caller the message is already on screen — no duplicate.
+      logger.error(
+        { err: error },
+        '[AGENT] non-AI error after write tools — keeping the work log, failure under it',
+      );
+      if (this.financialEvidence.hasCompletedOperations() || this.financialEvidence.hasFailures())
+        return this.publishSavedReceipts(writer);
+      await writer.fail(UNCLASSIFIED_FAILURE_MESSAGE);
+      throw new AgentError(UNCLASSIFIED_FAILURE_MESSAGE, error);
+    }
+    // Nothing user-visible was done — propagate so the caller (and logs) see the
+    // real, unrelated error instead of a masked generic one.
+    await writer.deleteSentMessage();
+    throw error;
+  }
+
+  private async publishSavedReceipts(writer: TelegramStreamWriter): Promise<string> {
+    this.refreshFailureEvidence();
+    const publication = this.financialEvidence.operationFallback();
+    const response = `${publication.text}\n\n${INCOMPLETE_RUN_MESSAGE}`;
+    writer.reset();
+    writer.appendText(response);
+    await writer.finalize();
+    await this.publishFinalAnswer(writer, response, null, () => {
+      this.refreshFailureEvidence();
+      return publication.isCurrent();
+    });
+    return response;
   }
 
   /**
@@ -438,7 +563,9 @@ export class ExpenseBotAgent {
         },
       },
     );
-    return text || result;
+    const answer = text || result;
+    const checked = checkFinancialResponse(answer, []);
+    return checked.approved && !checked.ambiguous ? answer : new FinancialEvidence().fallback();
   }
 
   /**
@@ -455,6 +582,15 @@ export class ExpenseBotAgent {
     // signal stays aborted, so any retry attempt aborts immediately.
     const controller = new AbortController();
     const timeout = setTimeout(() => controller.abort(), RUN_DEADLINE_MS);
+    // Messages are append-only; preserve their native replay and cache metadata identities.
+    let transcriptCheckpoint = messages.slice();
+    let checkpointWriteOffset = this.writeAttempts.length;
+    const checkpoint = () => {
+      transcriptCheckpoint = messages.slice();
+      checkpointWriteOffset = this.writeAttempts.length;
+      this.recovering = false;
+      this.recoveryWrites = [];
+    };
 
     try {
       for (let attempt = 0; attempt <= MAX_API_RETRIES; attempt++) {
@@ -465,6 +601,8 @@ export class ExpenseBotAgent {
             debugCtx,
             controller.signal,
             toolCallNames,
+            false,
+            checkpoint,
           );
         } catch (error) {
           // Overall deadline fired — stop retrying, surface the timeout.
@@ -477,6 +615,15 @@ export class ExpenseBotAgent {
             logger.warn(
               `[AGENT] Attempt ${attempt + 1}/${MAX_API_RETRIES + 1} failed (${errName}), retrying in ${delay}ms`,
             );
+            // Keep completed rounds visible. Recovery separately preserves confirmed writes
+            // and refuses new expense creation when its occurrence remains ambiguous.
+            this.prepareWriteRecovery(checkpointWriteOffset);
+            messages.splice(0, messages.length, ...transcriptCheckpoint);
+            messages.push({
+              role: 'user',
+              content:
+                '[SYSTEM] The provider was interrupted. Continue from these completed tool results and do not repeat their operations. Only the unfinished round may be retried; its completed occurrences are reused once. An unknown write outcome remains unresolved and must not be repeated or disguised with different wording.',
+            });
             writer.reset();
             toolCallNames.length = 0;
             await this.sleep(delay);
@@ -537,7 +684,7 @@ export class ExpenseBotAgent {
       logger.info('[AGENT] Retry called tools — accepted');
     } else {
       // Cap: one re-run already happened and it still called no tools. Surface the re-run's answer
-      // (already streamed to the user) instead of looping toward the per-attempt timeout. This is
+      // (still subject to the financial evidence guard) instead of looping toward timeout. This is
       // a quality cap, not a failure — no exception, and since no tools were called nothing was
       // mutated/persisted — so it stays a warn, not an admin failure report.
       logger.warn(
@@ -577,9 +724,8 @@ export class ExpenseBotAgent {
     );
 
     writer.reset();
-    // The rejected answer is already on screen (the loop finalized it): replace it with the
-    // progress mark now, not when the re-run streams its first words. A Telegram 429 can make
-    // this edit wait; it never waits past the run deadline.
+    // Candidates remain buffered. Refresh only the progress mark while repairing the answer;
+    // a Telegram 429 can delay this edit, but never beyond the run deadline.
     await Promise.race([
       writer.flush(true),
       new Promise<void>((resolve) =>
@@ -625,6 +771,7 @@ export class ExpenseBotAgent {
     toolCallNames: string[],
     /** Skip the tool rounds: go straight to the forced, tool-free final round. */
     toolFree = false,
+    checkpoint?: () => void,
   ): Promise<LoopAnswer> {
     let totalToolCalls = 0;
     let assistantMessage: OpenAI.ChatCompletionMessageParam | undefined;
@@ -674,6 +821,7 @@ export class ExpenseBotAgent {
       if (executed.results.length > 0) {
         writer.commitIntermediate();
         mustAnswer = await this.concludeToolRound(result, executed, messages, writer);
+        checkpoint?.();
         continueLoop = !mustAnswer;
       } else {
         continueLoop = false;
@@ -697,7 +845,10 @@ export class ExpenseBotAgent {
     // explicit [SKIP], an empty text is still a failed answer.
     await writer.finalize({
       allowSilence:
-        !this.ctx.isMention && this.trajectory.finalizeReason === null && !this.writeToolRan,
+        !this.ctx.isMention &&
+        this.trajectory.finalizeReason === null &&
+        !this.writeToolRan &&
+        !this.financialEvidence.hasFailures(),
     });
 
     const finalText = writer.getText();
@@ -723,7 +874,16 @@ export class ExpenseBotAgent {
       return await aiStreamRound(
         {
           messages,
-          tools: this.exposure.tools(),
+          tools: this.readOnlyRepair
+            ? this.exposure
+                .tools()
+                .filter(
+                  (tool) =>
+                    tool.type === 'function' &&
+                    (READ_ONLY_TOOL_NAMES[tool.function.name] === true ||
+                      this.exposure.isDiscovery(tool.function.name)),
+                )
+            : this.exposure.tools(),
           maxTokens: 4096,
           temperature: 0.3,
           chain: 'smart',
@@ -738,157 +898,6 @@ export class ExpenseBotAgent {
       if (signal.aborted || !toolTime.aborted) throw err;
       return null;
     }
-  }
-
-  /** Run every tool call of a round in order; `dataCalls` counts the ones that read or change data. */
-  private async executeRoundToolCalls(
-    result: StreamRoundResult,
-    writer: TelegramStreamWriter,
-    debugCtx: AiDebugRunContext | null,
-    toolCallNames: string[],
-  ): Promise<ExecutedRound> {
-    const executed: ExecutedRound = { results: [], repeatedCallIds: new Set(), dataCalls: 0 };
-    for (const tc of result.toolCalls) {
-      const input = parseToolInput(tc.arguments);
-      if (input === null) {
-        logger.error(
-          `[AGENT] Malformed tool arguments for ${tc.name}: ${tc.arguments?.substring(0, 200)}`,
-        );
-        // The model is guessing arguments for a tool it has no schema for: load the schema so the
-        // retry is informed (the result is moot — this call already failed as malformed).
-        this.exposure.rejectUnexposedCall(tc.name);
-        executed.results.push({
-          id: tc.id,
-          tool: tc.name,
-          argsKey: tc.arguments ?? '',
-          result: {
-            success: false,
-            error: `Malformed arguments: ${tc.arguments?.substring(0, 100)}`,
-          },
-        });
-        continue;
-      }
-
-      const call = await this.executeToolCall(tc, input, writer, debugCtx);
-      if (call.repeated) executed.repeatedCallIds.add(tc.id);
-      if (call.counted) {
-        executed.dataCalls++;
-        toolCallNames.push(tc.name);
-      }
-      executed.results.push(call.entry);
-    }
-    return executed;
-  }
-
-  /** Execute (or answer from cache / reject) one well-formed tool call, with its logging. */
-  private async executeToolCall(
-    tc: { id: string; name: string },
-    input: Record<string, unknown>,
-    writer: TelegramStreamWriter,
-    debugCtx: AiDebugRunContext | null,
-  ): Promise<{ entry: ExecutedToolCall; repeated: boolean; counted: boolean }> {
-    logger.info(`[AGENT] Tool call: ${tc.name} ${JSON.stringify(input)}`);
-    debugCtx?.logToolCall(tc.name, input);
-
-    writer.setToolLabel(tc.name, input);
-    await writer.flush(true);
-
-    const argsKey = canonicalJson(input);
-    const isDiscovery = this.exposure.isDiscovery(tc.name);
-    const unexposed = isDiscovery ? null : this.exposure.rejectUnexposedCall(tc.name);
-    const { toolResult, repeated } = await this.resolveToolResult(
-      tc.name,
-      input,
-      `${tc.name}:${argsKey}`,
-      isDiscovery,
-      unexposed,
-    );
-
-    if (toolResult.success) {
-      const preview = toolResult.output ? toolResult.output.substring(0, 300) : '(no output)';
-      const total = toolResult.output?.length ?? 0;
-      logger.info(
-        `[AGENT] Tool result: ${tc.name} OK (${total} chars) preview: ${preview}${total > 300 ? '...' : ''}`,
-      );
-    } else {
-      logger.info(`[AGENT] Tool result: ${tc.name} ERR: ${toolResult.error}`);
-    }
-
-    debugCtx?.logToolResult(
-      tc.name,
-      toolResult.success,
-      toolResult.output,
-      toolResult.error,
-      toolResult.data,
-      toolResult.summary,
-    );
-    writer.markToolResult(toolResult.success);
-
-    return {
-      entry: { id: tc.id, tool: tc.name, argsKey, result: toolResult },
-      repeated,
-      // Discovery and a rejected call read and change no data: neither counts as a data tool call
-      // (a run of only those must still go through the no-tools answer validation).
-      counted: !isDiscovery && !unexposed,
-    };
-  }
-
-  /** Where a tool call's result comes from: discovery, rejection, the run's cache, a time stop, or the tool. */
-  private async resolveToolResult(
-    name: string,
-    input: Record<string, unknown>,
-    cacheKey: string,
-    isDiscovery: boolean,
-    unexposed: ToolResult | null,
-  ): Promise<{ toolResult: ToolResult; repeated: boolean }> {
-    if (isDiscovery) {
-      // Loads schemas for the next round; reads and changes no data.
-      return { toolResult: this.exposure.discover(input), repeated: false };
-    }
-    if (unexposed) {
-      logger.warn(`[AGENT] ${name} called before its schema was loaded — rejected, loaded`);
-      return { toolResult: unexposed, repeated: false };
-    }
-    const isReadOnly = READ_ONLY_TOOL_NAMES[name] === true;
-    const cached = isReadOnly ? this.readOnlyToolResults.get(cacheKey) : undefined;
-    if (cached) {
-      logger.info(`[AGENT] Repeated tool call: ${name} — reusing the earlier result`);
-      return { toolResult: cached, repeated: true };
-    }
-    // Checked right before the tool starts (after the awaited Telegram flush, which can wait
-    // out a 429): once the final-round reserve is reached a tool is not started — an earlier
-    // call may have been slow — so the forced answer keeps its time. A started tool is never
-    // aborted, so writes stay whole.
-    if (this.now() - this.trajectory.startedAt >= RUN_DEADLINE_MS - FINAL_ROUND_RESERVE_MS) {
-      logger.warn(`[AGENT] Tool call ${name} skipped — no time left before the final answer`);
-      return {
-        toolResult: {
-          success: false,
-          error: 'Not run: no time left for more tool calls in this answer.',
-        },
-        repeated: false,
-      };
-    }
-    return { toolResult: await this.runTool(name, input, isReadOnly, cacheKey), repeated: false };
-  }
-
-  private async runTool(
-    name: string,
-    input: Record<string, unknown>,
-    isReadOnly: boolean,
-    cacheKey: string,
-  ): Promise<ToolResult> {
-    if (!isReadOnly) this.writeToolRan = true;
-    const toolResult = await executeTool(name, input, this.ctx);
-    if (!isReadOnly || SYNCING_READ_TOOL_NAMES[name] === true) {
-      // The data may have changed (a write, or a read that synced from Sheets first) —
-      // earlier reads are stale now.
-      this.readOnlyToolResults.clear();
-    }
-    if (isReadOnly && toolResult.success) {
-      this.readOnlyToolResults.set(cacheKey, toolResult);
-    }
-    return toolResult;
   }
 
   /**
@@ -961,9 +970,9 @@ export class ExpenseBotAgent {
   /**
    * The tool rounds are over while the model still wanted tools: without a last round that
    * forbids tool calls the run would end with no text at all (prod 2026-10-12, a model making
-   * one call per round). The tools stay declared with tool_choice 'none': every smart-chain
-   * provider accepted that live (2026-10-12), and without the tools Claude refused to add up
-   * the grand total because rule 7 sends all arithmetic to calculate.
+   * one call per round). The tools stay declared with tool_choice 'none', which every
+   * smart-chain provider accepted in that live check. This round may quote existing
+   * successful results only; missing arithmetic stays unavailable until a read-only repair.
    */
   private async runForcedFinalRound(args: {
     messages: OpenAI.ChatCompletionMessageParam[];
@@ -981,7 +990,16 @@ export class ExpenseBotAgent {
       const final = await aiStreamRound(
         {
           messages,
-          tools: this.exposure.tools(),
+          tools: this.readOnlyRepair
+            ? this.exposure
+                .tools()
+                .filter(
+                  (tool) =>
+                    tool.type === 'function' &&
+                    (READ_ONLY_TOOL_NAMES[tool.function.name] === true ||
+                      this.exposure.isDiscovery(tool.function.name)),
+                )
+            : this.exposure.tools(),
           toolChoice: 'none',
           maxTokens: 4096,
           temperature: 0.3,
@@ -1119,49 +1137,18 @@ export class ExpenseBotAgent {
     );
   }
 
-  /**
-   * Store the finished run's features (stall-classifier dataset). Best effort: a failed write is
-   * logged and never reaches the user.
-   */
+  /** Best-effort feature persistence never changes the terminal user outcome. */
   private recordTrajectory(outcome: AgentRunOutcome, errorKind: string | null = null): void {
-    const run = this.trajectory;
-    try {
-      database.agentTrajectories.create({
-        groupId: this.ctx.groupId,
-        startedAt: run.startedAt,
-        finishedAt: this.now(),
-        outcome,
-        errorKind,
-        isMention: this.ctx.isMention === true,
-        // Every call the model made in a tool round, malformed ones included — the same calls
-        // the round rows list.
-        toolCalls: run.guard.entries.reduce((sum, entry) => sum + entry.calls.length, 0),
-        nudges: run.guard.nudges,
-        handoffs: run.guard.handoffs,
-        providers: run.providers,
-        answerProvider: outcome === 'error' ? null : run.lastProvider,
-        finalizeReason: run.finalizeReason,
-        rounds: run.guard.entries.map((entry) => ({
-          round: entry.round,
-          provider: entry.provider,
-          elapsedMs: entry.elapsedMs,
-          calls: entry.calls,
-          decision: entry.decision.action,
-          reason:
-            'signal' in entry.decision
-              ? entry.decision.signal
-              : 'reason' in entry.decision
-                ? entry.decision.reason
-                : null,
-        })),
-      });
-    } catch (err) {
-      logger.error({ err }, '[AGENT] Failed to record the run trajectory');
-    }
+    this.lastRunOutcome = outcome;
+    recordTrajectory(this.ctx, this.trajectory, () => this.now(), outcome, errorKind);
+  }
+
+  protected override runStartedAt(): number {
+    return this.trajectory.startedAt;
   }
 
   /** Clock of the stall guard and the trajectory log; a seam for tests. */
-  protected now(): number {
+  protected override now(): number {
     return Date.now();
   }
 

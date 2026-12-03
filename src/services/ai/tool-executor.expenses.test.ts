@@ -133,7 +133,20 @@ describe('executeGetExpenses', () => {
 
     await executeTool('get_expenses', { period: '2025-12' }, ctx);
 
-    expect(mockExpenses.findByDateRange).toHaveBeenCalledWith(1, '2025-12-01', '2025-12-31');
+    expect(mockExpenses.findByDateRange).toHaveBeenCalledWith(1, '2025-12-01', '2025-12-31', -1);
+  });
+
+  test('the upper four-digit December remains exactly one complete month', async () => {
+    mockExpenses.findByDateRange.mockReturnValue([]);
+    const result = await executeTool('get_expenses', { period: '9999-12' }, ctx);
+
+    expect(result.success).toBe(true);
+    expect(mockExpenses.findByDateRange).toHaveBeenCalledWith(1, '9999-12-01', '9999-12-31', -1);
+    expect(result.output).toContain('Period: 9999-12-01 to 9999-12-31');
+    expect(result.financialFacts?.length).toBeGreaterThan(0);
+    for (const fact of result.financialFacts ?? []) {
+      expect(fact.periods).toEqual(['9999-12']);
+    }
   });
 
   test('paginates results with page and page_size', async () => {
@@ -401,26 +414,30 @@ describe('executeGetExpenses — batch periods and stats', () => {
         { period: '2026-10', summary_only: true },
         ctx,
       );
-      const rsd = formatAmount(convertCurrency(874.59, 'EUR', 'RSD'), 'RSD', true);
+      // Keep 101629.45 original RSD; only the USD record's stored 8 EUR is converted.
+      const rsd = formatAmount(101629.45 + convertCurrency(8, 'EUR', 'RSD'), 'RSD', true);
       expect(result.output).toContain(`Total: ${rsd}`);
     });
 
-    test('converts totals to a requested currency other than EUR from the EUR sum', async () => {
+    test('preserves native USD and converts only the foreign EUR subtotal', async () => {
       useRsdGroup();
       const result = await executeTool(
         'get_expenses',
         { period: '2026-10', summary_only: true, currency: 'USD' },
         ctx,
       );
-      const usd = (eur: number) => formatAmount(convertCurrency(eur, 'EUR', 'USD'), 'USD', true);
-      expect(result.output).toContain(`Total: ${usd(874.59)}`);
+      const usd = (foreignEur: number, nativeUsd = 0) =>
+        formatAmount(nativeUsd + convertCurrency(foreignEur, 'EUR', 'USD'), 'USD', true);
+      expect(result.output).toContain(`Total: ${usd(866.59, 10)}`);
       expect(result.output).toContain(`Квартира: ${usd(450)} (1 ops)`);
-      expect(result.output).toContain(`Алекс: ${usd(424.59)} (2 ops)`);
+      expect(result.output).toContain(`Алекс: ${usd(416.59, 10)} (2 ops)`);
+      expect(result.output).toContain('min: 10.00 USD');
     });
 
     test('treats a null or blank currency as not given', async () => {
       useRsdGroup();
-      const rsd = formatAmount(convertCurrency(874.59, 'EUR', 'RSD'), 'RSD', true);
+      // Keep 101629.45 original RSD; only the USD record's stored 8 EUR is converted.
+      const rsd = formatAmount(101629.45 + convertCurrency(8, 'EUR', 'RSD'), 'RSD', true);
       for (const currency of [null, '', '  ']) {
         const result = await executeTool(
           'get_expenses',

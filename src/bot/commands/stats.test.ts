@@ -1,6 +1,8 @@
 // Tests for /stats — per-currency totals, last N expenses, error path
 
+import { Database } from 'bun:sqlite';
 import { beforeEach, describe, expect, mock, test } from 'bun:test';
+import type Big from 'big.js';
 import type { CurrencyCode } from '../../config/constants';
 import type { Expense, Group } from '../../database/types';
 import { createMockLogger } from '../../test-utils/mocks/logger';
@@ -32,10 +34,12 @@ mock.module('../../database', () => ({
   database: { expenses: mockExpenses, queryAll: queryAllMock },
 }));
 
-// ── Currency converter (identity-ish) ─────────────────────────────────────
+// The default synthetic quote is 1:1; boundary regressions provide an explicit decimal quote.
+const convertCurrencyBigMock = mock((amount: Big) => amount);
 
 mock.module('../../services/currency/converter', () => ({
   convertCurrency: mock((amount: number) => amount),
+  convertCurrencyBig: convertCurrencyBigMock,
   formatAmount: mock((amount: number, currency: string) => `${amount} ${currency}`),
 }));
 
@@ -119,6 +123,7 @@ function makeExpense(overrides: Partial<Expense> = {}): Expense {
 
 beforeEach(() => {
   sendMessageMock.mockReset().mockResolvedValue(null);
+  convertCurrencyBigMock.mockReset().mockImplementation((amount: Big) => amount);
   mockExpenses.findByGroupId.mockReset().mockReturnValue([]);
   mockExpenses.getTotalsByCurrency.mockReset().mockReturnValue({});
   mockExpenses.getTotalInEUR.mockReset().mockReturnValue(0);
@@ -131,6 +136,39 @@ beforeEach(() => {
 // ── Tests ─────────────────────────────────────────────────────────────────
 
 describe('/stats', () => {
+  test.each([
+    [0, '0.43'],
+    [0.01, '0.44'],
+  ])('rounds exact row decimals once with native USD amount %s', async (nativeAmount, expected) => {
+    const sqlite = new Database(':memory:');
+    try {
+      sqlite.exec(
+        'CREATE TABLE expenses (group_id INTEGER, currency TEXT, amount REAL, eur_amount REAL)',
+      );
+      const insert = sqlite.query('INSERT INTO expenses VALUES (?, ?, ?, ?)');
+      insert.run(1, 'EUR', 0.1, 0.1);
+      insert.run(1, 'EUR', 0.24, 0.24);
+      insert.run(1, 'USD', nativeAmount, 0.01);
+      insert.run(2, 'EUR', 999, 999);
+      convertCurrencyBigMock.mockImplementation((amount: Big) => amount.times('1.25'));
+      queryAllMock.mockImplementation((sql, ...params) => {
+        const groupId = params[0];
+        if (typeof groupId !== 'number') throw new Error('Expected a bound group id.');
+        return sqlite
+          .query<{ currency: string; amount: number; eur_amount: number }, [number]>(sql)
+          .all(groupId);
+      });
+
+      await handleStatsCommand(fakeCtx(), fakeGroup({ default_currency: 'USD' }));
+
+      expect(sendMessageMock).toHaveBeenCalledTimes(1);
+      expect(sendMessageMock.mock.calls[0]?.[0]).toContain(`<b>Всего:</b> ${expected} USD`);
+      expect(logMock.error).not.toHaveBeenCalled();
+    } finally {
+      sqlite.close();
+    }
+  });
+
   test('OMR grand total includes native baisa and foreign stored EUR beyond recent rows', async () => {
     mockExpenses.findByGroupId.mockReturnValue([
       makeExpense({ amount: 0.001, currency: 'OMR', eur_amount: 0 }),
@@ -186,12 +224,17 @@ describe('/stats', () => {
       makeExpense({
         currency: 'EUR' as CurrencyCode,
         amount: 50,
+        eur_amount: 50,
         date: '2026-03-29',
         category: 'Food',
       }),
     ]);
     mockExpenses.getTotalsByCurrency.mockReturnValue({ EUR: 50, USD: 20 });
     mockExpenses.getTotalInEUR.mockReturnValue(70);
+    queryAllMock.mockReturnValue([
+      { currency: 'EUR', amount: 50, eur_amount: 50 },
+      { currency: 'USD', amount: 20, eur_amount: 20 },
+    ]);
 
     await handleStatsCommand(fakeCtx(), fakeGroup({ default_currency: 'EUR' as CurrencyCode }));
 
@@ -199,7 +242,13 @@ describe('/stats', () => {
     expect(msg).toContain('50 EUR');
     expect(msg).toContain('20 USD');
     expect(msg).toContain('Всего:');
-    expect(msg).toContain('70 EUR');
+    expect(msg).toContain('<b>Всего:</b> 70 EUR');
+    expect(mockExpenses.findByGroupId).toHaveBeenCalledWith(1, 10);
+    expect(queryAllMock).toHaveBeenCalledWith(
+      'SELECT currency, amount, eur_amount FROM expenses WHERE group_id = ?',
+      1,
+    );
+    expect(mockExpenses.getTotalInEUR).not.toHaveBeenCalled();
   });
 
   test('uses Russian pluralization for recent-count header', async () => {

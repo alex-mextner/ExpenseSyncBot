@@ -1,4 +1,5 @@
 import { beforeEach, describe, expect, mock, test } from 'bun:test';
+import type { AgentRunOutcome } from '../../database/repositories/agent-trajectory.repository';
 import type { ChatMessage, Group, User } from '../../database/types';
 import { AgentError } from '../../errors';
 import type { AgentContext } from '../../services/ai/types';
@@ -62,7 +63,12 @@ mock.module('../../database', () => ({
       getRecentMessagesBefore: getRecentBeforeMock,
       pruneOldMessagesIfNeeded: pruneMock,
     },
-    adviceLogs: { create: mock(), getRecentTopics: mock(() => []) },
+    adviceLogs: {
+      create: mock(),
+      getRecentTopics: mock(() => []),
+      hasTopicThisMonth: mock(() => false),
+      hasTopicSince: mock(() => false),
+    },
   },
 }));
 
@@ -76,6 +82,11 @@ class FakeAgent {
   constructor(_apiKey: string, agentCtx: AgentContext) {
     capturedAgentContexts.push(agentCtx);
   }
+
+  getRunOutcome(): AgentRunOutcome {
+    return 'answered';
+  }
+
   run(question: string, history: ChatMessage[]): Promise<string> {
     return agentRunMock(question, history);
   }
@@ -85,7 +96,11 @@ mock.module('../../services/ai/agent', () => ({
   UNCLASSIFIED_FAILURE_MESSAGE: '❌ Ошибка при обработке вопроса. Попробуй еще раз.',
 }));
 mock.module('../../services/analytics/spending-analytics', () => ({
-  spendingAnalytics: { getFinancialSnapshot: mock(() => ({})) },
+  spendingAnalytics: {
+    getFinancialSnapshot: mock(() => ({
+      anomalies: [{ category: 'Food', current_month_total: 120, avg_3_month: 40 }],
+    })),
+  },
 }));
 const checkSmartTriggersMock = mock(
   () => null as import('../../services/analytics/types').TriggerResult | null,
@@ -97,7 +112,6 @@ mock.module('../../services/analytics/advice-triggers', () => ({
 }));
 mock.module('../../services/analytics/formatters', () => ({
   computeOverallSeverity: mock(() => 'good'),
-  formatSnapshotForPrompt: mock(() => ''),
 }));
 const aiStreamRoundMock = mock(async () => ({
   text: 'Useful smart advice for this test',
@@ -110,8 +124,10 @@ mock.module('../../services/ai/streaming', () => ({
   aiStreamRound: aiStreamRoundMock,
   stripThinkingTags: (text: string) => text,
 }));
+const { ADVICE_ACTIONS } = await import('../../services/ai/advice-validator');
 mock.module('../../services/ai/advice-validator', () => ({
-  validateAdvice: mock(async () => ({ approved: true })),
+  ADVICE_ACTIONS,
+  validateAdvice: mock(() => ({ approved: true })),
 }));
 class FakeStatusWriter {
   append(_delta: string): void {}
@@ -137,7 +153,9 @@ mock.module('../../services/bank/telegram-sender', () => ({
   sendChatAction: mock(async () => undefined),
   withChatContext: withChatContextMock,
 }));
-const sendTableMessageMock = mock(async (_table: TableMessageInput) => undefined);
+const sendTableMessageMock = mock(
+  async (_table: TableMessageInput, _isCurrent: () => boolean) => true,
+);
 mock.module('../../services/render/table-message', () => ({
   sendTableMessage: sendTableMessageMock,
 }));
@@ -259,7 +277,7 @@ describe('handleAskQuestion — recent history scoping', () => {
       type: 'anomaly',
       tier: 'quick',
       topic: 'test-advice',
-      data: {},
+      data: { category: 'Food' },
     });
 
     let releaseAdvice!: () => void;
@@ -444,9 +462,11 @@ describe('handleAskQuestion — render_table delivery', () => {
     await handleAskQuestion(fakeCtx(true, 42), 'таблица', fakeBot(), true);
 
     const table = { title: 'Расходы', markdown: '| a |\n|---|\n| 1 |' };
-    await capturedAgentContexts[0]?.sendTable?.(table);
+    const isCurrent = () => true;
+    const delivered = await capturedAgentContexts[0]?.sendTable?.(table, isCurrent);
 
+    expect(delivered).toBe(true);
     expect(withChatContextMock).toHaveBeenLastCalledWith(-100, 42, expect.any(Function));
-    expect(sendTableMessageMock).toHaveBeenCalledWith(table);
+    expect(sendTableMessageMock).toHaveBeenCalledWith(table, isCurrent);
   });
 });
