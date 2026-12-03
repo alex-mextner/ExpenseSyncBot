@@ -63,6 +63,47 @@ describe('ChatMessageRepository', () => {
       expect(msg.content).toBe('Here is your answer.');
     });
 
+    it('preserves exact user text separately from display metadata', () => {
+      const raw = '  кофе 350 RSD\nMax 2000: <чай & вода>  ';
+      const display = `Team: Max 2000: ${raw}`;
+      const msg = repo.create({
+        group_id: groupId,
+        user_id: userId,
+        role: 'user',
+        content: display,
+        user_content: raw,
+      });
+      expect(msg.content).toBe(display);
+      expect(msg.user_content).toBe(raw);
+      expect(repo.findById(msg.id)?.user_content).toBe(raw);
+      expect(repo.getRecentMessages(groupId)[0]?.user_content).toBe(raw);
+    });
+
+    it('keeps missing raw user text unknown instead of inferring a prefix', () => {
+      const msg = repo.create({
+        group_id: groupId,
+        user_id: userId,
+        role: 'user',
+        content: 'Team: Max 2000: кофе',
+      });
+      expect(msg.user_content).toBeNull();
+      expect(repo.findById(msg.id)?.content).toBe('Team: Max 2000: кофе');
+      expect(repo.findById(msg.id)?.user_content).toBeNull();
+    });
+
+    it('never grants assistant text user monetary authority', () => {
+      const msg = repo.create({
+        group_id: groupId,
+        user_id: userId,
+        role: 'assistant',
+        content: 'В какой валюте?',
+        user_content: '350 RSD',
+      });
+      expect(msg.content).toBe('В какой валюте?');
+      expect(msg.user_content).toBeNull();
+      expect(repo.findById(msg.id)?.user_content).toBeNull();
+    });
+
     it('stores created_at timestamp', () => {
       const msg = repo.create({
         group_id: groupId,
