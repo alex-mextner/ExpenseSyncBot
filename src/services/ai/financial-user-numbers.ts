@@ -127,11 +127,52 @@ function userNumbers(
   cleaned = cleaned.replace(/(?:\bID\s*:?\s*|#)\d+/giu, ' ');
   const numbers: UserNumber[] = [];
   let previousEnd = 0;
+  let previousMatchEnd = 0;
   for (const match of cleaned.matchAll(PHRASE)) {
-    const raw = match[1] ?? '';
-    const tokens = [...raw.matchAll(new RegExp(`${NUMBER}|[\\p{L}\\p{M}]+`, 'gu'))];
+    const prefixStart = previousMatchEnd;
+    previousMatchEnd = match.index + match[0].length;
+    let raw = match[1] ?? '';
+    let tokens = [...raw.matchAll(new RegExp(`${NUMBER}|[\\p{L}\\p{M}]+`, 'gu'))];
+    let numberStart = match.index;
+    let suffix = match[2] ?? '';
+    if (/(?:\bID\s*:?\s*|#)\s*$/iu.test(cleaned.slice(0, match.index))) continue;
+    const [left, right] = tokens;
+    if (
+      tokens.length === 2 &&
+      left &&
+      right &&
+      /^\s+$/u.test(raw.slice(left[0].length, right.index))
+    ) {
+      const before = cleaned.slice(prefixStart, match.index);
+      const following = cleaned.slice(previousMatchEnd);
+      // These prose contexts contain a literal, not a supported compound numeral.
+      // Keep only that literal; ambiguous mixtures such as "сто 20" still emit nothing.
+      // Item prose admits single digit count words; larger mixed quantities stay ambiguous.
+      if (
+        left[0] === 'СТО' &&
+        /^[+-]?\d/u.test(right[0]) &&
+        /(?:^|\s)(?:на|в)\s+$/iu.test(before)
+      ) {
+        raw = right[0];
+        tokens = [right];
+        numberStart += right.index;
+      } else if (
+        /^[+-]?\d/u.test(left[0]) &&
+        ((/^[1-9]$/u.test(ATOMS[right[0].toLowerCase()] ?? '') &&
+          (unitName(suffix) === 'count' ||
+            (!suffix &&
+              /^\s+(?:штук(?:а|и)?|items?|pieces?)(?![\p{L}\p{M}])/iu.test(following)))) ||
+          (!suffix &&
+            /^(?:плюс|минус|plus|minus)$/iu.test(right[0]) &&
+            /^\s+[\p{L}\p{M}]+(?![\p{L}\p{M}\p{N}_])/u.test(following)))
+      ) {
+        raw = left[0];
+        tokens = [left];
+        suffix = '';
+      }
+    }
     const first = tokens[0];
-    if (!first || /(?:\bID\s*:?\s*|#)\s*$/iu.test(cleaned.slice(0, match.index))) continue;
+    if (!first) continue;
     const literal = /^[+-]?\d/u.test(first[0]);
     const value = literal
       ? new Big(first[0].replace(/\s/gu, '').replace(',', '.').replace(/^\+/u, '')).toString()
@@ -159,9 +200,9 @@ function userNumbers(
       }
     }
     // Word identifiers cannot become numbers merely by adjoining a currency code.
-    const suffix = match[2] ?? '';
     if (!literal && suffix && !/\s/u.test(match[0].slice(raw.length, -suffix.length))) continue;
-    const prefix = cleaned.slice(0, match.index).match(PREFIX_UNIT)?.[1] ?? '';
+    // A consumed suffix belongs to its own lexical amount, even if that phrase was rejected.
+    const prefix = cleaned.slice(prefixStart, numberStart).match(PREFIX_UNIT)?.[1] ?? '';
     const prefixUnit = unitName(prefix);
     const suffixUnit = unitName(suffix);
     if (prefixUnit && suffixUnit && prefixUnit !== suffixUnit) continue;

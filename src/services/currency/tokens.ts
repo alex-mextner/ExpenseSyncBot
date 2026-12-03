@@ -35,8 +35,10 @@ export const CURRENCY_TOKEN_PATTERN = Object.keys(CURRENCY_ALIASES)
   })
   .join('|');
 
+const AMOUNT = '(?:\\d{1,3}(?:[ \\u00a0\\u202f]\\d{3})+|\\d+)(?:[.,]\\d+)?';
 /** The evaluator and provenance checks recognize the same complete prefix/suffix amounts. */
-export const CURRENCY_AMOUNT_PATTERN = `(?<![\\p{L}\\p{M}\\p{N}_])(?:(${CURRENCY_TOKEN_PATTERN})\\s*(\\d+(?:[.,]\\d+)?)|(\\d+(?:[.,]\\d+)?)\\s*(${CURRENCY_TOKEN_PATTERN}))(?![\\p{L}\\p{M}\\p{N}_])`;
+// Numeric neighbors rule out a shorter match inside a malformed grouped or decimal amount.
+export const CURRENCY_AMOUNT_PATTERN = `(?<![\\p{L}\\p{M}\\p{N}_])(?:(${CURRENCY_TOKEN_PATTERN})\\s*(${AMOUNT})(?!\\d|[.,]\\d|\\s+\\d)|(?<!\\d[.,])(?<!\\d\\s+)(${AMOUNT})\\s*(${CURRENCY_TOKEN_PATTERN}))(?![\\p{L}\\p{M}\\p{N}_])`;
 
 export function currencyAmountTokens(text: string): {
   amount: string;

@@ -8,7 +8,7 @@
 import { mock } from 'bun:test';
 import { createMockLogger } from '../../test-utils/mocks/logger';
 import type { Role } from './model-presets';
-import { type ChainName, type StreamRoundResult, stripThinkingTags } from './streaming';
+import type { ChainName, StreamRoundResult } from './streaming';
 import type { AgentContext } from './types';
 
 export const logMock = createMockLogger();
@@ -17,6 +17,8 @@ mock.module('../../utils/logger.ts', () => ({
   createLogger: () => logMock,
   logger: logMock,
 }));
+
+const { stripThinkingTags } = await import('./streaming');
 
 export const mockAiStreamRound =
   mock<
