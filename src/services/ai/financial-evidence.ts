@@ -3,8 +3,10 @@ import Big from 'big.js';
 import { SUPPORTED_CURRENCIES } from '../../config/constants';
 import { neutralizeHtml, sanitizeHtmlForTelegram, stripAllHtml } from '../../utils/html';
 import {
+  CURRENCY_TOKEN_PATTERN,
   currencyAmountTokens,
   normalizeCalculationExpression,
+  normalizeCurrencyAlias,
   normalizeCurrencyCode,
 } from '../currency/tokens';
 import { prepareTableInput } from '../render/table-input';
@@ -178,7 +180,14 @@ function roleAt(text: string, claim: NumberClaim): ClaimRole {
   const prefix = text.slice(0, claim.start).toLowerCase();
   if (/потрач|spent/iu.test(prefix) && /(?:из|out of)\s*$/iu.test(prefix)) return 'limit';
   const labels: [RegExp, ClaimRole][] = [
-    [/запис\S*|сохран\S*|expense added|recorded/giu, 'record'],
+    [
+      /запис\S*|сохран\S*|вн[её]с\S*|уч[её]л\S*|учл\S*|учт[её]н\S*|expense added|recorded|entered/giu,
+      'record',
+    ],
+    [
+      /(?<!\p{L})(?:зан[её]с(?:л[аои])?|занес[её]н(?:а|о|ы)?|зафиксирова(?:л(?:а|и)?|н(?:а|о|ы)?))(?!\p{L})/giu,
+      'record',
+    ],
     [/остал\S*|остат\S*|remaining|balance left/giu, 'remaining'],
     [/потрач\S*|spent/giu, 'spent'],
     [/лимит\S*|limit/giu, 'limit'],
@@ -481,9 +490,10 @@ export function isCurrencyClarification(response: string, userMessage: string): 
 export function monetaryRequestContext(
   current: string,
   history: readonly { role: string; content: string }[],
-): { text: string; currency: string | null } {
+): { text: string; currency: string | null; currencyRequired?: boolean } {
   const requests = [current];
   let currency: string | null = null;
+  let currencyRequired = false;
   let reply = plain(current);
   for (let index = history.length - 1; index >= 1; index -= 2) {
     const question = history[index];
@@ -499,12 +509,53 @@ export function monetaryRequestContext(
       // Only this separate reply to an adjacent currency question confirms a currency.
       if (kind === 'currency') currency = canonical;
     }
-    // A newly supplied amount needs no older amount as its authority.
-    if (kind === 'amount') break;
+    // Retain an unambiguous authored denomination, never the replaced amount or a sibling's.
+    if (kind === 'amount') {
+      if (!currency && !claims(canonical).some((claim) => claim.unit)) {
+        // An explicitly marked trailing comment is metadata, never another amount/unit.
+        const previousText = plain(previous.content).replace(
+          /(?:[;,\n]\s*|\s+(?:и|and)\s+)(?:комментарий|comment)(?![\p{L}\p{N}_])\s*:?\s*[^;\n]*$/iu,
+          '',
+        );
+        const currencies = new Set(
+          [
+            ...previousText.matchAll(
+              new RegExp(
+                `(?<![\\p{L}\\p{M}\\p{N}_])(?:${CURRENCY_TOKEN_PATTERN})(?![\\p{L}\\p{M}\\p{N}_])`,
+                'giu',
+              ),
+            ),
+          ].flatMap((match) => {
+            const code = normalizeCurrencyAlias(match[0]);
+            return code ? [code] : [];
+          }),
+        );
+        const currencyOnly = new RegExp(
+          `^(?:(?:в|in)\\s+)?(?:${CURRENCY_TOKEN_PATTERN})[.!]?$`,
+          'iu',
+        );
+        const requestClauses = previousText
+          .split(/[;\n]+/u)
+          .map((clause) => clause.trim())
+          .filter((clause) => clause && !currencyOnly.test(clause));
+        if (
+          currencies.size === 1 &&
+          providedNumbers(previousText).length <= 1 &&
+          requestClauses.length <= 1 &&
+          !/(?<!\p{L})(?:и|and)(?!\p{L})/iu.test(previousText)
+        ) {
+          currency = [...currencies][0] ?? null;
+        } else if (currencies.size > 0) {
+          // Declining an ambiguous inheritance cannot silently authorize the group default.
+          currencyRequired = true;
+        }
+      }
+      break;
+    }
     requests.unshift(previous.content);
     reply = plain(previous.content);
   }
-  return { text: requests.join('\n'), currency };
+  return { text: requests.join('\n'), currency, ...(currencyRequired ? { currencyRequired } : {}) };
 }
 
 /** Compatibility wrapper for callers that only need the resumed user-authored text. */
@@ -518,15 +569,16 @@ export function monetaryRequestText(
 const WRITE_REQUEST =
   /(?<!\p{L})(?:запиши|добавь|удали|измени|установи|сохрани|поставь|создай|отключи|обнули|внеси|save|record|delete|remove|set|add|create|disable)(?!\p{L})/iu;
 
+const FINANCIAL_SUBJECT =
+  /(?<![\p{L}\p{N}_])(?:бюджет\p{L}*|расход\p{L}*|потрат\p{L}*|трат\p{L}*|заплат\p{L}*|остат\p{L}*|сумм(?:а|ы|е|у|ой|ам|ами|ах)|денег|деньг\p{L}*|валют\p{L}*|доллар\p{L}*|евро|динар\p{L}*|рубл\p{L}*|EUR|RSD|USD|budget\p{L}*|expense\p{L}*|balance\p{L}*|spend\p{L}*|spent|paid)(?![\p{L}\p{N}_])/iu;
+
 /** Bare amounts and clarification replies retain financial context without becoming write receipts. */
 function financialRequest(userMessage: string): boolean {
   return (
     WRITE_REQUEST.test(userMessage) ||
     /(?<![\p{L}\p{N}_])\p{N}/u.test(userMessage) ||
     NUMBER_WORDS.test(userMessage) ||
-    /(?<![\p{L}\p{N}_])(?:бюджет\p{L}*|расход\p{L}*|потрат\p{L}*|трат\p{L}*|заплат\p{L}*|остат\p{L}*|сумм(?:а|ы|е|у|ой|ам|ами|ах)|денег|деньг\p{L}*|валют\p{L}*|доллар\p{L}*|евро|динар\p{L}*|рубл\p{L}*|EUR|RSD|USD|budget\p{L}*|expense\p{L}*|balance\p{L}*|spend\p{L}*|spent|paid)(?![\p{L}\p{N}_])/iu.test(
-      userMessage,
-    )
+    FINANCIAL_SUBJECT.test(userMessage)
   );
 }
 
@@ -609,26 +661,31 @@ function assertedWrites(text: string, userMessage: string): string[] {
     if (clause.includes('?')) continue;
     const positive = clause
       .replace(
-        /(?<!\p{L})(?:не\s+(?:запис|сохран|добав|удал|установ|обнов|измен)\p{L}*|not\s+(?:recorded|saved|added|deleted|removed|set|updated|changed))/giu,
+        /(?<!\p{L})(?:не\s+(?:запис|сохран|добав|вн[её]с|уч[её]л|учл|учт|созда|постав|отключ|удал|установ|обнов|измен)\p{L}*|not\s+(?:recorded|saved|added|entered|created|disabled|deleted|removed|set|updated|changed))/giu,
         '',
       )
-      // A source report label describes spending, not a newly completed operation.
-      .replace(/^\s*Recorded(?= spending in disabled budget categories:)/u, '')
+      .replace(
+        /(?<!\p{L})не\s+(?:зан[её]с(?:л[аои])?|занес[её]н(?:а|о|ы)?|зафиксирова(?:л(?:а|и)?|н(?:а|о|ы)?)|обнул(?:ил(?:а|и)?|[её]н(?:а|о|ы)?))(?!\p{L})/giu,
+        '',
+      )
+      // Remove only the producer's complete display labels from mutation detection.
+      // Monetary claims still need their matching source facts below.
+      .replace(/^\s*Recorded spending in disabled budget categories:/u, '')
       .replace(/^(\s*Total )recorded(?= spending for all listed categories:)/u, '$1')
       .replace(
-        /^(\s*[^:\n]+: )recorded(?= spending: [^\n]*\[DISABLED\] \| no active limit$)/u,
-        '$1',
+        /^(\s*[^:\n]+: )recorded( spending: [^\n]*)\[DISABLED\]( \| no active limit)$/u,
+        '$1$2$3',
       )
       .replace(/(\| forecast unavailable: future-dated )recorded(?= spending$)/u, '$1')
       .replace(/^(\s*No budgets )set(?=(?: for \d{4}-\d{2})?\.$)/u, '$1');
     const saved =
-      /(?<!\p{L})(?:запис(?:ал(?:а|и)?|ан(?:а|о|ы)?)|сохран(?:ил(?:а|и)?|[её]н(?:а|о|ы)?)|добав(?:ил(?:а|и)?|лен(?:а|о|ы)?)|recorded|saved|added)(?!\p{L})/iu.test(
+      /(?<!\p{L})(?:запис(?:ал(?:а|и)?|ан(?:а|о|ы)?)|сохран(?:ил(?:а|и)?|[её]н(?:а|о|ы)?)|добав(?:ил(?:а|и)?|лен(?:а|о|ы)?)|вн[её]с(?:л[аои])?|внес[её]н(?:а|о|ы)?|зан[её]с(?:л[аои])?|занес[её]н(?:а|о|ы)?|зафиксирова(?:л(?:а|и)?|н(?:а|о|ы)?)|уч[её]л|учл[аои]|учт[её]н(?:а|о|ы)?|созда(?:л(?:а|и)?|н(?:а|о|ы)?)|recorded|saved|added|entered|created)(?!\p{L})/iu.test(
         positive,
       );
     const removed =
       /(?<!\p{L})(?:удал(?:ил(?:а|и)?|[её]н(?:а|о|ы)?)|deleted|removed)(?!\p{L})/iu.test(positive);
     const changed =
-      /(?<!\p{L})(?:установ(?:ил(?:а|и)?|лен(?:а|о|ы)?)|обнов(?:ил(?:а|и)?|л[её]н(?:а|о|ы)?)|измен(?:ил(?:а|и)?|[её]н(?:а|о|ы)?)|set|updated|changed)(?!\p{L})/iu.test(
+      /(?<!\p{L})(?:установ(?:ил(?:а|и)?|лен(?:а|о|ы)?)|постав(?:ил(?:а|и)?|лен(?:а|о|ы)?)|отключ(?:ил(?:а|и)?|[её]н(?:а|о|ы)?)|обнул(?:ил(?:а|и)?|[её]н(?:а|о|ы)?)|обнов(?:ил(?:а|и)?|л[её]н(?:а|о|ы)?)|измен(?:ил(?:а|и)?|[её]н(?:а|о|ы)?)|set|updated|changed|disabled)(?!\p{L})/iu.test(
         positive,
       );
     if (!saved && !removed && !changed) continue;
@@ -683,8 +740,18 @@ function safeConversation(
     // receipts because a generic completion cannot establish every requested occurrence.
     return completedRequestedWrites(userMessage, evidence, financialRequest(userMessage));
   }
+  // Complete questions and general topic descriptions do not assert a financial result.
+  if (
+    /^(?:расход\s+(?:записан|сохран[её]н)|бюджет\s+(?:установлен|отключ[её]н)|операция\s+выполнена)\s*\?$/iu.test(
+      normalized,
+    ) ||
+    /^(?:я веду (?:(?:личный|семейный) )?бюджет|(?:понедельник|вторник|среда|четверг|пятница|суббота|воскресенье) [—–-] (?:удобный|подходящий) день для проверки бюджета|(?:сотовая|мобильная) связь [—–-] категория расходов)[!. ]*$/iu.test(
+      normalized,
+    )
+  )
+    return true;
   const denied = normalized.match(
-    /^(?:(расход|бюджет|операция)\s+)?не\s+(сохран[её]н[ао]?|сохранил[аи]?|записан[ао]?|записал[аи]?|удал[её]н[ао]?|удалил[аи]?|выполнен[ао]?|выполнил[аи]?)[!. ]*$/iu,
+    /^(?:(расход|бюджет|операция)\s+)?не\s+(сохран[её]н[ао]?|сохранил[аи]?|записан[ао]?|записал[аи]?|вн[её]с(?:л[аои])?|внес[её]н[ао]?|уч[её]л|учл[аои]|учт[её]н[ао]?|зан[её]с(?:л[аои])?|занес[её]н[ао]?|зафиксирова(?:л[аи]?|н[ао]?)|обнул(?:ил[аи]?|[её]н[ао]?)|установлен[ао]?|установил[аи]?|поставлен[ао]?|поставил[аи]?|отключ[её]н[ао]?|отключил[аи]?|удал[её]н[ао]?|удалил[аи]?|выполнен[ао]?|выполнил[аи]?)[!. ]*$/iu,
   );
   const completed = evidence.filter(
     (source) =>
@@ -711,7 +778,7 @@ function safeConversation(
       : !(completed.length > 0 && completedRequestedWrites(userMessage, evidence));
   }
   if (
-    /^(?:(?:остаток|результат|исход операции|сумма|remaining|result)\s+)?(?:неизвест(?:ен|на|но)?|не подтвержд[её]н[ао]?|недоступ(?:ен|на|но)|unknown|unavailable)[!. ]*$/iu.test(
+    /^(?:(?:остаток|результат|исход операции|сумма|remaining|result)\s+)?(?:пока\s+)?(?:неизвест(?:ен|на|но)?|не подтвержд[её]н[ао]?|недоступ(?:ен|на|но)|unknown|unavailable)[!. ]*$/iu.test(
       normalized,
     )
   ) {
@@ -722,7 +789,7 @@ function safeConversation(
     );
   }
   if (
-    /^(?:нет данных|недостаточно данных|не удалось подтвердить расч[её]ты|cannot verify|not enough data)[!. ]*$/iu.test(
+    /^(?:(?:нет данных|недостаточно данных)(?: для ответа о (?:расходах|бюджете))?|не удалось подтвердить расч[её]ты|cannot verify|not enough data)[!. ]*$/iu.test(
       normalized,
     )
   )
@@ -831,6 +898,7 @@ export function checkFinancialResponse(
   const conversational = safeConversation(text, userMessage, evidence);
   const financialContext =
     financialRequest(userMessage) ||
+    FINANCIAL_SUBJECT.test(text) ||
     sources.some((source) => !['get_categories', 'get_group_settings'].includes(source.name));
   const financial =
     (financialContext && !conversational) ||
@@ -1077,6 +1145,7 @@ export function checkFinancialTable(
       periods,
       facts,
       typed,
+      categoryFilter: categoriesFor(source),
       rows: [...rows].map(([sourceRow, rowFacts]) => ({
         sourceRow,
         fields: sourceRow.split('|').map((field) => field.trim()),
@@ -1103,9 +1172,27 @@ export function checkFinancialTable(
     )
       return false;
     // Every field of one displayed row must bind to one authoritative source row.
-    const supportedRow = sourceViews.some(({ periods, typed, rows }) => {
+    const supportedRow = sourceViews.some(({ periods, facts, typed, categoryFilter, rows }) => {
       if (!id && periods.length > 1) return false;
+      const anonymous = !id && !category && titleCategories.length === 0;
+      if (anonymous && categoryFilter.length > 0) return false;
+      const sourceCategories = new Set(facts.flatMap((fact) => fact.categories));
       return rows.some(({ sourceRow, fields, rowFacts }) => {
+        // An unlabeled row must retain the complete aggregate scope. A single category
+        // needs a visible category or record identity, even when it is the only source row.
+        if (
+          anonymous &&
+          rowFacts.some((fact) => {
+            const categories = new Set(fact.categories);
+            return (
+              categories.size === 1 ||
+              (categories.size > 0 &&
+                (categories.size !== sourceCategories.size ||
+                  [...sourceCategories].some((name) => !categories.has(name))))
+            );
+          })
+        )
+          return false;
         if (id) {
           if (!typed) {
             if (!sourceRow.startsWith(`[id:${id}]`) || (category && fields[1] !== category))
@@ -1422,10 +1509,11 @@ function requestsSourceAmounts(userMessage: string): boolean {
   )
     return false;
   return (
-    /(?<!\p{L})(?:скопируй|копируй|повтори|перенеси|продублируй|copy|repeat|duplicate|transfer)(?!\p{L})/iu.test(
+    /(?<!\p{L})(?:скопируй|копируй|повтори|перенеси|продублируй)(?!\p{L})/iu.test(text) ||
+    /^\s*(?:(?:please|can you|could you|would you)\s+)?(?:copy|repeat|duplicate|transfer)(?!\p{L})/iu.test(
       text,
     ) ||
-    /(?<!\p{L})(?:(?:из|по)\s+(?:сохран[её]нн\p{L}*\s+)?(?:запис\p{L}*|отч[её]т\p{L}*|банк\p{L}*|выписк\p{L}*|квитанци\p{L}*|чек\p{L}*)|как\s+в\s+прошлый\s+раз|(?:отсутствующ|неучт[её]нн)\p{L}*\s+расход\p{L}*|from\s+(?:(?:the|a)\s+)?(?:record|report|bank|statement|receipt|budget)|same\s+as\s+last\s+time|missing\s+expenses?)(?!\p{L})/iu.test(
+    /(?<!\p{L})(?:(?:из|по|на\s+основе)\s+(?:сохран[её]нн\p{L}*\s+)?(?:запис\p{L}*|отч[её]т\p{L}*|банк\p{L}*|выписк\p{L}*|квитанци\p{L}*|чек\p{L}*)|как\s+в\s+прошлый\s+раз|(?:отсутствующ|неучт[её]нн)\p{L}*\s+расход\p{L}*|from\s+(?:(?:the|a)\s+)?(?:record|report|bank|statement|receipt|budget)|same\s+as\s+last\s+time|missing\s+expenses?)(?!\p{L})/iu.test(
       text,
     ) ||
     /(?<!\p{L})(?:удвой|утрой|увеличь|уменьши|раздели|умножь|вычисли|посчитай|calculate|compute|double|multiply|divide)\s+[^\n.!?]{0,120}(?:бюджет\p{L}*|лимит\p{L}*|остаток|баланс|budget|limit|remaining|balance)(?!\p{L})/iu.test(
@@ -1442,8 +1530,11 @@ export function monetaryInputError(
   evidence: readonly FinancialToolEvidence[],
   defaultCurrency: string,
   selectedCurrency: string | null = null,
+  currencyRequired = false,
 ): string | null {
   if (name !== 'add_expense' && name !== 'set_budget') return null;
+  if (currencyRequired)
+    return 'Not run: currency is ambiguous. Ask the user for an explicit currency.';
   const items = Array.isArray(input['items']) ? input['items'] : [input];
   const given = providedNumbers(normalizeUserNumberText(plain(userMessage), 'copied'));
   const monetaryCurrency = selectedCurrency || defaultCurrency;
@@ -1613,12 +1704,12 @@ const FINANCIAL_RECEIPTS = new Set([
 ]);
 const AUXILIARY_READS = new Set(['get_categories', 'get_group_settings']);
 type FailurePhase = 'rejected' | 'failed' | 'unknown';
-/** Runtime-owned reference to one actual invocation; equal arguments do not imply identity. */
+/** Runtime-owned reference to one attempted operation; equal arguments do not imply identity. */
 export interface FinancialOperationIdentity {
   readonly name: string;
   readonly rawKey: string;
 }
-/** Only an established partial-batch slot may link its next attempt to a known failed attempt. */
+/** A selected known-not-run occurrence or partial-batch slot may link its next attempt. */
 export interface FinancialEvidenceOperation {
   readonly attempt: FinancialOperationIdentity;
   readonly retryOf?: FinancialOperationIdentity;
@@ -1627,7 +1718,6 @@ export interface FinancialEvidenceOperation {
 interface FailedAttempt {
   evidence: FinancialToolEvidence;
   phase: FailurePhase;
-  dedupKey: string | null;
   occurrence?: FinancialOperationIdentity;
 }
 function normalizedInput(input: string): string {
@@ -1711,6 +1801,7 @@ export class FinancialEvidence {
   private readonly acknowledgments = new Map<string, FinancialToolEvidence>();
   private readonly failures = new Map<number, FailedAttempt>();
   private failureSequence = 0;
+  private roundFailures: ReadonlySet<number> | null = null;
   private readonly stableCalculations = new Set<FinancialToolEvidence>();
 
   constructor(
@@ -1725,6 +1816,12 @@ export class FinancialEvidence {
     this.failures.clear();
     this.stableCalculations.clear();
     this.failureSequence = 0;
+    this.roundFailures = null;
+  }
+
+  /** Only earlier rounds supply retry slots; calls requested together keep separate outcomes. */
+  beginToolRound(): void {
+    this.roundFailures = new Set(this.failures.keys());
   }
 
   /** User/receipt arithmetic is immutable; stored-data reads and dependent arithmetic are not. */
@@ -1739,22 +1836,29 @@ export class FinancialEvidence {
     input: string,
     error: string,
     phase: FailurePhase,
-    dedupKey: string | null,
     occurrence?: FinancialOperationIdentity,
   ): void {
-    const existing =
-      dedupKey === null
-        ? undefined
-        : [...this.failures].find(([, entry]) => entry.dedupKey === dedupKey);
-    const key = existing?.[0] ?? ++this.failureSequence;
-    this.failures.set(key, {
+    this.failures.set(++this.failureSequence, {
       evidence: { name, input, output: error, success: false },
       phase,
-      dedupKey,
       ...(occurrence?.name === name && occurrence.rawKey === `${name}:${input}`
         ? { occurrence }
         : {}),
     });
+  }
+
+  private rejectedRetry(name: string, input: string): FinancialOperationIdentity | undefined {
+    for (const [key, failure] of this.failures) {
+      if (
+        this.roundFailures?.has(key) &&
+        failure.phase === 'rejected' &&
+        failure.occurrence !== undefined &&
+        failure.evidence.name === name &&
+        normalizeRetryCurrency(name, failure.evidence.input) === normalizeRetryCurrency(name, input)
+      )
+        return failure.occurrence;
+    }
+    return undefined;
   }
 
   private correctKnownRetry(
@@ -1795,6 +1899,7 @@ export class FinancialEvidence {
     input: string,
     error: string,
     phase: FailurePhase = 'rejected',
+    operation?: FinancialEvidenceOperation,
   ): void {
     if (
       name === 'render_table' ||
@@ -1805,25 +1910,20 @@ export class FinancialEvidence {
     const canonical = normalizedInput(input);
     const parsed = parseToolInput(input);
     const children = parsed ? operationItems(name, parsed) : null;
-    if (children) {
-      for (const [index, child] of children.entries()) {
-        this.storeFailure(
-          name,
-          canonicalJson(child),
-          error,
-          phase,
-          phase === 'unknown' ? null : `${phase}:${name}:${canonical}:${index}`,
-        );
-      }
-      return;
+    const priorFailures = new Set(this.failures.keys());
+    for (const [index, child] of (children || [parsed]).entries()) {
+      const childInput = child ? canonicalJson(child) : canonical;
+      const specified = children ? operation?.children?.[index] : operation;
+      const attempt = specified?.attempt ?? { name, rawKey: `${name}:${childInput}` };
+      const retryOf = specified?.retryOf ?? this.rejectedRetry(name, childInput);
+      this.correctKnownRetry(
+        name,
+        childInput,
+        { attempt, ...(retryOf ? { retryOf } : {}) },
+        priorFailures,
+      );
+      this.storeFailure(name, childInput, error, phase, attempt);
     }
-    this.storeFailure(
-      name,
-      canonical,
-      error,
-      phase,
-      phase === 'unknown' ? null : `${phase}:${name}:${canonical}`,
-    );
   }
 
   record(
@@ -1877,15 +1977,15 @@ export class FinancialEvidence {
       for (const [index, child] of (children || [parsed]).entries()) {
         const childInput = child ? canonicalJson(child) : canonical;
         const childOperation = children ? operation?.children?.[index] : operation;
-        this.correctKnownRetry(name, childInput, childOperation, priorFailures);
-        this.storeFailure(
+        const attempt = childOperation?.attempt ?? { name, rawKey: `${name}:${childInput}` };
+        const retryOf = childOperation?.retryOf ?? this.rejectedRetry(name, childInput);
+        this.correctKnownRetry(
           name,
           childInput,
-          result.error || 'Operation failed.',
-          phase,
-          null,
-          childOperation?.attempt,
+          { attempt, ...(retryOf ? { retryOf } : {}) },
+          priorFailures,
         );
+        this.storeFailure(name, childInput, result.error || 'Operation failed.', phase, attempt);
       }
       return;
     }
@@ -1894,6 +1994,7 @@ export class FinancialEvidence {
       if (
         operation?.retryOf ||
         !priorFailures.has(failedKey) ||
+        (this.roundFailures !== null && !this.roundFailures.has(failedKey)) ||
         attempt.phase === 'unknown' ||
         attempt.evidence.name !== name
       )
