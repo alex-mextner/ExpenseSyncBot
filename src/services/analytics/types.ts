@@ -1,6 +1,7 @@
 /**
  * Financial analytics types for smart advice system
  */
+import type { CurrencyCode } from '../../config/constants';
 
 // === Budget Burn Rate ===
 
@@ -14,6 +15,8 @@ export interface BudgetBurnRate {
   daily_burn_rate: number;
   projected_total: number;
   projected_overshoot: number;
+  /** The existing activity gate permits forecast and runway claims only when true. */
+  forecast_available: boolean;
   runway_days: number;
   status: 'on_track' | 'warning' | 'critical' | 'exceeded';
 }
@@ -69,6 +72,9 @@ export interface SpendingVelocity {
 // === Budget Utilization ===
 
 export interface BudgetUtilization {
+  /** All amounts use this currency and include only the listed budget categories. */
+  currency: CurrencyCode;
+  categories: string[];
   total_budget: number;
   total_spent: number;
   remaining: number;
