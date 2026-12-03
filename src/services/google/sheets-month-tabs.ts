@@ -1,7 +1,7 @@
 /** Monthly budget tabs (Jan..Dec) inside the expense spreadsheet */
 
 import { google } from 'googleapis';
-import type { CurrencyCode } from '../../config/constants';
+import { type CurrencyCode, isSupportedCurrency } from '../../config/constants';
 import { createLogger } from '../../utils/logger.ts';
 import { MONTH_ABBREVS, type MonthAbbr } from './month-abbr';
 import { authClient, type GoogleConn, withSheetsRetry } from './sheets-core';
@@ -18,6 +18,12 @@ export interface BudgetRow {
 
 const MONTH_TAB_HEADERS = ['Category', 'Limit', 'Currency'];
 
+interface SheetReadOptions {
+  signal?: AbortSignal;
+  /** Destructive sync must never interpret an unavailable source as empty. */
+  strict?: boolean;
+}
+
 /**
  * Check if a monthly budget tab (e.g. "Mar") exists in the spreadsheet
  */
@@ -25,17 +31,25 @@ export async function monthTabExists(
   conn: GoogleConn,
   spreadsheetId: string,
   month: MonthAbbr,
+  options?: SheetReadOptions,
 ): Promise<boolean> {
   try {
+    options?.signal?.throwIfAborted();
     const auth = authClient(conn);
     const sheets = google.sheets({ version: 'v4', auth });
     const spreadsheet = await withSheetsRetry(
-      () => sheets.spreadsheets.get({ spreadsheetId }),
+      () =>
+        options?.signal
+          ? sheets.spreadsheets.get({ spreadsheetId }, { signal: options.signal })
+          : sheets.spreadsheets.get({ spreadsheetId }),
       `monthTabExists ${month}`,
+      options?.signal ? { signal: options.signal } : undefined,
     );
+    options?.signal?.throwIfAborted();
     return !!spreadsheet.data.sheets?.find((s) => s.properties?.title === month);
   } catch (err) {
     logger.error({ err }, `[SHEETS] monthTabExists failed for ${month}`);
+    if (options?.strict || options?.signal?.aborted) throw err;
     return false;
   }
 }
@@ -144,6 +158,43 @@ export async function createEmptyMonthTab(
   logger.info(`[SHEETS] Created empty month tab: ${month}`);
 }
 
+/** A destructive sync needs a complete snapshot, never the parseable subset of one. */
+function parseStrictBudgetRows(rows: unknown[][], month: MonthAbbr): BudgetRow[] {
+  const parsed: BudgetRow[] = [];
+  for (const [index, row] of rows.entries()) {
+    const [categoryCell, limitCell, currencyCell] = row;
+    if (categoryCell == null || (typeof categoryCell === 'string' && !categoryCell.trim()))
+      continue;
+    const location = `${month}!A${index + 2}:C${index + 2}`;
+    if (typeof categoryCell !== 'string') {
+      throw new Error(`Invalid budget row ${location}: category must be text`);
+    }
+
+    const limitText = typeof limitCell === 'string' ? limitCell.trim() : '';
+    const limit =
+      typeof limitCell === 'number'
+        ? limitCell
+        : /^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$/.test(limitText)
+          ? Number(limitText)
+          : Number.NaN;
+    if (!Number.isFinite(limit)) {
+      throw new Error(`Invalid budget row ${location}: limit must be a finite number`);
+    }
+
+    const currency =
+      currencyCell == null
+        ? 'EUR'
+        : typeof currencyCell === 'string'
+          ? currencyCell.trim() || 'EUR'
+          : null;
+    if (currency === null || !isSupportedCurrency(currency)) {
+      throw new Error(`Invalid budget row ${location}: currency must be a supported code`);
+    }
+    parsed.push({ category: categoryCell.trim(), limit, currency });
+  }
+  return parsed;
+}
+
 /**
  * Read all budget rows from a monthly tab
  */
@@ -151,21 +202,26 @@ export async function readMonthBudget(
   conn: GoogleConn,
   spreadsheetId: string,
   month: MonthAbbr,
+  options?: SheetReadOptions,
 ): Promise<BudgetRow[]> {
+  options?.signal?.throwIfAborted();
   const auth = authClient(conn);
   const sheets = google.sheets({ version: 'v4', auth });
 
   try {
+    const request = { spreadsheetId, range: `${month}!A2:C` };
     const response = await withSheetsRetry(
       () =>
-        sheets.spreadsheets.values.get({
-          spreadsheetId,
-          range: `${month}!A2:C`,
-        }),
+        options?.signal
+          ? sheets.spreadsheets.values.get(request, { signal: options.signal })
+          : sheets.spreadsheets.values.get(request),
       `readMonthBudget ${month}`,
+      options?.signal ? { signal: options.signal } : undefined,
     );
+    options?.signal?.throwIfAborted();
 
     const rows = response.data.values ?? [];
+    if (options?.strict) return parseStrictBudgetRows(rows, month);
     return rows
       .filter((r) => r.length >= 2)
       .map(([category, limitStr, currencyStr]) => ({
@@ -176,6 +232,7 @@ export async function readMonthBudget(
       .filter((r) => r.category && !Number.isNaN(r.limit));
   } catch (err) {
     logger.error({ err }, `[SHEETS] readMonthBudget failed for ${month}`);
+    if (options?.strict || options?.signal?.aborted) throw err;
     return [];
   }
 }
