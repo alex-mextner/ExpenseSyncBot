@@ -11,15 +11,16 @@ export function isBatchInput(value: unknown): value is unknown[] {
 interface BatchItemResult {
   success: boolean;
   message: string;
+  input: unknown;
+  result: ToolResult;
 }
 
 /**
  * Execute a function for each item in a batch, collect per-item results.
  * Returns a combined ToolResult with a formatted summary.
  *
- * Note: only `output` and `error` from individual results are aggregated.
- * `data` and `summary` fields are intentionally dropped — write tools
- * don't return structured data, and batch output is already a summary.
+ * The display aggregates output/error text; actual per-item results are also retained
+ * so successful receipts and failed operations survive a shortened final display.
  *
  * Items execute sequentially (not Promise.all) to avoid rate limits
  * on Google Sheets and maintain DB consistency.
@@ -33,6 +34,7 @@ export async function executeBatchItems<T>(
     return {
       success: false,
       error: `Batch too large: ${items.length} items, max ${MAX_BATCH_SIZE}. Split into smaller batches.`,
+      operationNotRun: true,
     };
   }
 
@@ -42,15 +44,20 @@ export async function executeBatchItems<T>(
     try {
       const result = await executor(item);
       results.push({
+        input: item,
+        result,
         success: result.success,
         message: result.success
           ? `✓ ${toolName}: ${result.output ?? 'OK'}`
           : `✗ ${toolName}: ${result.error ?? 'Unknown error'}`,
       });
     } catch (err) {
+      const error = err instanceof Error ? err.message : 'Unknown error';
       results.push({
+        input: item,
+        result: { success: false, error },
         success: false,
-        message: `✗ ${toolName}: ${err instanceof Error ? err.message : 'Unknown error'}`,
+        message: `✗ ${toolName}: ${error}`,
       });
     }
   }
@@ -65,5 +72,6 @@ export async function executeBatchItems<T>(
   return {
     success: succeeded > 0,
     output: lines.join('\n'),
+    items: results.map(({ input, result }) => ({ input, result })),
   };
 }

@@ -1,3 +1,4 @@
+/** Advice trigger qualification, factual alerts and delivery cooldowns. */
 import { afterEach, beforeEach, describe, expect, mock, setSystemTime, test } from 'bun:test';
 import type { BankConnection, BankTransaction, Group } from '../../database/types';
 import { buildNeutralSnapshot } from '../../test-utils/fixtures';
@@ -16,7 +17,7 @@ import type {
 const mockAdviceLogs = {
   countToday: mock(() => 0),
   hasTopicThisMonth: mock(() => false),
-  getRecent: mock(() => [] as AdviceLog[]),
+  getLastByTopic: mock(() => null as AdviceLog | null),
 };
 
 const mockExpenses = {
@@ -103,6 +104,7 @@ function buildBurnRate(overrides: Partial<BudgetBurnRate> = {}): BudgetBurnRate 
     daily_burn_rate: 10,
     projected_total: 300,
     projected_overshoot: 0,
+    forecast_available: true,
     runway_days: 40,
     status: 'on_track',
     ...overrides,
@@ -128,7 +130,7 @@ beforeEach(() => {
 
   mockAdviceLogs.countToday.mockImplementation(() => 0);
   mockAdviceLogs.hasTopicThisMonth.mockImplementation(() => false);
-  mockAdviceLogs.getRecent.mockImplementation(() => []);
+  mockAdviceLogs.getLastByTopic.mockImplementation(() => null);
   mockExpenses.getCountForRange.mockImplementation(() => 0);
   mockBankConnections.findActiveByGroupId.mockImplementation(() => []);
   mockBankTransactions.findPendingByConnectionId.mockImplementation(() => []);
@@ -171,23 +173,41 @@ describe('checkSmartTriggers', () => {
     expect(result).toBeNull();
   });
 
-  test('suppressed logs consume daily quota — 4th trigger is silently dropped', () => {
-    // Known behavior: advice_log rows with advice_text='[auto-advice suppressed]'
-    // count toward MAX_AUTO_ADVICE_PER_DAY (3) just like real sends.
-    // After 3 suppressed logs, countToday=3 and no further triggers are returned.
+  test('unavailable category forecast cannot leak a projected trigger payload', () => {
+    setSystemTime(new Date('2026-03-24T10:00:00Z'));
     const snapshot = buildTriggerSnapshot({
-      burnRates: [buildBurnRate({ status: 'exceeded', spent: 600 })],
+      burnRates: [
+        buildBurnRate({
+          status: 'critical',
+          spent: 100,
+          budget_limit: 500,
+          projected_total: 700,
+          forecast_available: false,
+        }),
+      ],
     });
+    expect(checkSmartTriggers(8101, snapshot)).toBeNull();
+  });
 
-    // Simulate: 2 suppressed logs already written today
-    mockAdviceLogs.countToday.mockImplementation(() => 2);
-    const thirdResult = checkSmartTriggers(9995, snapshot);
-    expect(thirdResult).not.toBeNull(); // 2 < 3, still fires
-
-    // After the 3rd log is written, quota is exhausted
-    mockAdviceLogs.countToday.mockImplementation(() => 3);
-    const fourthResult = checkSmartTriggers(9995, snapshot);
-    expect(fourthResult).toBeNull(); // 3 >= 3, dropped
+  test('measured near-limit warning survives without projected or runway claims', () => {
+    setSystemTime(new Date('2026-03-24T10:00:00Z'));
+    const snapshot = buildTriggerSnapshot({
+      projection: null,
+      burnRates: [
+        buildBurnRate({
+          status: 'warning',
+          spent: 95,
+          budget_limit: 100,
+          projected_total: 95,
+          forecast_available: false,
+        }),
+      ],
+    });
+    const result = checkSmartTriggers(8102, snapshot);
+    expect(result?.type).toBe('budget_threshold');
+    expect(result?.data).toEqual({ category: 'Food', spent: 95, limit: 100, currency: 'EUR' });
+    expect(result?.data).not.toHaveProperty('projected');
+    expect(result?.data).not.toHaveProperty('runway');
   });
 
   test('budget warning triggers alert with projected data', () => {
@@ -455,11 +475,11 @@ describe('checkSmartTriggers', () => {
     });
 
     // All topics already sent this month — nothing should fire.
-    // Velocity spike also checks getRecent, not hasTopicThisMonth,
-    // so mock getRecent to return a recent velocity_spike entry.
-    mockAdviceLogs.getRecent.mockImplementation(() => [
-      { topic: 'velocity_spike', created_at: new Date().toISOString() } as AdviceLog,
-    ]);
+    // Velocity spike checks getLastByTopic, not hasTopicThisMonth,
+    // so mock getLastByTopic to return a recent velocity_spike entry.
+    mockAdviceLogs.getLastByTopic.mockImplementation(
+      () => ({ topic: 'velocity_spike', created_at: new Date().toISOString() }) as AdviceLog,
+    );
 
     const result = checkSmartTriggers(9989, snapshot);
     // Should be null because budget+anomaly topics are "already sent this month"
@@ -697,12 +717,13 @@ describe('edge cases', () => {
   test('velocity_spike cooldown: second call within 7 days is blocked', () => {
     const groupId = 8013;
     const sevenDaysAgo = new Date('2026-03-23T10:00:00Z').getTime() - 6 * 24 * 60 * 60 * 1000;
-    mockAdviceLogs.getRecent.mockImplementation(() => [
-      {
-        topic: 'velocity_spike',
-        created_at: new Date(sevenDaysAgo).toISOString(),
-      } as AdviceLog,
-    ]);
+    mockAdviceLogs.getLastByTopic.mockImplementation(
+      () =>
+        ({
+          topic: 'velocity_spike',
+          created_at: new Date(sevenDaysAgo).toISOString(),
+        }) as AdviceLog,
+    );
 
     // Use Tuesday to avoid weekly_check interference
     setSystemTime(new Date('2026-03-24T10:00:00Z'));
@@ -722,12 +743,13 @@ describe('edge cases', () => {
   test('velocity_spike fires after 7-day cooldown expires', () => {
     const groupId = 8014;
     const moreThan7DaysAgo = new Date('2026-03-23T10:00:00Z').getTime() - 8 * 24 * 60 * 60 * 1000;
-    mockAdviceLogs.getRecent.mockImplementation(() => [
-      {
-        topic: 'velocity_spike',
-        created_at: new Date(moreThan7DaysAgo).toISOString(),
-      } as AdviceLog,
-    ]);
+    mockAdviceLogs.getLastByTopic.mockImplementation(
+      () =>
+        ({
+          topic: 'velocity_spike',
+          created_at: new Date(moreThan7DaysAgo).toISOString(),
+        }) as AdviceLog,
+    );
 
     const snapshot = buildTriggerSnapshot({
       velocity: {
@@ -744,9 +766,9 @@ describe('edge cases', () => {
   });
 
   test('velocity_spike with an unparseable last-alert created_at is treated as in cooldown', () => {
-    mockAdviceLogs.getRecent.mockImplementation(() => [
-      { topic: 'velocity_spike', created_at: 'not-a-date' } as AdviceLog,
-    ]);
+    mockAdviceLogs.getLastByTopic.mockImplementation(
+      () => ({ topic: 'velocity_spike', created_at: 'not-a-date' }) as AdviceLog,
+    );
     setSystemTime(new Date('2026-03-24T10:00:00Z'));
     const snapshot = buildTriggerSnapshot({
       velocity: {
@@ -1043,7 +1065,7 @@ describe('ta_anomaly trigger', () => {
     setSystemTime(new Date('2026-03-15T10:00:00Z'));
     mockAdviceLogs.countToday.mockReturnValue(0);
     mockAdviceLogs.hasTopicThisMonth.mockReturnValue(false);
-    mockAdviceLogs.getRecent.mockReturnValue([]);
+    mockAdviceLogs.getLastByTopic.mockReturnValue(null);
   });
 
   test('fires when anomalyCount >= 2', () => {
@@ -1093,7 +1115,7 @@ describe('ta_trend_change trigger', () => {
     setSystemTime(new Date('2026-03-15T10:00:00Z'));
     mockAdviceLogs.countToday.mockReturnValue(0);
     mockAdviceLogs.hasTopicThisMonth.mockReturnValue(false);
-    mockAdviceLogs.getRecent.mockReturnValue([]);
+    mockAdviceLogs.getLastByTopic.mockReturnValue(null);
   });
 
   test('fires on bullish MACD + rising + high confidence', () => {
@@ -1147,5 +1169,56 @@ describe('ta_trend_change trigger', () => {
 
     const result = checkSmartTriggers(1, snapshot);
     expect(result === null || result.type !== 'ta_trend_change').toBe(true);
+  });
+});
+
+describe('context suppression during candidate selection', () => {
+  test('skips a suppressed budget category and evaluates the next category', () => {
+    const snapshot = buildTriggerSnapshot({
+      burnRates: [
+        buildBurnRate({ category: 'First', status: 'warning', spent: 450 }),
+        buildBurnRate({ category: 'Second', status: 'warning', spent: 450 }),
+      ],
+    });
+    const selected = checkSmartTriggers(
+      8201,
+      snapshot,
+      (trigger) => trigger.data['category'] === 'First',
+    );
+    expect(selected?.type).toBe('budget_threshold');
+    expect(selected?.data['category']).toBe('Second');
+  });
+
+  test('skips a suppressed anomaly category and evaluates the next anomaly', () => {
+    const snapshot = buildTriggerSnapshot({
+      anomalies: [buildAnomaly({ category: 'First' }), buildAnomaly({ category: 'Second' })],
+    });
+    const selected = checkSmartTriggers(
+      8202,
+      snapshot,
+      (trigger) => trigger.data['category'] === 'First',
+    );
+    expect(selected?.type).toBe('anomaly');
+    expect(selected?.data['category']).toBe('Second');
+  });
+
+  test('continues through lower priorities including velocity and weekly candidates', () => {
+    const checked: string[] = [];
+    const snapshot = buildTriggerSnapshot({
+      burnRates: [buildBurnRate({ status: 'warning', spent: 450 })],
+      anomalies: [buildAnomaly()],
+      velocity: {
+        period_1_daily_avg: 10,
+        period_2_daily_avg: 20,
+        acceleration: 100,
+        trend: 'accelerating',
+      },
+    });
+    const selected = checkSmartTriggers(8203, snapshot, (trigger) => {
+      checked.push(trigger.type);
+      return true;
+    });
+    expect(selected).toBeNull();
+    expect(checked).toEqual(['budget_threshold', 'anomaly', 'velocity_spike', 'weekly_check']);
   });
 });

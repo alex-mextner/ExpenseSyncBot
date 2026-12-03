@@ -1,7 +1,8 @@
 // syncExpenses and /sync against a real in-memory SQLite DB: rows that violate a foreign key
 // are skipped, logged and reported instead of aborting the whole sheet → DB sync.
 
-import { afterAll, beforeEach, describe, expect, mock, test } from 'bun:test';
+import { afterAll, beforeEach, describe, expect, mock, spyOn, test } from 'bun:test';
+import { FinancialEvidence } from '../../services/ai/financial-evidence';
 import type { AgentContext } from '../../services/ai/types';
 import type { SheetRow } from '../../services/google/sheets';
 import { clearTestDb, createTestDb } from '../../test-utils/db';
@@ -16,8 +17,16 @@ mock.module('../../utils/logger.ts', () => ({
 }));
 
 let sheetRows: SheetRow[] = [];
+let sheetReadGate: Promise<void> | undefined;
+let sheetReadError: Error | undefined;
+let sheetReadCalls = 0;
 mock.module('../../services/google/sheets', () => ({
-  readExpensesFromSheet: async () => ({ expenses: sheetRows, errors: [], eurMismatches: [] }),
+  readExpensesFromSheet: async () => {
+    sheetReadCalls += 1;
+    await sheetReadGate;
+    if (sheetReadError) throw sheetReadError;
+    return { expenses: sheetRows, errors: [], eurMismatches: [] };
+  },
   googleConn: () => ({ refreshToken: 'tok', oauthClient: 'current' }),
 }));
 
@@ -72,6 +81,9 @@ function sheetRow(comment: string, date = '2026-05-10'): SheetRow {
 beforeEach(() => {
   clearTestDb(db);
   sheetRows = [];
+  sheetReadGate = undefined;
+  sheetReadError = undefined;
+  sheetReadCalls = 0;
   logMock.warn.mockClear();
   logMock.error.mockClear();
 });
@@ -230,4 +242,152 @@ describe('importExpensesFromSheet ownership fallback', () => {
     expect(logMock.warn).toHaveBeenCalled();
     expect(logMock.error).not.toHaveBeenCalled();
   });
+});
+
+test('a concurrent freshness check waits for the in-flight expense sync before claiming no changes', async () => {
+  const groupId = connectedGroup();
+  service.users.create({ telegram_id: Date.now(), group_id: groupId });
+  sheetRows = [sheetRow('in-flight fresh row')];
+  let release = () => {};
+  sheetReadGate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const context = { groupId } as AgentContext;
+  const input = { period: '2026-05', currency: 'EUR' };
+  const first = executeTool('get_expenses', input, context);
+  let secondSettled = false;
+  const second = executeTool('get_expenses', input, context).then((value) => {
+    secondSettled = true;
+    return value;
+  });
+  try {
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(secondSettled).toBe(false);
+  } finally {
+    release();
+  }
+  const results = await Promise.all([first, second]);
+  expect(results.map((result) => result.dataChanged)).toEqual([true, true]);
+  for (const result of results) {
+    expect(result.success).toBe(true);
+    expect(result.output).toContain('in-flight fresh row');
+    expect(result.output).toContain('10.00 EUR');
+  }
+  const repeated = await executeTool('get_expenses', input, context);
+  expect(repeated.dataChanged).toBe(false);
+  expect(repeated.output).toBe(results[0]?.output);
+  expect(service.expenses.findByGroupId(groupId)).toHaveLength(1);
+});
+
+test('failed expense sync is unknown once; a no-attempt cooldown read preserves calculator evidence', async () => {
+  const groupId = connectedGroup();
+  sheetReadError = new Error('expired Sheets token');
+  const context = { groupId } as AgentContext;
+  const input = { period: '2026-05', currency: 'EUR' };
+  const first = await executeTool('get_expenses', input, context);
+  expect(first.success).toBe(true);
+  expect(first.dataChanged).toBeUndefined();
+  expect(sheetReadCalls).toBe(1);
+  const evidence = new FinancialEvidence();
+  evidence.record('get_expenses', JSON.stringify(input), first);
+  const calculationInput = { expression: '10 EUR / 2' };
+  const calculation = await executeTool('calculate', calculationInput, context);
+  expect(calculation.success).toBe(true);
+  evidence.record('calculate', JSON.stringify(calculationInput), calculation);
+
+  const repeated = await executeTool('get_expenses', input, context);
+  expect(repeated.success).toBe(true);
+  expect(repeated.dataChanged).toBe(false);
+  expect(sheetReadCalls).toBe(1);
+  evidence.record('get_expenses', JSON.stringify(input), repeated);
+  expect(evidence.current().some((entry) => entry.name === 'calculate')).toBe(true);
+});
+
+test('unconfigured expense sync is a proven no-change read', async () => {
+  const group = service.groups.create({ telegram_group_id: nextTelegramGroupId-- });
+  expect(await ensureFreshExpenses(group.id)).toBe(false);
+  expect(sheetReadCalls).toBe(0);
+});
+
+test('a timed-out expense sync retains ownership and cannot erase a later saved expense', async () => {
+  const groupId = connectedGroup();
+  const userId = service.users.create({ telegram_id: Date.now(), group_id: groupId }).id;
+  let release = () => {};
+  sheetReadGate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const originalTimeout = globalThis.setTimeout;
+  let expire: (() => void) | undefined;
+  const timers: ReturnType<typeof setTimeout>[] = [];
+  const timerSpy = spyOn(globalThis, 'setTimeout').mockImplementation(((
+    ...[handler, delay, ...args]: Parameters<typeof setTimeout>
+  ) => {
+    if (delay === 30_000 && typeof handler === 'function') {
+      expire = () => handler(...args);
+      const timer = originalTimeout(() => {}, 60_000);
+      timers.push(timer);
+      return timer;
+    }
+    return originalTimeout(handler, delay, ...args);
+  }) as typeof setTimeout);
+  const first = ensureFreshExpenses(groupId);
+  try {
+    expect(expire).toBeDefined();
+    expire?.();
+    expect(await first).toBeUndefined();
+    // The SDK mock intentionally ignores cancellation and remains pending.
+    const saved = service.expenses.create({
+      group_id: groupId,
+      user_id: userId,
+      date: '2026-05-12',
+      category: 'Еда',
+      comment: 'saved after the deadline',
+      amount: 7,
+      currency: 'EUR',
+      eur_amount: 7,
+    });
+    expect(await ensureFreshExpenses(groupId)).toBeUndefined();
+    expect(sheetReadCalls).toBe(1);
+    release();
+    await Bun.sleep(0);
+    expect(service.expenses.findById(saved.id)?.comment).toBe('saved after the deadline');
+    expect(await ensureFreshExpenses(groupId)).toBe(false);
+    expect(sheetReadCalls).toBe(1);
+  } finally {
+    release();
+    await first;
+    timerSpy.mockRestore();
+    for (const timer of timers) clearTimeout(timer);
+  }
+});
+
+test('a committed expense sync is known even while its notification is pending', async () => {
+  const groupId = connectedGroup();
+  service.users.create({ telegram_id: Date.now(), group_id: groupId });
+  sheetRows = [sheetRow('fresh source row')];
+  let release = () => {};
+  const notice = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  sendMessageMock.mockImplementationOnce(async () => {
+    await notice;
+    return { message_id: 1 };
+  });
+  let settled = false;
+  const first = ensureFreshExpenses(groupId, -100).then((result) => {
+    settled = true;
+    return result;
+  });
+  try {
+    await Bun.sleep(0);
+    expect(service.expenses.findByGroupId(groupId)).toHaveLength(1);
+    expect(settled).toBe(true);
+    expect(await first).toBe(true);
+    expect(await ensureFreshExpenses(groupId)).toBe(false);
+    expect(sheetReadCalls).toBe(1);
+  } finally {
+    release();
+    await first;
+  }
 });
