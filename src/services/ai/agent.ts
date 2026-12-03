@@ -1,7 +1,7 @@
 /**
  * ExpenseBotAgent — OpenAI SDK agent with tool calling for expense management
  *
- * Streams text to Telegram, executes tools, and manages the conversation loop.
+ * Streams tool progress, executes tools, and publishes validated final text to Telegram.
  * Only final text responses are saved to chat history (not intermediate tool_use rounds).
  * A run always ends in a real answer, a short failure message, or (for unaddressed chatter
  * without tool calls only) intentional silence — never in an empty or tools-only message.
@@ -9,6 +9,7 @@
  * provider of the chain, then it must answer; every run's features go to agent_trajectories.
  */
 
+import { format } from 'date-fns';
 import type { Bot } from 'gramio';
 import type OpenAI from 'openai';
 import { SUPPORTED_CURRENCIES } from '../../config/constants';
@@ -25,8 +26,18 @@ import {
   sanitizeAssistantToolCalls,
   toolResultContent,
 } from './agent-helpers';
+import { executeBatchItems } from './batch';
 import { AiDebugLogger, type AiDebugRunContext } from './debug-logger';
 import { reportAiFailureToAdmin } from './error-reporter';
+import {
+  checkFinancialResponse,
+  checkFinancialTable,
+  FinancialEvidence,
+  invalidatesFinancialReads,
+  monetaryInputError,
+  monetaryRequestText,
+} from './financial-evidence';
+import { guardFinancialAnswer } from './financial-response-guard';
 import type { Role } from './model-presets';
 import { findReasoningLeak } from './reasoning-leak';
 import { validateResponse } from './response-validator';
@@ -55,7 +66,7 @@ import { isSkipSignal, NO_ANSWER_MESSAGE, TelegramStreamWriter } from './telegra
 import { executeTool } from './tool-executor';
 import { buildToolIndex, createToolExposure, type ToolExposure } from './tool-exposure';
 import { type ToolSchemaMode, toolSchemaModeFor } from './tool-schema-mode';
-import { READ_ONLY_TOOL_NAMES, SYNCING_READ_TOOL_NAMES } from './tools';
+import { READ_ONLY_TOOL_NAMES } from './tools';
 import type { AgentContext, ToolCallResult, ToolResult } from './types';
 
 const logger = createLogger('agent');
@@ -77,7 +88,7 @@ const PARTIAL_DATA_RULE =
  * with no escalation left): the next round forbids tool calls, so the model has to answer from
  * what it already gathered instead of ending with no text.
  */
-const FINAL_ANSWER_PROMPT = `[SYSTEM] The tool-call limit for this question is reached. Do NOT call any more tools. Answer the user now, using only the tool results above. Never write an amount or a currency that is not in the tool results — do not convert currencies yourself. Adding up amounts that ARE in the tool results is allowed here (no calculate call is possible now): show the amounts you add. ${PARTIAL_DATA_RULE} If some numbers are missing, give what you have and say what is missing.`;
+const FINAL_ANSWER_PROMPT = `[SYSTEM] The tool-call limit for this question is reached. Do NOT call any more tools. Answer the user now, using only the tool results above. Never write an amount or a currency that is not in the tool results — do not convert currencies yourself. No arithmetic is allowed here, including adding amounts from tool results. Quote only values already computed by successful tools; if a calculation is missing, say it is unavailable. ${PARTIAL_DATA_RULE} If some numbers are missing, give what you have and say what is missing.`;
 /**
  * Sent when the model wrote its own notes about the task into the answer (seen on stage,
  * PR #170 QA). The leaked answer itself is not sent back.
@@ -160,6 +171,14 @@ interface ExecutedRound {
   dataCalls: number;
 }
 
+interface WriteAttempt {
+  name: string;
+  rawKey: string;
+  key: string;
+  result: ToolResult | null;
+  children: WriteAttempt[];
+}
+
 export class ExpenseBotAgent {
   private ctx: AgentContext;
   /** Tool schemas the model sees in this run (hybrid/lazy modes reveal more on request). */
@@ -175,6 +194,14 @@ export class ExpenseBotAgent {
    * (the data change stays). Such a run must answer; it never ends in silence.
    */
   private writeToolRan = false;
+  private readonly financialEvidence = new FinancialEvidence();
+  private readOnlyRepair = false;
+  private recovering = false;
+  private monetaryMessage = '';
+  /** Executed occurrences are distinct even when two requested purchases have identical fields. */
+  private readonly writeAttempts: WriteAttempt[] = [];
+  private recoveryWrites: WriteAttempt[] = [];
+  private readonly replayedWrites = new Set<WriteAttempt>();
   /** Currency codes seen in this run's tool results (see amountCurrencies). */
   private readonly toolResultCurrencies = new Set<string>();
   /** Stall guard state and features of the current run (reset at the start of each run). */
@@ -198,10 +225,10 @@ export class ExpenseBotAgent {
   }
 
   /**
-   * Run the full agent loop: stream text, execute tools, update Telegram message
+   * Run the full agent loop: show tool progress, execute tools, and validate the final answer
    */
   async run(userMessage: string, conversationHistory: ChatMessage[], bot: Bot): Promise<string> {
-    const writer = new TelegramStreamWriter(bot, this.ctx.chatId);
+    const writer = new TelegramStreamWriter(bot, this.ctx.chatId, true);
     const debugCtx = aiDebugLogger.createRunContext(
       this.ctx.userId,
       this.ctx.chatId,
@@ -213,6 +240,7 @@ export class ExpenseBotAgent {
     const messages = this.beginRun(userMessage, conversationHistory, debugCtx);
     const toolCallNames: string[] = [];
     this.resetRunState();
+    this.monetaryMessage = monetaryRequestText(userMessage, conversationHistory);
 
     try {
       const result = await this.runWithRetry(messages, writer, debugCtx, toolCallNames);
@@ -251,6 +279,12 @@ export class ExpenseBotAgent {
   private resetRunState(): void {
     this.readOnlyToolResults.clear();
     this.writeToolRan = false;
+    this.financialEvidence.clear();
+    this.readOnlyRepair = false;
+    this.recovering = false;
+    this.writeAttempts.length = 0;
+    this.recoveryWrites = [];
+    this.replayedWrites.clear();
     this.toolResultCurrencies.clear();
     this.trajectory = newTrajectory(this.now());
     try {
@@ -281,7 +315,12 @@ export class ExpenseBotAgent {
     // available) --- If the model called tools the data is real (a leak re-run reuses those
     // results); if no tools existed there's nothing to validate against. An intentional [SKIP]
     // is not an answer, so it is not validated.
-    if (answer.toolCount === 0 && this.exposure.tools().length > 0 && !isSkipSignal(answer.text)) {
+    if (
+      answer.toolCount === 0 &&
+      !this.writeToolRan &&
+      this.exposure.tools().length > 0 &&
+      !isSkipSignal(answer.text)
+    ) {
       const validated = await this.finalizeWithValidation({
         userMessage,
         messages,
@@ -308,6 +347,9 @@ export class ExpenseBotAgent {
       return '';
     }
 
+    await this.enforceFinancialEvidence(io, answer);
+    await writer.publish();
+
     debugCtx?.logAiText(answer.text);
     debugCtx?.logFinal(answer.text, answer.toolCount);
     debugCtx?.flush();
@@ -315,6 +357,30 @@ export class ExpenseBotAgent {
 
     await writer.sendRemainingChunks();
     return answer.text;
+  }
+
+  /** Every candidate remains buffered until the complete financial check or source fallback. */
+  private async enforceFinancialEvidence(io: RunIo, answer: RunAnswer): Promise<void> {
+    answer.text = await guardFinancialAnswer({
+      response: answer.text,
+      userMessage: io.userMessage,
+      evidence: this.financialEvidence,
+      repair: async (reason) => {
+        this.readOnlyRepair = true;
+        this.trajectory.repairing = true;
+        const retry = await this.rerunWithNote({
+          ...io,
+          rejectedText: null,
+          note: `[SYSTEM] The answer was withheld: ${reason}. Use calculate for every new numerical value, then quote only successful current-run results. Read-only tools are allowed; write tools are forbidden. Do not invent causes, forecasts, or totals from partial pages.`,
+          toolFree: false,
+        });
+        answer.toolCount += retry.toolCount;
+        return retry.text;
+      },
+    });
+    io.writer.reset();
+    io.writer.appendText(answer.text);
+    await io.writer.finalize();
   }
 
   private async handleReasoningLeak(io: RunIo, answer: RunAnswer): Promise<void> {
@@ -349,13 +415,13 @@ export class ExpenseBotAgent {
     answer.toolCount += retry.toolCount;
   }
 
-  /** Report a failed run to the user (and the admin when genuine); always throws. */
+  /** Preserve completed receipts on failure; otherwise report the classified failure. */
   private async failRun(
     error: unknown,
     userMessage: string,
     writer: TelegramStreamWriter,
     debugCtx: AiDebugRunContext | null,
-  ): Promise<never> {
+  ): Promise<string> {
     const classification = classifyAiError(error);
     debugCtx?.logError(
       `${classification?.kind ?? 'unclassified'}: ${error instanceof Error ? error.message : String(error)}`,
@@ -373,6 +439,8 @@ export class ExpenseBotAgent {
           { err: error },
           '[AGENT] non-AI error after write tools — keeping the work log, failure under it',
         );
+        if (this.financialEvidence.hasCompletedOperations() || this.financialEvidence.hasFailures())
+          return this.publishSavedReceipts(writer);
         await writer.fail(UNCLASSIFIED_FAILURE_MESSAGE);
         throw new AgentError(UNCLASSIFIED_FAILURE_MESSAGE, error);
       }
@@ -410,9 +478,23 @@ export class ExpenseBotAgent {
     } else {
       logger.warn(logFields, logMsg);
     }
+    if (
+      this.financialEvidence.hasCompletedOperations() ||
+      (this.writeToolRan && this.financialEvidence.hasFailures())
+    )
+      return this.publishSavedReceipts(writer);
     // Under the work log when tools ran (they may have changed data), else as a plain message
     await writer.fail(classification.userMessage);
     throw new AgentError(classification.userMessage);
+  }
+
+  private async publishSavedReceipts(writer: TelegramStreamWriter): Promise<string> {
+    const response = this.financialEvidence.fallback();
+    writer.reset();
+    writer.appendText(response);
+    await writer.publish();
+    await writer.sendRemainingChunks();
+    return response;
   }
 
   /**
@@ -434,7 +516,9 @@ export class ExpenseBotAgent {
         },
       },
     );
-    return text || result;
+    const answer = text || result;
+    const checked = checkFinancialResponse(answer, []);
+    return checked.approved && !checked.ambiguous ? answer : new FinancialEvidence().fallback();
   }
 
   /**
@@ -473,6 +557,8 @@ export class ExpenseBotAgent {
             logger.warn(
               `[AGENT] Attempt ${attempt + 1}/${MAX_API_RETRIES + 1} failed (${errName}), retrying in ${delay}ms`,
             );
+            // Preserve per-operation outcomes: completed writes are reused, distinct remaining work may continue.
+            this.prepareWriteRecovery();
             writer.reset();
             toolCallNames.length = 0;
             await this.sleep(delay);
@@ -532,7 +618,7 @@ export class ExpenseBotAgent {
       logger.info('[AGENT] Retry called tools — accepted');
     } else {
       // Cap: one re-run already happened and it still called no tools. Surface the re-run's answer
-      // (already streamed to the user) instead of looping toward the per-attempt timeout. This is
+      // (still subject to the financial evidence guard) instead of looping toward timeout. This is
       // a quality cap, not a failure — no exception, and since no tools were called nothing was
       // mutated/persisted — so it stays a warn, not an admin failure report.
       logger.warn(
@@ -571,9 +657,8 @@ export class ExpenseBotAgent {
     );
 
     writer.reset();
-    // The rejected answer is already on screen (the loop finalized it): replace it with the
-    // progress mark now, not when the re-run streams its first words. A Telegram 429 can make
-    // this edit wait; it never waits past the run deadline.
+    // Candidates remain buffered. Refresh only the progress mark while repairing the answer;
+    // a Telegram 429 can delay this edit, but never beyond the run deadline.
     await Promise.race([
       writer.flush(true),
       new Promise<void>((resolve) =>
@@ -707,7 +792,16 @@ export class ExpenseBotAgent {
       return await aiStreamRound(
         {
           messages,
-          tools: this.exposure.tools(),
+          tools: this.readOnlyRepair
+            ? this.exposure
+                .tools()
+                .filter(
+                  (tool) =>
+                    tool.type === 'function' &&
+                    (READ_ONLY_TOOL_NAMES[tool.function.name] === true ||
+                      this.exposure.isDiscovery(tool.function.name)),
+                )
+            : this.exposure.tools(),
           maxTokens: 4096,
           temperature: 0.3,
           chain: 'smart',
@@ -741,6 +835,17 @@ export class ExpenseBotAgent {
         // The model is guessing arguments for a tool it has no schema for: load the schema so the
         // retry is informed (the result is moot — this call already failed as malformed).
         this.exposure.rejectUnexposedCall(tc.name);
+        if (
+          !this.readOnlyRepair &&
+          READ_ONLY_TOOL_NAMES[tc.name] !== true &&
+          !this.exposure.isDiscovery(tc.name)
+        ) {
+          this.financialEvidence.recordFailure(
+            tc.name,
+            tc.arguments || '',
+            'Not run: malformed tool arguments.',
+          );
+        }
         executed.results.push({
           id: tc.id,
           tool: tc.name,
@@ -774,19 +879,27 @@ export class ExpenseBotAgent {
     logger.info(`[AGENT] Tool call: ${tc.name} ${JSON.stringify(input)}`);
     debugCtx?.logToolCall(tc.name, input);
 
-    writer.setToolLabel(tc.name, input);
-    await writer.flush(true);
-
     const argsKey = canonicalJson(input);
     const isDiscovery = this.exposure.isDiscovery(tc.name);
     const unexposed = isDiscovery ? null : this.exposure.rejectUnexposedCall(tc.name);
-    const { toolResult, repeated } = await this.resolveToolResult(
-      tc.name,
-      input,
-      `${tc.name}:${argsKey}`,
-      isDiscovery,
-      unexposed,
-    );
+    const rejected = !isDiscovery && !unexposed ? this.preflightError(tc.name, input) : null;
+    // Never publish an unverified monetary argument (including a table) in the work log.
+    writer.setToolLabel(tc.name, rejected ? {} : input);
+    await writer.flush(true);
+    if (rejected && !this.readOnlyRepair)
+      this.financialEvidence.recordFailure(tc.name, argsKey, rejected);
+    const { toolResult, repeated } = rejected
+      ? {
+          toolResult: { success: false, error: rejected, dataChanged: false } as ToolResult,
+          repeated: false,
+        }
+      : await this.resolveToolResult(
+          tc.name,
+          input,
+          `${tc.name}:${argsKey}`,
+          isDiscovery,
+          unexposed,
+        );
 
     if (toolResult.success) {
       const preview = toolResult.output ? toolResult.output.substring(0, 300) : '(no output)';
@@ -817,6 +930,87 @@ export class ExpenseBotAgent {
     };
   }
 
+  private preflightError(name: string, input: Record<string, unknown>): string | null {
+    if (this.readOnlyRepair && READ_ONLY_TOOL_NAMES[name] !== true) {
+      return 'Not run: answer repair cannot execute write tools. Use the successful receipt already present.';
+    }
+    const currency = database.groups.findById(this.ctx.groupId)?.default_currency || 'EUR';
+    const monetary = monetaryInputError(
+      name,
+      input,
+      this.monetaryMessage,
+      this.financialEvidence.current(),
+      currency,
+    );
+    if (monetary) return monetary;
+    if (name === 'render_table' && !checkFinancialTable(input, this.financialEvidence.current())) {
+      return 'Not run: the table columns, scope or values are not supported by the current source. Return its source result as text.';
+    }
+
+    return null;
+  }
+
+  /** Normalize the actual executor defaults so provider retries cannot disguise the same write. */
+  private writeKey(name: string, input: Record<string, unknown>): string {
+    const normalized = { ...input };
+    if (name === 'add_expense' || name === 'set_budget') {
+      normalized['currency'] ||=
+        database.groups.findById(this.ctx.groupId)?.default_currency || 'EUR';
+      if (name === 'add_expense') {
+        normalized['date'] ||= format(new Date(), 'yyyy-MM-dd');
+        normalized['comment'] ||= '';
+      } else normalized['month'] ||= format(new Date(), 'yyyy-MM');
+    }
+    return `${name}:${canonicalJson(normalized)}`;
+  }
+
+  private makeWriteAttempt(name: string, input: Record<string, unknown>): WriteAttempt {
+    const attempt: WriteAttempt = {
+      name,
+      rawKey: `${name}:${canonicalJson(input)}`,
+      key: this.writeKey(name, input),
+      result: null,
+      children: [],
+    };
+    if (Array.isArray(input['items'])) {
+      attempt.children = input['items'].flatMap((item) =>
+        item && typeof item === 'object' && !Array.isArray(item)
+          ? [this.makeWriteAttempt(name, item as Record<string, unknown>)]
+          : [],
+      );
+    }
+    return attempt;
+  }
+
+  private finishWriteAttempt(attempt: WriteAttempt, result: ToolResult): void {
+    attempt.result = result;
+    for (let index = 0; index < (result.items?.length || 0); index++) {
+      const child = result.items?.[index];
+      if (!child || !child.input || typeof child.input !== 'object' || Array.isArray(child.input))
+        continue;
+      const entry =
+        attempt.children[index] ||
+        this.makeWriteAttempt(attempt.name, child.input as Record<string, unknown>);
+      attempt.children[index] = entry;
+      this.finishWriteAttempt(entry, child.result);
+    }
+  }
+
+  private allWriteAttempts(attempts = this.writeAttempts): WriteAttempt[] {
+    return attempts.flatMap((attempt) => [attempt, ...this.allWriteAttempts(attempt.children)]);
+  }
+
+  private prepareWriteRecovery(): void {
+    this.recovering = true;
+    this.recoveryWrites = this.allWriteAttempts();
+    this.replayedWrites.clear();
+  }
+
+  private consumeRecoveredWrite(attempt: WriteAttempt): void {
+    this.replayedWrites.add(attempt);
+    for (const child of attempt.children) this.consumeRecoveredWrite(child);
+  }
+
   /** Where a tool call's result comes from: discovery, rejection, the run's cache, a time stop, or the tool. */
   private async resolveToolResult(
     name: string,
@@ -831,9 +1025,64 @@ export class ExpenseBotAgent {
     }
     if (unexposed) {
       logger.warn(`[AGENT] ${name} called before its schema was loaded — rejected, loaded`);
+      if (!this.readOnlyRepair)
+        this.financialEvidence.recordFailure(
+          name,
+          canonicalJson(input),
+          unexposed.error || 'Tool schema was not loaded.',
+        );
       return { toolResult: unexposed, repeated: false };
     }
     const isReadOnly = READ_ONLY_TOOL_NAMES[name] === true;
+    if (!isReadOnly) {
+      const rawKey = `${name}:${canonicalJson(input)}`;
+      const key = this.writeKey(name, input);
+      const matches = (attempt: WriteAttempt) => attempt.rawKey === rawKey || attempt.key === key;
+      const unknown = this.allWriteAttempts().find(
+        (attempt) =>
+          matches(attempt) &&
+          (attempt.result === null ||
+            (!attempt.result.success &&
+              !attempt.result.items &&
+              attempt.result.dataChanged !== false)),
+      );
+      if (unknown) {
+        const error =
+          'Not repeated: the earlier operation outcome is unknown. Verify the stored records before retrying it.';
+        return { toolResult: { success: false, error, dataChanged: false }, repeated: true };
+      }
+      if (this.recovering) {
+        const previous = this.recoveryWrites.find(
+          (attempt) =>
+            matches(attempt) &&
+            attempt.result?.success &&
+            !this.replayedWrites.has(attempt) &&
+            !attempt.children.some((child) => this.replayedWrites.has(child)),
+        );
+        if (previous?.result) {
+          this.consumeRecoveredWrite(previous);
+          return { toolResult: previous.result, repeated: true };
+        }
+        if ((name === 'add_expense' || name === 'set_budget') && Array.isArray(input['items'])) {
+          const items = input['items'] as Array<Record<string, unknown>>;
+          const result = await executeBatchItems(
+            items,
+            name,
+            async (item) =>
+              (
+                await this.resolveToolResult(
+                  name,
+                  item,
+                  `${name}:${canonicalJson(item)}`,
+                  false,
+                  null,
+                )
+              ).toolResult,
+          );
+          return { toolResult: result, repeated: false };
+        }
+      }
+    }
     const cached = isReadOnly ? this.readOnlyToolResults.get(cacheKey) : undefined;
     if (cached) {
       logger.info(`[AGENT] Repeated tool call: ${name} — reusing the earlier result`);
@@ -845,6 +1094,12 @@ export class ExpenseBotAgent {
     // aborted, so writes stay whole.
     if (this.now() - this.trajectory.startedAt >= RUN_DEADLINE_MS - FINAL_ROUND_RESERVE_MS) {
       logger.warn(`[AGENT] Tool call ${name} skipped — no time left before the final answer`);
+      if (!this.readOnlyRepair)
+        this.financialEvidence.recordFailure(
+          name,
+          canonicalJson(input),
+          'Not run: no time left for more tool calls in this answer.',
+        );
       return {
         toolResult: {
           success: false,
@@ -862,13 +1117,28 @@ export class ExpenseBotAgent {
     isReadOnly: boolean,
     cacheKey: string,
   ): Promise<ToolResult> {
-    if (!isReadOnly) this.writeToolRan = true;
-    const toolResult = await executeTool(name, input, this.ctx);
-    if (!isReadOnly || SYNCING_READ_TOOL_NAMES[name] === true) {
-      // The data may have changed (a write, or a read that synced from Sheets first) —
-      // earlier reads are stale now.
-      this.readOnlyToolResults.clear();
+    const attempt = isReadOnly ? null : this.makeWriteAttempt(name, input);
+    if (attempt) {
+      this.writeToolRan = true;
+      this.writeAttempts.push(attempt);
     }
+    let toolResult: ToolResult;
+    try {
+      toolResult = await executeTool(name, input, this.ctx);
+    } catch (error) {
+      if (!isReadOnly) {
+        this.financialEvidence.record(name, canonicalJson(input), {
+          success: false,
+          error: 'Operation outcome is unknown. Verify stored records before repeating it.',
+        });
+        this.readOnlyToolResults.clear();
+      }
+      throw error;
+    }
+    if (attempt) this.finishWriteAttempt(attempt, toolResult);
+    if (toolResult.items && !toolResult.success) this.prepareWriteRecovery();
+    this.financialEvidence.record(name, canonicalJson(input), toolResult);
+    if (invalidatesFinancialReads(name, toolResult)) this.readOnlyToolResults.clear();
     if (isReadOnly && toolResult.success) {
       this.readOnlyToolResults.set(cacheKey, toolResult);
     }
@@ -945,9 +1215,9 @@ export class ExpenseBotAgent {
   /**
    * The tool rounds are over while the model still wanted tools: without a last round that
    * forbids tool calls the run would end with no text at all (prod 2026-10-12, a model making
-   * one call per round). The tools stay declared with tool_choice 'none': every smart-chain
-   * provider accepted that live (2026-10-12), and without the tools Claude refused to add up
-   * the grand total because rule 7 sends all arithmetic to calculate.
+   * one call per round). The tools stay declared with tool_choice 'none', which every
+   * smart-chain provider accepted in that live check. This round may quote existing
+   * successful results only; missing arithmetic stays unavailable until a read-only repair.
    */
   private async runForcedFinalRound(args: {
     messages: OpenAI.ChatCompletionMessageParam[];
@@ -965,7 +1235,16 @@ export class ExpenseBotAgent {
       const final = await aiStreamRound(
         {
           messages,
-          tools: this.exposure.tools(),
+          tools: this.readOnlyRepair
+            ? this.exposure
+                .tools()
+                .filter(
+                  (tool) =>
+                    tool.type === 'function' &&
+                    (READ_ONLY_TOOL_NAMES[tool.function.name] === true ||
+                      this.exposure.isDiscovery(tool.function.name)),
+                )
+            : this.exposure.tools(),
           toolChoice: 'none',
           maxTokens: 4096,
           temperature: 0.3,

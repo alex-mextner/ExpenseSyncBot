@@ -1,3 +1,4 @@
+/** Advice trigger qualification, factual alerts and delivery cooldowns. */
 import { afterEach, beforeEach, describe, expect, mock, setSystemTime, test } from 'bun:test';
 import type { BankConnection, BankTransaction, Group } from '../../database/types';
 import { buildNeutralSnapshot } from '../../test-utils/fixtures';
@@ -103,6 +104,7 @@ function buildBurnRate(overrides: Partial<BudgetBurnRate> = {}): BudgetBurnRate 
     daily_burn_rate: 10,
     projected_total: 300,
     projected_overshoot: 0,
+    forecast_available: true,
     runway_days: 40,
     status: 'on_track',
     ...overrides,
@@ -188,6 +190,43 @@ describe('checkSmartTriggers', () => {
     mockAdviceLogs.countToday.mockImplementation(() => 3);
     const fourthResult = checkSmartTriggers(9995, snapshot);
     expect(fourthResult).toBeNull(); // 3 >= 3, dropped
+  });
+
+  test('unavailable category forecast cannot leak a projected trigger payload', () => {
+    setSystemTime(new Date('2026-03-24T10:00:00Z'));
+    const snapshot = buildTriggerSnapshot({
+      burnRates: [
+        buildBurnRate({
+          status: 'critical',
+          spent: 100,
+          budget_limit: 500,
+          projected_total: 700,
+          forecast_available: false,
+        }),
+      ],
+    });
+    expect(checkSmartTriggers(8101, snapshot)).toBeNull();
+  });
+
+  test('measured near-limit warning survives without projected or runway claims', () => {
+    setSystemTime(new Date('2026-03-24T10:00:00Z'));
+    const snapshot = buildTriggerSnapshot({
+      projection: null,
+      burnRates: [
+        buildBurnRate({
+          status: 'warning',
+          spent: 95,
+          budget_limit: 100,
+          projected_total: 95,
+          forecast_available: false,
+        }),
+      ],
+    });
+    const result = checkSmartTriggers(8102, snapshot);
+    expect(result?.type).toBe('budget_threshold');
+    expect(result?.data).toEqual({ category: 'Food', spent: 95, limit: 100, currency: 'EUR' });
+    expect(result?.data).not.toHaveProperty('projected');
+    expect(result?.data).not.toHaveProperty('runway');
   });
 
   test('budget warning triggers alert with projected data', () => {
