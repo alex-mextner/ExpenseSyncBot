@@ -1,5 +1,5 @@
 {
-  "$schema": "https://unpkg.com/knip@5/schema.json",
+  "$schema": "https://unpkg.com/knip@6.45.1/schema.json",
   // Resolve each package against its own manifest, including Mini App SSR tests.
   "workspaces": {
     ".": {
@@ -50,20 +50,6 @@
   // an intentional test seam / API surface — not dead code. Don't flag these;
   // stripping the keyword would churn stable shared modules for no benefit.
   "ignoreExportsUsedInFile": true,
-  // Bun.$ shell templates (`$`git rev-parse …``) in dev-pipeline/git-ops.ts and
-  // pipeline.ts make knip mistake git subcommands for standalone binaries.
-  "ignoreBinaries": [
-    "rev-parse",
-    "add",
-    "status",
-    "commit",
-    "push",
-    "remote",
-    "diff",
-    "ls-files",
-    "cat-file",
-    "checkout",
-    "log",
-    "main"
-  ]
+  // Deployment tests exercise these OS-provided utilities; they are not npm packages.
+  "ignoreBinaries": ["flock", "jq"]
 }
