@@ -80,6 +80,7 @@ function makeBurnRate(overrides: Partial<BudgetBurnRate> = {}): BudgetBurnRate {
     daily_burn_rate: 16.67,
     projected_total: 500,
     projected_overshoot: 0,
+    forecast_available: true,
     runway_days: 15,
     status: 'on_track',
     ...overrides,
@@ -315,6 +316,8 @@ describe('formatSnapshotForPrompt — full snapshot', () => {
       velocity: makeVelocity({ trend: 'accelerating', acceleration: 30 }),
       streak: makeStreak({ current_streak_days: 5, streak_type: 'above_average' }),
       budgetUtilization: {
+        currency: 'EUR',
+        categories: ['food'],
         total_budget: 2000,
         total_spent: 1500,
         remaining: 500,
@@ -464,9 +467,53 @@ describe('formatSnapshotForPrompt — significant category changes in week trend
 // === Coverage for budget utilization status branches ===
 
 describe('formatSnapshotForPrompt — budget utilization status', () => {
+  test.each([
+    ['RSD', 3000, 1900, 1100, '3000.00 RSD', '1900.00 RSD', '1100.00 RSD'],
+    ['OMR', 1.001, 0.901, 0.1, '1.001 OMR', '0.901 OMR', '0.100 OMR'],
+  ] as const)('formats native %s utilization with an explicit category scope', (currency, limit, spent, remaining, limitText, spentText, remainingText) => {
+    const snapshot = makeSnapshot({
+      budgetUtilization: {
+        currency,
+        categories: ['Delivery'],
+        total_budget: limit,
+        total_spent: spent,
+        remaining,
+        utilization_percent: currency === 'OMR' ? 90 : 63.3,
+        remaining_percent: currency === 'OMR' ? 10 : 36.7,
+      },
+    });
+
+    const output = formatSnapshotForPrompt(snapshot, 0, currency);
+    expect(output).toContain('- Категории с бюджетами: Delivery');
+    expect(output).toContain(`- Сумма лимитов: ${limitText}`);
+    expect(output).toContain(`- Потрачено по этим категориям: ${spentText}`);
+    expect(output).toContain(`- Остаток: ${remainingText}`);
+    expect(output).not.toContain('Общий бюджет');
+  });
+
+  test('converts explicitly declared utilization currency when a different display currency is requested', () => {
+    const snapshot = makeSnapshot({
+      budgetUtilization: {
+        currency: 'USD',
+        categories: ['Transport'],
+        total_budget: 100,
+        total_spent: 25,
+        remaining: 75,
+        utilization_percent: 25,
+        remaining_percent: 75,
+      },
+    });
+    const output = formatSnapshotForPrompt(snapshot, 0, 'EUR');
+    expect(output).toContain('- Сумма лимитов: 93.00 EUR');
+    expect(output).toContain('- Потрачено по этим категориям: 23.25 EUR');
+    expect(output).toContain('- Остаток: 69.75 EUR');
+  });
+
   test('utilization > 100 → shows БЮДЖЕТ ПРЕВЫШЕН status', () => {
     const snapshot = makeSnapshot({
       budgetUtilization: {
+        currency: 'EUR',
+        categories: ['food'],
         total_budget: 1000,
         total_spent: 1200,
         remaining: -200,
@@ -484,6 +531,8 @@ describe('formatSnapshotForPrompt — budget utilization status', () => {
   test('utilization between 90 and 100 → shows ПОЧТИ ИСЧЕРПАН status', () => {
     const snapshot = makeSnapshot({
       budgetUtilization: {
+        currency: 'EUR',
+        categories: ['food'],
         total_budget: 1000,
         total_spent: 950,
         remaining: 50,
@@ -501,6 +550,8 @@ describe('formatSnapshotForPrompt — budget utilization status', () => {
   test('utilization under 90 → no warning status line', () => {
     const snapshot = makeSnapshot({
       budgetUtilization: {
+        currency: 'EUR',
+        categories: ['food'],
         total_budget: 1000,
         total_spent: 400,
         remaining: 600,
@@ -672,6 +723,8 @@ describe('computeOverallSeverity — remaining branches', () => {
   test('high budget utilization (>90%) without other signals → concern', () => {
     const snapshot = makeSnapshot({
       budgetUtilization: {
+        currency: 'EUR',
+        categories: ['food'],
         total_budget: 1000,
         total_spent: 950,
         remaining: 50,
