@@ -17,7 +17,7 @@ import type {
 
 /**
  * Format full financial snapshot into text for LLM prompt.
- * displayCurrency — group's default currency; all EUR amounts are converted for user context.
+ * displayCurrency — group's default currency; budget utilization declares its source currency.
  */
 export function formatSnapshotForPrompt(
   snapshot: FinancialSnapshot,
@@ -135,11 +135,14 @@ function formatBurnRates(burnRates: BudgetBurnRate[], displayCurrency: CurrencyC
     // br amounts are in br.currency; convert to displayCurrency for consistent AI context
     const budgetCur = br.currency as CurrencyCode;
     const cv = (v: number) => convertCurrency(v, budgetCur, displayCurrency);
+    const forecast = br.forecast_available
+      ? `Прогноз к концу месяца: ${formatAmount(cv(br.projected_total), displayCurrency, true)}. ` +
+        `Запас: ${br.runway_days < 999 ? `${br.runway_days.toFixed(0)} дней` : '∞'}. `
+      : 'Недостаточно данных для прогноза и запаса. ';
     lines.push(
       `- ${br.category}: ТОЧНО ${formatAmount(cv(br.spent), displayCurrency, true)} потрачено из ${formatAmount(cv(br.budget_limit), displayCurrency, true)} (${percent}%). ` +
         `Темп: ${formatAmount(cv(br.daily_burn_rate), displayCurrency, true)}/день. ` +
-        `Прогноз к концу месяца: ${formatAmount(cv(br.projected_total), displayCurrency, true)}. ` +
-        `Запас: ${br.runway_days < 999 ? `${br.runway_days.toFixed(0)} дней` : '∞'}. ` +
+        forecast +
         `[${statusLabel}]`,
     );
   }
@@ -149,12 +152,13 @@ function formatBurnRates(burnRates: BudgetBurnRate[], displayCurrency: CurrencyC
 
 function formatBudgetUtilization(util: BudgetUtilization, displayCurrency: CurrencyCode): string {
   const lines = ['=== ИСПОЛЬЗОВАНИЕ БЮДЖЕТА ==='];
-  const totalBudgetDisplay = convertCurrency(util.total_budget, BASE_CURRENCY, displayCurrency);
-  const totalSpentDisplay = convertCurrency(util.total_spent, BASE_CURRENCY, displayCurrency);
-  const remainingDisplay = convertCurrency(util.remaining, BASE_CURRENCY, displayCurrency);
-  lines.push(`- Общий бюджет: ${formatAmount(totalBudgetDisplay, displayCurrency, true)}`);
+  const totalBudgetDisplay = convertCurrency(util.total_budget, util.currency, displayCurrency);
+  const totalSpentDisplay = convertCurrency(util.total_spent, util.currency, displayCurrency);
+  const remainingDisplay = convertCurrency(util.remaining, util.currency, displayCurrency);
+  lines.push(`- Категории с бюджетами: ${util.categories.join(', ')}`);
+  lines.push(`- Сумма лимитов: ${formatAmount(totalBudgetDisplay, displayCurrency, true)}`);
   lines.push(
-    `- Потрачено: ${formatAmount(totalSpentDisplay, displayCurrency, true)} (${util.utilization_percent.toFixed(1)}%)`,
+    `- Потрачено по этим категориям: ${formatAmount(totalSpentDisplay, displayCurrency, true)} (${util.utilization_percent.toFixed(1)}%)`,
   );
   lines.push(
     `- Остаток: ${formatAmount(remainingDisplay, displayCurrency, true)} (${util.remaining_percent.toFixed(1)}%)`,

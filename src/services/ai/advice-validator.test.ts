@@ -32,7 +32,8 @@ const { validateAdvice } = await import('./advice-validator');
 
 describe('validateAdvice', () => {
   beforeEach(() => {
-    mockAiStreamRound.mockClear();
+    mockAiStreamRound.mockReset();
+    mockAiStreamRound.mockResolvedValue(streamResult('APPROVE'));
     logMock.info.mockClear();
     logMock.error.mockClear();
   });
@@ -50,7 +51,8 @@ describe('validateAdvice', () => {
     const result = await validateAdvice({
       tier: 'alert',
       trigger,
-      advice: 'Бюджет на еду превышен: потрачено 500€ из 400€ (125%). Сократи расходы на еду.',
+      advice: 'Потрачено 500 EUR, лимит 400 EUR, использовано 125%.',
+      snapshotText: 'Потрачено 500 EUR, лимит 400 EUR, использовано 125%.',
     });
 
     expect(result.approved).toBe(true);
@@ -71,16 +73,17 @@ describe('validateAdvice', () => {
     }
   });
 
-  test('approves by default on provider error (agent used tools)', async () => {
+  test('rejects on provider error even with an analytics source', async () => {
     mockAiStreamRound.mockRejectedValueOnce(new Error('All AI providers failed'));
 
     const result = await validateAdvice({
       tier: 'alert',
       trigger,
-      advice: 'Some advice text with numbers 500€',
+      advice: 'Потрачено 500 EUR.',
+      snapshotText: 'Потрачено 500 EUR.',
     });
 
-    expect(result.approved).toBe(true);
+    expect(result.approved).toBe(false);
     expect(logMock.error).toHaveBeenCalled();
   });
 
@@ -95,7 +98,7 @@ describe('validateAdvice', () => {
       advice: 'Detailed financial review...',
     });
 
-    expect(result.approved).toBe(true);
+    expect(result.approved).toBe(false);
   });
 
   test('passes trigger data to the validator model', async () => {
@@ -115,7 +118,7 @@ describe('validateAdvice', () => {
     expect(userMessage).toContain('Food');
   });
 
-  test('truncates long advice to 2000 chars', async () => {
+  test('validates the entire advice without truncating an unsupported tail', async () => {
     mockAiStreamRound.mockResolvedValueOnce(streamResult('APPROVE'));
 
     const longAdvice = 'A'.repeat(5000);
@@ -128,11 +131,11 @@ describe('validateAdvice', () => {
     const params = mockAiStreamRound.mock.calls[0]?.[0];
     const userMessage =
       typeof params?.messages[1]?.content === 'string' ? params.messages[1].content : '';
-    expect(userMessage.length).toBeLessThan(3000);
-    // Verify the advice itself was truncated to exactly 2000 chars — find the AAA block
+    expect(userMessage).toContain(longAdvice);
+    // The quality check receives the same full candidate that the financial guard checked.
     const match = userMessage.match(/A{2000,}/);
     expect(match).not.toBeNull();
-    expect(match?.[0].length).toBe(2000);
+    expect(match?.[0].length).toBe(5000);
   });
 
   test('approves when model outputs APPROVE with trailing whitespace', async () => {
@@ -221,7 +224,7 @@ describe('validateAdvice', () => {
     await validateAdvice({
       tier: 'alert',
       trigger: complexTrigger,
-      advice: 'Траты на транспорт в 3.75x выше среднего',
+      advice: 'Проверь транспортные расходы.',
     });
 
     const params = mockAiStreamRound.mock.calls[0]?.[0];

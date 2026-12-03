@@ -22,7 +22,7 @@ import { spendingAnalytics } from '../../services/analytics/spending-analytics';
 import type { AdviceTier, FinancialSnapshot, TriggerResult } from '../../services/analytics/types';
 import { sendMessage } from '../../services/bank/telegram-sender';
 import { StatusWriter } from '../../services/receipt/status-writer';
-import { sanitizeHtmlForTelegram, stripAllHtml } from '../../utils/html';
+import { neutralizeHtml, sanitizeHtmlForTelegram, stripAllHtml } from '../../utils/html';
 import { createLogger } from '../../utils/logger.ts';
 import type { Ctx } from '../types';
 
@@ -276,16 +276,19 @@ async function handleAskWithAnthropic(
  */
 export async function handleAdviceCommand(ctx: Ctx['Command'], group: Group): Promise<void> {
   void ctx;
-  // Deep analysis: Tier 3, manual trigger
-  const snapshot = spendingAnalytics.getFinancialSnapshot(group.id);
-  const trigger: TriggerResult = {
-    type: 'manual',
-    tier: 'deep',
-    topic: `deep_analysis:${format(new Date(), 'yyyy-MM-dd')}`,
-    data: {},
-  };
-
-  await sendSmartAdvice(group.id, trigger, snapshot);
+  try {
+    const snapshot = spendingAnalytics.getFinancialSnapshot(group.id);
+    const trigger: TriggerResult = {
+      type: 'manual',
+      tier: 'deep',
+      topic: `deep_analysis:${format(new Date(), 'yyyy-MM-dd')}`,
+      data: {},
+    };
+    await sendSmartAdvice(group.id, trigger, snapshot);
+  } catch (error) {
+    logger.error({ err: error }, '[ADVICE] Manual overview unavailable');
+    await sendMessage(ADVICE_UNAVAILABLE_MESSAGE);
+  }
 }
 
 /**
@@ -360,6 +363,41 @@ function processThinkTagsForAdvice(text: string): string {
   return text.trim();
 }
 
+const ADVICE_UNAVAILABLE_MESSAGE =
+  'Не удалось подготовить подтверждённый финансовый обзор. Попробуй /advice позже.';
+
+/** Copy complete source lines only; never turn a rejected model draft into a financial claim. */
+function sourceAdviceFallback(snapshotText: string): { text: string; html: string } {
+  const source = snapshotText.trim();
+  if (!source) {
+    return { text: ADVICE_UNAVAILABLE_MESSAGE, html: ADVICE_UNAVAILABLE_MESSAGE };
+  }
+
+  const selected: string[] = [];
+  let renderedLength = 0;
+  let shortened = false;
+  for (const line of source.split('\n')) {
+    const nextLength = neutralizeHtml(line).length + 1;
+    if (renderedLength + nextLength > 3000) {
+      shortened = true;
+      break;
+    }
+    selected.push(line);
+    renderedLength += nextLength;
+  }
+  if (!selected.length) {
+    return { text: ADVICE_UNAVAILABLE_MESSAGE, html: ADVICE_UNAVAILABLE_MESSAGE };
+  }
+
+  const intro = 'Совет пока не удалось подтвердить. Данные из финансовой сводки:';
+  const excerpt = selected.join('\n');
+  const suffix = shortened ? '\n\nСводка сокращена. Подробный отчёт: /stats.' : '';
+  return {
+    text: `${intro}\n\n${excerpt}${suffix}`,
+    html: `${intro}\n\n<pre>${neutralizeHtml(excerpt)}</pre>${suffix}`,
+  };
+}
+
 /**
  * Tiered advice system:
  *   Tier 1 (quick): 500 max_tokens, temp 0.5, brief insight
@@ -371,41 +409,31 @@ async function sendSmartAdvice(
   trigger: TriggerResult,
   snapshot: FinancialSnapshot,
 ): Promise<void> {
+  let writer: StatusWriter | undefined;
+  let delivered = false;
   try {
     const tier = trigger.tier;
     const severity = computeOverallSeverity(snapshot);
 
-    // Get group for custom prompt and display currency
     const group = database.groups.findById(groupId);
     const snapshotText = formatSnapshotForPrompt(
       snapshot,
       groupId,
       group?.default_currency ?? BASE_CURRENCY,
     );
-
-    // Get recent advice topics for anti-repetition
     const recentTopics = database.adviceLogs.getRecentTopics(groupId, 5);
-
-    // Build tier-specific prompt
-    const advicePrompt = buildTieredPrompt(tier, severity, snapshotText, recentTopics, trigger);
-
-    // Add custom prompt if set
-    let fullPrompt = advicePrompt;
+    let fullPrompt = buildTieredPrompt(tier, severity, snapshotText, recentTopics, trigger);
     if (group?.custom_prompt) {
       fullPrompt += `\n\n=== КАСТОМНЫЕ ИНСТРУКЦИИ ГРУППЫ ===\n${group.custom_prompt}`;
     }
-
-    // Tier-specific parameters
     const tierConfig = TIER_CONFIGS[tier];
-
     logger.info(`[ADVICE] Generating ${tier} advice (severity: ${severity}) for group ${groupId}`);
 
-    // Live-stream the advice into an editable status message so the user sees
-    // the long-form output building up in real time (3k tokens = 15-30s wait).
+    // Keep only the status visible while the generated financial prose is unverified.
     const header = `${tierConfig.emoji} ${tierConfig.title}`;
-    let writer = new StatusWriter({ header, mode: 'plain' });
+    writer = new StatusWriter({ header, mode: 'plain' });
 
-    let rawAdvice: string | undefined;
+    let rawAdvice = '';
     for (let attempt = 0; attempt <= 1; attempt++) {
       try {
         const result = await aiStreamRound(
@@ -417,83 +445,81 @@ async function sendSmartAdvice(
             purpose: 'advice',
             signal: AbortSignal.timeout(ADVICE_TIMEOUT_MS[tier]),
           },
-          { onTextDelta: (delta) => writer.append(delta) },
+          {},
         );
         rawAdvice = result.text;
         break;
       } catch (err) {
         if (attempt === 0) {
-          // First attempt failed — silently retry with a fresh message
           logger.warn({ err }, '[ADVICE] First attempt failed, retrying');
           await writer.close();
           writer = new StatusWriter({ header, mode: 'plain' });
           continue;
         }
-        // Second attempt also failed — show error to the user
-        await writer.finalizeError('<i>❌ Генерация прервана, попробуй ещё раз</i>');
-        throw err;
+        logger.error({ err }, '[ADVICE] Generation unavailable; retaining source data');
       }
     }
 
-    if (!rawAdvice) {
-      await writer.close();
-      return;
+    let finalAdvice = processThinkTagsForAdvice(stripThinkingTags(rawAdvice));
+    let sanitizedAdvice = sanitizeHtmlForTelegram(finalAdvice);
+    let approved = false;
+    if (sanitizedAdvice.length >= 10) {
+      const validation = await validateAdvice({
+        tier,
+        trigger,
+        advice: finalAdvice,
+        snapshotText,
+      });
+      approved = validation.approved;
+      if (!validation.approved) {
+        logger.warn(
+          {
+            groupId,
+            tier,
+            triggerType: trigger.type,
+            topic: trigger.topic,
+            reason: validation.reason,
+          },
+          '[ADVICE] Validator rejected draft; using confirmed source data',
+        );
+      }
     }
 
-    // Clean up think tags
-    const cleanAdvice = processThinkTagsForAdvice(stripThinkingTags(rawAdvice));
-    const sanitizedAdvice = sanitizeHtmlForTelegram(cleanAdvice);
-    if (!sanitizedAdvice || sanitizedAdvice.length < 10) {
-      await writer.close();
-      return;
+    if (!approved) {
+      const fallback = sourceAdviceFallback(snapshotText);
+      finalAdvice = fallback.text;
+      sanitizedAdvice = fallback.html;
     }
 
-    // QA pass: reject hallucinated/generic/contradictory advice before the user sees the final version.
-    // The streamed placeholder is still up — if rejected, we delete it and skip the send.
-    const validation = await validateAdvice({ tier, trigger, advice: cleanAdvice });
-    if (!validation.approved) {
-      logger.warn(
-        {
-          groupId,
-          tier,
-          triggerType: trigger.type,
-          topic: trigger.topic,
-          reason: validation.reason,
-        },
-        '[ADVICE] Validator rejected advice, not sending',
-      );
-      await writer.close();
-      return;
-    }
-
-    // Replace the streamed live output with the final cleaned version
-    // (strips <think> tags, finalizes HTML). Single edit, no duplicate message.
-    const finalMessage = `${header}\n\n${sanitizedAdvice}`;
     try {
-      await writer.finalize(finalMessage);
+      await writer.finalize(`${header}\n\n${sanitizedAdvice}`);
     } catch (finalErr: unknown) {
-      // Edit can fail if the sanitized output differs structurally from what
-      // was streamed — fall back to a fresh plain-text message.
       logger.error({ err: finalErr }, '[ADVICE] Finalize edit failed, sending plain fallback');
       await writer.close();
-      await sendMessage(
-        `${tierConfig.emoji} ${stripAllHtml(tierConfig.title)}\n\n${stripAllHtml(cleanAdvice)}`,
+      const message = await sendMessage(
+        `${tierConfig.emoji} ${stripAllHtml(tierConfig.title)}\n\n${neutralizeHtml(stripAllHtml(finalAdvice))}`,
       );
+      if (!message) throw new Error('Confirmed advice delivery failed');
     }
+    delivered = true;
 
+    // Persist the actually delivered result, including source fallbacks. This durable
+    // topic record prevents a rejected automatic draft from regenerating every cooldown.
     database.adviceLogs.create({
       group_id: groupId,
       tier,
       trigger_type: trigger.type,
       trigger_data: JSON.stringify(trigger.data),
       topic: trigger.topic,
-      advice_text: cleanAdvice,
+      advice_text: finalAdvice,
     });
-
     logger.info(`[ADVICE] Sent ${tier} advice for group ${groupId}, topic: ${trigger.topic}`);
   } catch (error) {
     logger.error({ err: error }, '[ADVICE] Failed to generate smart advice');
-    // Silently fail - advice is not critical
+    if (!delivered) {
+      await writer?.close();
+      if (trigger.type === 'manual') throw error;
+    }
   }
 }
 
