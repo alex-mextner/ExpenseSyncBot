@@ -6,6 +6,7 @@ import { analyticsAndDevTaskMigrations } from './analytics-and-dev-tasks';
 import { bankIntegrationMigrations } from './bank-integration';
 import { budgetPromptMigrations } from './budget-prompts';
 import { coreTableMigrations } from './core-tables';
+import { financialRevisionMigrations } from './financial-revisions';
 import { groupMemberAndReceiptMigrations } from './group-members-and-receipts';
 import { photoQueueAndReceiptItemMigrations } from './photo-queue-and-receipt-items';
 import { snapshotAndDataFixMigrations } from './snapshots-and-data-fixes';
@@ -20,4 +21,5 @@ export const migrations: Migration[] = [
   ...groupMemberAndReceiptMigrations,
   ...aiTrajectoryAndUsageMigrations,
   ...budgetPromptMigrations,
+  ...financialRevisionMigrations,
 ];

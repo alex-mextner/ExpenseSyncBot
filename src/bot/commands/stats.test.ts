@@ -186,12 +186,17 @@ describe('/stats', () => {
       makeExpense({
         currency: 'EUR' as CurrencyCode,
         amount: 50,
+        eur_amount: 50,
         date: '2026-03-29',
         category: 'Food',
       }),
     ]);
     mockExpenses.getTotalsByCurrency.mockReturnValue({ EUR: 50, USD: 20 });
     mockExpenses.getTotalInEUR.mockReturnValue(70);
+    queryAllMock.mockReturnValue([
+      { currency: 'EUR', amount: 50, eur_amount: 50 },
+      { currency: 'USD', amount: 20, eur_amount: 20 },
+    ]);
 
     await handleStatsCommand(fakeCtx(), fakeGroup({ default_currency: 'EUR' as CurrencyCode }));
 
@@ -199,7 +204,10 @@ describe('/stats', () => {
     expect(msg).toContain('50 EUR');
     expect(msg).toContain('20 USD');
     expect(msg).toContain('Всего:');
-    expect(msg).toContain('70 EUR');
+    expect(msg).toContain('<b>Всего:</b> 70 EUR');
+    expect(mockExpenses.findByGroupId).toHaveBeenCalledWith(1, 10);
+    expect(queryAllMock).toHaveBeenCalledWith(expect.stringContaining('GROUP BY currency'), 1);
+    expect(mockExpenses.getTotalInEUR).not.toHaveBeenCalled();
   });
 
   test('uses Russian pluralization for recent-count header', async () => {
