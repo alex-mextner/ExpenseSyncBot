@@ -1,0 +1,224 @@
+/** Jev key handoff uses synthetic files and a fake SSH transport; production is never contacted. */
+import { describe, expect, test } from 'bun:test';
+import { spawnSync } from 'node:child_process';
+import { mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+
+const root = join(import.meta.dir, '../..');
+const importHelper = `
+import contextlib, importlib.util, io, json, os, pathlib, stat, subprocess, sys, tempfile
+spec = importlib.util.spec_from_file_location("jev_handoff", "scripts/provision-jev-runtime-key.py")
+if spec is None or spec.loader is None:
+    raise RuntimeError("missing handoff module")
+handoff = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(handoff)
+`;
+
+function run(code: string) {
+  const result = spawnSync('python3', ['-c', importHelper + code], {
+    cwd: root,
+    encoding: 'utf8',
+    timeout: 5_000,
+  });
+  expect(result.status).toBe(0);
+  expect(result.stderr).toBe('');
+  return JSON.parse(result.stdout);
+}
+
+describe('Jev runtime credential handoff', () => {
+  test('automatically preserves private failure diagnostics before reading a missing credential', () => {
+    const directory = mkdtempSync('/tmp/esb-jev-handoff-test-');
+    let logPath: string | undefined;
+    try {
+      const result = spawnSync(
+        'python3',
+        [
+          join(root, 'scripts/provision-jev-runtime-key.py'),
+          '--source-env',
+          join(directory, 'missing.env'),
+          '--host',
+          'deploy.test',
+        ],
+        { cwd: root, encoding: 'utf8', timeout: 5_000 },
+      );
+      logPath = result.stderr.match(
+        /^jev-runtime-key log: (\/tmp\/jev-runtime-key-[^\n]+\/execution\.log)$/m,
+      )?.[1];
+      if (!logPath) throw new Error('Automatic handoff log was not announced');
+      expect(result.status).toBe(1);
+      expect(result.stdout).toBe('');
+      expect(result.stderr.match(/^jev-runtime-key log:/gm)).toHaveLength(2);
+      expect(statSync(logPath).mode & 0o777).toBe(0o600);
+      expect(statSync(dirname(logPath)).mode & 0o777).toBe(0o700);
+      const log = readFileSync(logPath, 'utf8');
+      expect(log).toContain('stage=start');
+      expect(log).toContain('stage=failure');
+      expect(log).toContain('error_type=FileNotFoundError');
+      expect(log).toContain('stage=finish');
+      expect(log).toContain('exit_code=1');
+    } finally {
+      if (logPath) rmSync(dirname(logPath), { recursive: true, force: true });
+      rmSync(directory, { recursive: true, force: true });
+    }
+  });
+
+  test('supports the intentional alias and changes only the canonical env entry', () => {
+    const result = run(`
+source = "VERCEL_JEV=fixture-alias\\nJEV_API_KEY=fixture-canonical\\n"
+original = "BOT_TOKEN=fixture-bot\\nVERCEL_JEV=older-alias\\nJEV_API_KEY=older-key\\nPORT=3311"
+print(json.dumps({
+    "resolved": handoff.credential(source),
+    "alias": handoff.credential("VERCEL_JEV='fixture-alias'\\n"),
+    "updated": handoff.replace_key(original, "fixture-new"),
+}))
+`);
+    expect(result).toEqual({
+      resolved: 'fixture-canonical',
+      alias: 'fixture-alias',
+      updated:
+        'BOT_TOKEN=fixture-bot\nVERCEL_JEV=older-alias\nPORT=3311\nJEV_API_KEY=fixture-new\n',
+    });
+  });
+
+  test('checks without writing and atomically protects both configured runtime files', () => {
+    const result = run(`
+with tempfile.TemporaryDirectory() as directory:
+    root = pathlib.Path(directory)
+    production, stage, overrides = [root / name for name in ("production.env", "merged.env", "overrides.env")]
+    production.write_text("BOT_TOKEN=fixture-bot\\n")
+    stage.write_text("PORT=3312\\n")
+    overrides.write_text("PORT=3312\\n")
+    os.chmod(production, 0o600)
+    os.chmod(stage, 0o664)
+    before = [production.read_bytes(), stage.read_bytes()]
+    check_output = io.StringIO()
+    with contextlib.redirect_stdout(check_output):
+        matched_before = handoff.configure("fixture-new", False, production, stage, overrides)
+    unchanged = before == [production.read_bytes(), stage.read_bytes()]
+    apply_output = io.StringIO()
+    with contextlib.redirect_stdout(apply_output):
+        matched_after = handoff.configure("fixture-new", True, production, stage, overrides)
+    print(json.dumps({
+        "matchedBefore": matched_before, "unchanged": unchanged, "matchedAfter": matched_after,
+        "report": json.loads(apply_output.getvalue()),
+        "hasKeyInReport": "fixture-new" in apply_output.getvalue(),
+        "preservedBot": "BOT_TOKEN=fixture-bot" in production.read_text(),
+        "preservedPort": "PORT=3312" in stage.read_text(),
+        "leftoverTemps": len(list(root.glob(".jev-env-*"))),
+    }))
+`);
+    expect(result).toMatchObject({
+      matchedBefore: false,
+      unchanged: true,
+      matchedAfter: true,
+      hasKeyInReport: false,
+      preservedBot: true,
+      preservedPort: true,
+      leftoverTemps: 0,
+      report: { applied: true, services_restarted: false },
+    });
+    expect(result.report.runtime_envs).toHaveLength(2);
+    for (const env of result.report.runtime_envs) {
+      expect(env).toMatchObject({
+        canonical_key_present: true,
+        matches_owner_key: true,
+        mode: '0o600',
+      });
+    }
+  });
+
+  test('preserves a deliberately different stage credential without partially changing production', () => {
+    const result = run(`
+with tempfile.TemporaryDirectory() as directory:
+    root = pathlib.Path(directory)
+    production, stage, overrides = [root / name for name in ("production.env", "merged.env", "overrides.env")]
+    production.write_text("BOT_TOKEN=fixture-bot\\n")
+    stage.write_text("PORT=3312\\n")
+    overrides.write_text("JEV_API_KEY=fixture-stage\\n")
+    before = [production.read_bytes(), stage.read_bytes()]
+    try:
+        handoff.configure("fixture-owner", True, production, stage, overrides)
+    except ValueError as error:
+        reason = str(error)
+    else:
+        raise RuntimeError("expected a stage credential conflict")
+    print(json.dumps({"reason": reason, "unchanged": before == [production.read_bytes(), stage.read_bytes()]}))
+`);
+    expect(result).toEqual({
+      reason: 'stage_credential_override_conflict',
+      unchanged: true,
+    });
+  });
+
+  test('sends only the selected key on stdin and performs a check by default', () => {
+    const result = run(`
+with tempfile.TemporaryDirectory() as directory:
+    source = pathlib.Path(directory) / "owner.env"
+    source.write_text("VERCEL_JEV=fixture-selected-key\\nOTHER_SECRET=fixture-unrelated\\n")
+    os.chmod(source, 0o600)
+    captured = {}
+    def fake_run(arguments, **options):
+        captured.update(arguments=arguments, options=options)
+        return subprocess.CompletedProcess(arguments, 0, stdout=json.dumps({
+            "applied": False, "runtime_envs": [], "services_restarted": False,
+        }), stderr="")
+    handoff.subprocess.run = fake_run
+    sys.argv = [str(handoff.__file__), "--source-env", str(source), "--host", "deploy.test"]
+    output = io.StringIO()
+    with contextlib.redirect_stdout(output):
+        status = handoff.main()
+    arguments = captured["arguments"]
+    options = captured["options"]
+    print(json.dumps({
+        "status": status, "onlyKeyOnStdin": options["input"] == "fixture-selected-key",
+        "keyInArgv": "fixture-selected-key" in json.dumps(arguments),
+        "unrelatedInArgv": "fixture-unrelated" in json.dumps(arguments),
+        "applyRequested": arguments[-1].endswith(" --apply"),
+        "usesDeployLock": arguments[-1].startswith("flock -w 30 /run/lock/odroid-deploy.lock "),
+        "keyInOutput": "fixture-selected-key" in output.getvalue(),
+    }))
+`);
+    expect(result).toEqual({
+      status: 0,
+      onlyKeyOnStdin: true,
+      keyInArgv: false,
+      unrelatedInArgv: false,
+      applyRequested: false,
+      usesDeployLock: true,
+      keyInOutput: false,
+    });
+  });
+});
+
+test('requires explicit source and host arguments before any credential or SSH access', () => {
+  const result = run(`
+def unexpected_access(*args, **kwargs):
+    raise AssertionError("argument validation must precede file or network access")
+handoff.Path.stat = unexpected_access
+handoff.Path.read_text = unexpected_access
+handoff.subprocess.run = unexpected_access
+rows = []
+for arguments, missing in [
+    ([], ["--source-env", "--host"]),
+    (["--host", "deploy.test"], ["--source-env"]),
+    (["--source-env", "/synthetic/fixture.env"], ["--host"]),
+]:
+    sys.argv = [str(handoff.__file__), *arguments]
+    error = io.StringIO()
+    try:
+        with contextlib.redirect_stderr(error):
+            handoff.main()
+    except SystemExit as failure:
+        rows.append({"status": failure.code, "missingNamed": all(name in error.getvalue() for name in missing)})
+    except AssertionError:
+        rows.append({"status": "unexpected_access", "missingNamed": False})
+    else:
+        raise AssertionError("missing required arguments were accepted")
+print(json.dumps(rows))
+`);
+  expect(result).toEqual([
+    { status: 2, missingNamed: true },
+    { status: 2, missingNamed: true },
+    { status: 2, missingNamed: true },
+  ]);
+});

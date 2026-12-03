@@ -3,7 +3,7 @@
 import { afterEach, beforeEach, describe, expect, it, mock } from 'bun:test';
 import type { TelegramMessage } from '@gramio/types';
 import type { CurrencyCode } from '../../config/constants';
-import type { ReceiptItem } from '../../database/types';
+import type { Expense, ReceiptItem } from '../../database/types';
 import { mockDatabase } from '../../test-utils/mocks/database';
 
 // ── Mock functions ───────────────────────────────────────────────────────────
@@ -46,7 +46,9 @@ const mockExpenseCreate = mock(() => ({
   created_at: '2024-01-01',
   synced: 0,
 }));
-const mockExpenseSumByCategory = mock(() => 0);
+const mockExpenseCurrencyTotals = mock(
+  (): Pick<Expense, 'category' | 'amount' | 'currency' | 'eur_amount'>[] => [],
+);
 const mockReceiptItemsFind = mock(() => [] as ReceiptItem[]);
 const mockReceiptItemsDelete = mock(() => {});
 const mockGroupsFindById = mock(() => makeGroup());
@@ -92,7 +94,7 @@ const db = {
   ...mockDatabase({
     expenses: {
       create: mockExpenseCreate,
-      sumByCategory: mockExpenseSumByCategory,
+      getCategoryCurrencyTotals: mockExpenseCurrencyTotals,
     },
     receiptItems: {
       findConfirmedByPhotoQueueId: mockReceiptItemsFind,
@@ -223,7 +225,7 @@ beforeEach(() => {
     created_at: '2024-01-01',
     synced: 0,
   });
-  mockExpenseSumByCategory.mockReset().mockReturnValue(0);
+  mockExpenseCurrencyTotals.mockReset().mockReturnValue([]);
   mockReceiptItemsFind.mockReset().mockReturnValue([]);
   mockReceiptItemsDelete.mockReset();
   mockGroupsFindById.mockReset().mockReturnValue(makeGroup());
@@ -288,8 +290,9 @@ describe('saveReceiptExpenses', () => {
     });
 
     // Spent EUR so far exceeds budget
-    mockExpenseSumByCategory.mockReturnValue(15);
-    convertCurrency.mockReturnValue(15);
+    mockExpenseCurrencyTotals.mockReturnValue([
+      { category: 'Продукты', amount: 15, currency: 'EUR', eur_amount: 15 },
+    ]);
 
     await saveReceiptExpenses(TEST_PHOTO_QUEUE_ID, TEST_GROUP_ID, TEST_USER_ID);
 
@@ -314,8 +317,9 @@ describe('saveReceiptExpenses', () => {
     });
 
     // 92 EUR spent out of 100 limit → 92% → warning
-    mockExpenseSumByCategory.mockReturnValue(92);
-    convertCurrency.mockReturnValue(92);
+    mockExpenseCurrencyTotals.mockReturnValue([
+      { category: 'Продукты', amount: 92, currency: 'EUR', eur_amount: 92 },
+    ]);
 
     await saveReceiptExpenses(TEST_PHOTO_QUEUE_ID, TEST_GROUP_ID, TEST_USER_ID);
 
@@ -335,8 +339,9 @@ describe('saveReceiptExpenses', () => {
     });
 
     // 50 EUR spent out of 100 → 50% → no warning
-    mockExpenseSumByCategory.mockReturnValue(50);
-    convertCurrency.mockReturnValue(50);
+    mockExpenseCurrencyTotals.mockReturnValue([
+      { category: 'Продукты', amount: 50, currency: 'EUR', eur_amount: 50 },
+    ]);
 
     await saveReceiptExpenses(TEST_PHOTO_QUEUE_ID, TEST_GROUP_ID, TEST_USER_ID);
 
@@ -524,8 +529,10 @@ describe('saveExpenseBatch', () => {
         month: '2024-01',
       };
     });
-    mockExpenseSumByCategory.mockReturnValue(150);
-    convertCurrency.mockReturnValue(150);
+    mockExpenseCurrencyTotals.mockReturnValue([
+      { category: 'Продукты', amount: 150, currency: 'EUR', eur_amount: 150 },
+      { category: 'Транспорт', amount: 150, currency: 'EUR', eur_amount: 150 },
+    ]);
 
     await saveExpenseBatch(TEST_USER_ID, TEST_GROUP_ID, [10, 11]);
 

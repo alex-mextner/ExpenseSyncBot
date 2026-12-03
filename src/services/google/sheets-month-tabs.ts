@@ -18,6 +18,12 @@ export interface BudgetRow {
 
 const MONTH_TAB_HEADERS = ['Category', 'Limit', 'Currency'];
 
+interface SheetReadOptions {
+  signal?: AbortSignal;
+  /** Destructive sync must never interpret an unavailable source as empty. */
+  strict?: boolean;
+}
+
 /**
  * Check if a monthly budget tab (e.g. "Mar") exists in the spreadsheet
  */
@@ -25,17 +31,25 @@ export async function monthTabExists(
   conn: GoogleConn,
   spreadsheetId: string,
   month: MonthAbbr,
+  options?: SheetReadOptions,
 ): Promise<boolean> {
   try {
+    options?.signal?.throwIfAborted();
     const auth = authClient(conn);
     const sheets = google.sheets({ version: 'v4', auth });
     const spreadsheet = await withSheetsRetry(
-      () => sheets.spreadsheets.get({ spreadsheetId }),
+      () =>
+        options?.signal
+          ? sheets.spreadsheets.get({ spreadsheetId }, { signal: options.signal })
+          : sheets.spreadsheets.get({ spreadsheetId }),
       `monthTabExists ${month}`,
+      options?.signal ? { signal: options.signal } : undefined,
     );
+    options?.signal?.throwIfAborted();
     return !!spreadsheet.data.sheets?.find((s) => s.properties?.title === month);
   } catch (err) {
     logger.error({ err }, `[SHEETS] monthTabExists failed for ${month}`);
+    if (options?.strict || options?.signal?.aborted) throw err;
     return false;
   }
 }
@@ -151,19 +165,23 @@ export async function readMonthBudget(
   conn: GoogleConn,
   spreadsheetId: string,
   month: MonthAbbr,
+  options?: SheetReadOptions,
 ): Promise<BudgetRow[]> {
+  options?.signal?.throwIfAborted();
   const auth = authClient(conn);
   const sheets = google.sheets({ version: 'v4', auth });
 
   try {
+    const request = { spreadsheetId, range: `${month}!A2:C` };
     const response = await withSheetsRetry(
       () =>
-        sheets.spreadsheets.values.get({
-          spreadsheetId,
-          range: `${month}!A2:C`,
-        }),
+        options?.signal
+          ? sheets.spreadsheets.values.get(request, { signal: options.signal })
+          : sheets.spreadsheets.values.get(request),
       `readMonthBudget ${month}`,
+      options?.signal ? { signal: options.signal } : undefined,
     );
+    options?.signal?.throwIfAborted();
 
     const rows = response.data.values ?? [];
     return rows
@@ -176,6 +194,7 @@ export async function readMonthBudget(
       .filter((r) => r.category && !Number.isNaN(r.limit));
   } catch (err) {
     logger.error({ err }, `[SHEETS] readMonthBudget failed for ${month}`);
+    if (options?.strict || options?.signal?.aborted) throw err;
     return [];
   }
 }

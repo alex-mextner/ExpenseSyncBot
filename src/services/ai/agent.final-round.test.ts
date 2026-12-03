@@ -59,14 +59,15 @@ describe('ExpenseBotAgent', () => {
       // is a separate aiStreamRound call — the first two request tool calls, the third
       // returns the final answer. With mocks there is no real wall-clock delay, so this
       // guards that the tool loop completes across rounds and the agent returns the text.
-      mockAiStreamRound
-        .mockImplementationOnce(async () => makeToolCallResult('get_expenses'))
-        .mockImplementationOnce(async () => makeToolCallResult('calculate'))
-        .mockImplementationOnce(async (_opts, callbacks) => {
-          const text = 'Final answer after 3 rounds';
-          callbacks.onTextDelta?.(text);
-          return makeTextResult(text);
-        });
+      mockExecuteTool
+        .mockResolvedValueOnce({
+          success: true,
+          output: 'Period: 2026-10-01 to 2026-10-31\nTotal: 100.00 EUR',
+        })
+        .mockResolvedValueOnce({ success: true, output: '100 EUR' });
+      mockToolCallRound('get_expenses', '{"period":"last_month","summary_only":true}');
+      mockToolCallRound('calculate', '{"expression":"100 EUR","target_currency":"EUR"}');
+      mockStreamReturn(['100 EUR']);
 
       const result = await agent.run(
         'How much did I spend last month?',
@@ -74,7 +75,7 @@ describe('ExpenseBotAgent', () => {
         mockBot as unknown as import('gramio').Bot,
       );
 
-      expect(result).toContain('Final answer after 3 rounds');
+      expect(result).toBe('100 EUR');
       expect(mockAiStreamRound).toHaveBeenCalledTimes(3);
       expect(mockExecuteTool).toHaveBeenCalledTimes(2);
     });
@@ -116,6 +117,8 @@ describe('ExpenseBotAgent', () => {
      */
     function mockEndlessToolCalls(finalText: string) {
       const answeredBy: Array<{ provider: string; excluded: readonly string[] }> = [];
+      // Nearby RSD inputs share the same rounded quote, so the no-new-results stall still applies.
+      mockExecuteTool.mockResolvedValue({ success: true, output: '0.85 EUR' });
       let n = 0;
       mockAiStreamRound.mockImplementation(async (opts, callbacks) => {
         const excluded = opts.excludeProviders ?? [];
@@ -123,7 +126,10 @@ describe('ExpenseBotAgent', () => {
         answeredBy.push({ provider, excluded });
         if (opts.toolChoice !== 'none') {
           n++;
-          const args = JSON.stringify({ expression: `${n} RSD`, target_currency: 'EUR' });
+          const args = JSON.stringify({
+            expression: `${100 + n / 100} RSD`,
+            target_currency: 'EUR',
+          });
           callbacks.onToolCallStart?.('calculate');
           return {
             text: '',
@@ -166,7 +172,7 @@ describe('ExpenseBotAgent', () => {
 
     it('forces one final round with tool calls forbidden once the stall ladder runs out, and returns its text', async () => {
       const mentionAgent = new ExpenseBotAgent('key', makeCtx({ isMention: true }));
-      const answeredBy = mockEndlessToolCalls('Итого: 1 000 EUR');
+      const answeredBy = mockEndlessToolCalls('0.85 EUR');
 
       const result = await mentionAgent.run(
         'Сумма по категориям в евро',
@@ -174,7 +180,7 @@ describe('ExpenseBotAgent', () => {
         mockBot as unknown as Bot,
       );
 
-      expect(result).toBe('Итого: 1 000 EUR');
+      expect(result).toBe('0.85 EUR');
       const lastOpts = getLastCallOpts();
       // Tools stay declared (the history holds tool calls) but tool_choice forbids new ones.
       expect(lastOpts.toolChoice).toBe('none');
@@ -195,22 +201,30 @@ describe('ExpenseBotAgent', () => {
 
     it('never runs a tool call the forced final round returns despite tool_choice none, and logs it', async () => {
       // A provider that ignores tool_choice 'none' must not get a tool executed past the cap.
+      const calculated = '2001.00 EUR';
+      mockExecuteTool.mockResolvedValue({ success: true, output: calculated });
       let n = 0;
       mockAiStreamRound.mockImplementation(async (opts, callbacks) => {
         n++;
         if (opts.toolChoice === 'none') {
-          callbacks.onTextDelta?.('Итого: 2001 EUR');
-          return { ...makeToolCallResult('add_expense'), text: 'Итого: 2001 EUR' };
+          callbacks.onTextDelta?.(calculated);
+          return { ...makeToolCallResult('add_expense'), text: calculated };
         }
         return {
           ...makeToolCallResult('calculate'),
-          toolCalls: [{ id: `c${n}`, name: 'calculate', arguments: `{"expression":"${n}"}` }],
+          toolCalls: [
+            {
+              id: `c${n}`,
+              name: 'calculate',
+              arguments: `{"expression":"${2001 - n} EUR + ${n} EUR"}`,
+            },
+          ],
         };
       });
 
       const result = await agent.run('сумма в евро', [], mockBot as unknown as Bot);
 
-      expect(result).toBe('Итого: 2001 EUR');
+      expect(result).toBe(calculated);
       expect(mockExecuteTool.mock.calls.map((c) => c[0])).not.toContain('add_expense');
       expect(mockExecuteTool).toHaveBeenCalledTimes(11);
       expect(logMock.warn).toHaveBeenCalledWith(
@@ -278,21 +292,26 @@ describe('ExpenseBotAgent', () => {
       expect(mockBot.api.deleteMessage).toHaveBeenCalled();
     });
 
-    it('shows the failure message for a non-mention [SKIP] after a write tool ran', async () => {
+    it('retains the saved receipt for a non-mention [SKIP] after a write tool ran', async () => {
       // A write changed data — the user must see a reply, never a silent change.
-      mockToolCallRound('add_expense', '{"amount":100}');
+      const receipt = 'Expense added: 100.00 RSD (EUR 0.85 EUR) in Еда on 2026-11-15. ID: 41';
+      mockExecuteTool.mockResolvedValueOnce({ success: true, output: receipt });
+      mockToolCallRound('add_expense', '{"amount":100,"currency":"RSD","category":"Еда"}');
       mockStreamReturn(['[SKIP]']);
 
       const result = await agent.run('100 еда', [], mockBot as unknown as Bot);
 
-      expect(result).toBe(NO_ANSWER_MESSAGE);
+      expect(result).toContain(receipt);
+      expect(result).not.toContain(NO_ANSWER_MESSAGE);
       expect(mockBot.api.deleteMessage).not.toHaveBeenCalled();
     });
 
     it('remembers a write from an attempt that failed and was retried — no silent [SKIP] after it', async () => {
       // Attempt 1 adds the expense, then the provider fails; the retry only reads and skips.
       mockIsRetryableError.mockReturnValue(true);
-      mockToolCallRound('add_expense', '{"amount":100}');
+      const receipt = 'Expense added: 100.00 RSD (EUR 0.85 EUR) in Еда on 2026-11-15. ID: 41';
+      mockExecuteTool.mockResolvedValueOnce({ success: true, output: receipt });
+      mockToolCallRound('add_expense', '{"amount":100,"currency":"RSD","category":"Еда"}');
       mockAiStreamRound.mockImplementationOnce(async () => {
         throw Object.assign(new Error('Server error'), { status: 500 });
       });
@@ -302,7 +321,8 @@ describe('ExpenseBotAgent', () => {
       const result = await agent.run('100 еда', [], mockBot as unknown as Bot);
 
       expect(mockExecuteTool.mock.calls.map((c) => c[0])).toEqual(['add_expense', 'get_expenses']);
-      expect(result).toBe(NO_ANSWER_MESSAGE);
+      expect(result).toContain(receipt);
+      expect(result).not.toContain(NO_ANSWER_MESSAGE);
       expect(mockBot.api.deleteMessage).not.toHaveBeenCalled();
       expect(logMock.warn).toHaveBeenCalledWith(expect.stringContaining('retrying'));
     });
@@ -350,11 +370,14 @@ describe('ExpenseBotAgent', () => {
 
     it('re-executes a read tool after a mutating tool changed the data', async () => {
       mockToolCallRound('get_budgets', '{"month":"2026-10"}');
-      mockToolCallRound('set_budget', '{"category":"Еда","amount":100}');
+      mockToolCallRound(
+        'set_budget',
+        '{"category":"Еда","amount":100,"currency":"EUR","month":"2026-10"}',
+      );
       mockToolCallRound('get_budgets', '{"month":"2026-10"}');
       mockStreamReturn(['Бюджет обновлён']);
 
-      await agent.run('поставь бюджет', [], mockBot as unknown as Bot);
+      await agent.run('Поставь бюджет Еда 100 EUR за октябрь 2026.', [], mockBot as unknown as Bot);
 
       expect(mockExecuteTool.mock.calls.map((c) => c[0])).toEqual([
         'get_budgets',
@@ -420,12 +443,13 @@ describe('ExpenseBotAgent', () => {
       });
     });
 
-    it('a failed forced final round shows the failure message instead of redoing every tool', async () => {
+    it('a failed forced final round preserves saved receipts instead of redoing every tool', async () => {
       mockIsRetryableError.mockReturnValue(true);
       // Each add_expense adds a new row (new result), so nothing stalls and the 40-round cap ends the run.
-      mockExecuteTool.mockImplementation(async (_name, input) => ({
+      let saved = 0;
+      mockExecuteTool.mockImplementation(async () => ({
         success: true,
-        output: `added ${JSON.stringify(input)}`,
+        output: `Expense added: 1.00 RSD (EUR 0.01 EUR) in Еда on 2026-11-15. ID: ${++saved}`,
       }));
       let n = 0;
       mockAiStreamRound.mockImplementation(async (opts) => {
@@ -434,13 +458,24 @@ describe('ExpenseBotAgent', () => {
         n++;
         return {
           ...makeToolCallResult('add_expense'),
-          toolCalls: [{ id: `c${n}`, name: 'add_expense', arguments: `{"n":${n}}` }],
+          toolCalls: [
+            {
+              id: `c${n}`,
+              name: 'add_expense',
+              arguments: `{"amount":1,"currency":"RSD","category":"Еда","comment":"expense ${n}"}`,
+            },
+          ],
         };
       });
 
-      const result = await agent.run('добавь всё', [], mockBot as unknown as Bot);
+      const result = await agent.run(
+        'Добавь 40 расходов на еду по 1 RSD.',
+        [],
+        mockBot as unknown as Bot,
+      );
 
-      expect(result).toBe(NO_ANSWER_MESSAGE);
+      for (let id = 1; id <= 40; id++) expect(result).toContain(`ID: ${id}`);
+      expect(result).not.toContain(NO_ANSWER_MESSAGE);
       expect(mockExecuteTool).toHaveBeenCalledTimes(40);
       expect(logMock.warn).toHaveBeenCalled();
     });
@@ -449,7 +484,7 @@ describe('ExpenseBotAgent', () => {
       ['an AbortError', () => Object.assign(new Error('aborted'), { name: 'AbortError' })],
       // The round can also end with a provider error right as the deadline fires.
       ['a retryable 503', () => Object.assign(new Error('unavailable'), { status: 503 })],
-    ])('a run-deadline abort during the forced final round ending in %s surfaces the timeout without a replay', async (_label, roundError) => {
+    ])('a run-deadline abort during the forced final round ending in %s preserves receipts and records the timeout without a replay', async (_label, roundError) => {
       // Capture the run-deadline timer (RUN_DEADLINE_MS, 240 s) so the test can fire it mid-round.
       const deadlineHandlers: Array<() => void> = [];
       const realSetTimeout = globalThis.setTimeout;
@@ -465,9 +500,10 @@ describe('ExpenseBotAgent', () => {
           ? { kind: 'timeout', userMessage: '⏳ Время ожидания истекло. Попробуй ещё раз.' }
           : { kind: 'generic', userMessage: '❌ Ошибка AI. Попробуй позже.' },
       );
-      mockExecuteTool.mockImplementation(async (_name, input) => ({
+      let saved = 0;
+      mockExecuteTool.mockImplementation(async () => ({
         success: true,
-        output: `added ${JSON.stringify(input)}`,
+        output: `Expense added: 1.00 RSD (EUR 0.01 EUR) in Еда on 2026-11-15. ID: ${++saved}`,
       }));
       let n = 0;
       mockAiStreamRound.mockImplementation(async (opts) => {
@@ -478,15 +514,24 @@ describe('ExpenseBotAgent', () => {
         n++;
         return {
           ...makeToolCallResult('add_expense'),
-          toolCalls: [{ id: `c${n}`, name: 'add_expense', arguments: `{"n":${n}}` }],
+          toolCalls: [
+            {
+              id: `c${n}`,
+              name: 'add_expense',
+              arguments: `{"amount":1,"currency":"RSD","category":"Еда","comment":"expense ${n}"}`,
+            },
+          ],
         };
       });
 
-      const { AgentError } = await import('../../errors');
-      const error = await agent.run('добавь всё', [], mockBot as unknown as Bot).catch((e) => e);
+      const result = await agent.run(
+        'Добавь 40 расходов на еду по 1 RSD.',
+        [],
+        mockBot as unknown as Bot,
+      );
 
-      expect(error).toBeInstanceOf(AgentError);
-      expect((error as InstanceType<typeof AgentError>).userMessage).toContain('ожидания');
+      for (let id = 1; id <= 40; id++) expect(result).toContain(`ID: ${id}`);
+      expect(result).not.toContain('Ошибка AI');
       // No replay: 40 tool rounds + the forced round, every add_expense ran once.
       expect(mockAiStreamRound).toHaveBeenCalledTimes(41);
       expect(mockExecuteTool).toHaveBeenCalledTimes(40);
