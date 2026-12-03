@@ -672,26 +672,35 @@ describe('render_table', () => {
   const table = '| Категория | Сумма |\n|---|--:|\n| Еда | 5 000 RSD |';
 
   test('hands title, markdown and caption to sendTable', async () => {
-    const sendTable = mock(() => Promise.resolve());
+    const sendTable = mock(async () => true);
+    const tablePublicationGuard = () => true;
     const result = await executeTool(
       'render_table',
       { title: 'Расходы', markdown: table, caption: 'за март' },
-      { ...ctx, sendTable },
+      { ...ctx, sendTable, tablePublicationGuard },
     );
-    expect(result).toEqual({ success: true, output: 'Таблица будет отправлена в чат.' });
-    expect(sendTable).toHaveBeenCalledWith({
-      title: 'Расходы',
-      markdown: table,
-      caption: 'за март',
+    expect(result).toEqual({
+      success: true,
+      output: 'Таблица отправлена в чат.',
+      dataChanged: false,
     });
+    expect(sendTable).toHaveBeenCalledWith(
+      {
+        title: 'Расходы',
+        markdown: table,
+        caption: 'за март',
+      },
+      tablePublicationGuard,
+    );
   });
 
   test('rejects markdown without a table and sends nothing', async () => {
-    const sendTable = mock(() => Promise.resolve());
+    const sendTable = mock(async () => true);
+    const tablePublicationGuard = () => true;
     const result = await executeTool(
       'render_table',
       { title: 'Расходы', markdown: 'just text' },
-      { ...ctx, sendTable },
+      { ...ctx, sendTable, tablePublicationGuard },
     );
     expect(result.success).toBe(false);
     expect(result.error).toContain('Invalid markdown table');

@@ -166,7 +166,7 @@ describe('buildPreTableMessages', () => {
 
 describe('sendTableMessage', () => {
   it('sends a rich message and nothing else when Telegram accepts it', async () => {
-    await sendTableMessage({ title: 'T', markdown: TABLE });
+    await sendTableMessage({ title: 'T', markdown: TABLE }, () => true);
     expect(sendRichMessage).toHaveBeenCalledTimes(1);
     expect(sendRichMessage.mock.calls[0]?.[0].blocks[1]?.type).toBe('table');
     expect(sendMessage).not.toHaveBeenCalled();
@@ -176,14 +176,14 @@ describe('sendTableMessage', () => {
 
   it('falls back to <pre> messages when Telegram rejects the rich message', async () => {
     sendRichMessage.mockImplementation(() => Promise.resolve(null));
-    await sendTableMessage({ title: 'T', markdown: TABLE });
+    await sendTableMessage({ title: 'T', markdown: TABLE }, () => true);
     expect(sendMessage).toHaveBeenCalledTimes(1);
     expect(sendMessage.mock.calls[0]?.[0]).toContain('<pre>');
     expect(logMock.warn).toHaveBeenCalledTimes(1);
   });
 
   it('sends a table over 20 columns as <pre> without trying a rich message', async () => {
-    await sendTableMessage({ title: 'T', markdown: wideTable(21) });
+    await sendTableMessage({ title: 'T', markdown: wideTable(21) }, () => true);
     expect(sendRichMessage).not.toHaveBeenCalled();
     expect(sendMessage).toHaveBeenCalledTimes(1);
     expect(sendMessage.mock.calls[0]?.[0]).toContain('c20');

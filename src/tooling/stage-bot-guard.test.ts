@@ -21,7 +21,7 @@ const renovate: Account = { login: 'renovate[bot]', type: 'Bot' };
 const githubActions: Account = { login: 'github-actions[bot]', type: 'Bot' };
 
 interface PullRequestEvent {
-  action: 'opened' | 'reopened' | 'synchronize' | 'closed';
+  action: 'opened' | 'reopened' | 'synchronize' | 'ready_for_review' | 'closed';
   headRepo: string;
   author: Account;
   sender: Account;
@@ -82,6 +82,7 @@ describe('stage-bot job guard', () => {
     ['opened', human],
     ['reopened', human],
     ['synchronize', human],
+    ['ready_for_review', human],
     ['closed', human],
     // closing runs no PR code (teardown + restart from main), whoever closes it
     ['closed', githubActions],

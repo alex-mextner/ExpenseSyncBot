@@ -2,7 +2,7 @@
  * Budget tools: get_budgets, set_budget and delete_budget (single and batch).
  * Shared mocks live in tool-executor.test-support.ts.
  */
-import { beforeEach, describe, expect, test } from 'bun:test';
+import { afterEach, beforeEach, describe, expect, setSystemTime, test } from 'bun:test';
 import { makeExpense } from '../../test-utils/fixtures';
 import {
   ctx,
@@ -115,7 +115,11 @@ describe('get_budgets batch', () => {
 });
 
 describe('get_budgets enriched output', () => {
-  beforeEach(resetAllMocks);
+  beforeEach(() => {
+    resetAllMocks();
+    setSystemTime(new Date('2026-11-15T12:00:00Z'));
+  });
+  afterEach(() => setSystemTime());
 
   test('current month shows EMA-based burn rate and projected total from spendingAnalytics', async () => {
     const now = new Date();
@@ -157,6 +161,7 @@ describe('get_budgets enriched output', () => {
           daily_burn_rate: 15.5,
           projected_total: 465,
           projected_overshoot: -35,
+          forecast_available: true,
           runway_days: 19.4,
           status: 'warning',
         },
@@ -171,7 +176,7 @@ describe('get_budgets enriched output', () => {
     expect(result.output).toContain('465.00');
     expect(result.output).toContain('runway:');
     expect(result.output).toContain('19d');
-    expect(result.output).toContain('Grand Total:');
+    expect(result.output).toContain('Total for listed budgets:');
   });
 
   test('past month does not show burn rate details', async () => {
@@ -196,7 +201,7 @@ describe('get_budgets enriched output', () => {
     expect(result.output).not.toContain('runway:');
   });
 
-  test('grand total shows inline percentage without synthetic budget object', async () => {
+  test('listed-budget total shows inline percentage without synthetic budget object', async () => {
     const now = new Date();
     const currentMonth = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}`;
 
@@ -239,8 +244,8 @@ describe('get_budgets enriched output', () => {
 
     const result = await executeTool('get_budgets', { month: currentMonth }, ctx);
     expect(result.success).toBe(true);
-    // Grand Total: 150 / 500 = 30%
-    expect(result.output).toContain('Grand Total:');
+    // Total for listed budgets: 150 / 500 = 30%
+    expect(result.output).toContain('Total for listed budgets:');
     expect(result.output).toContain('30%');
   });
 });

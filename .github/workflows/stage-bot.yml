@@ -2,7 +2,7 @@ name: Stage Bot
 
 on:
   pull_request:
-    types: [opened, reopened, synchronize, closed]
+    types: [opened, reopened, synchronize, ready_for_review, closed]
 
 # Least-privilege default for GITHUB_TOKEN. The typecheck/lint/test jobs need read
 # access to clone the repo; the `stage-bot` job overrides this with its own
@@ -69,9 +69,37 @@ jobs:
       cancel-in-progress: false
 
     permissions:
+      contents: read
+      actions: read
       pull-requests: write
 
     steps:
+      - name: Check out the qualification helper in the runner workspace
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          # This workflow's exact implementation, isolated from both live checkouts.
+          ref: ${{ github.workflow_sha }}
+          path: stage-qualification-tools-${{ github.run_id }}-${{ github.run_attempt }}
+          persist-credentials: false
+          submodules: false
+
+      - name: Qualify stage source before changing the live checkout
+        id: qualification
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          GH_EVENT_ACTION: ${{ github.event.action }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          helper="$GITHUB_WORKSPACE/stage-qualification-tools-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT/scripts/check-stage-classifier-qualification.py"
+          python3 "$helper" qualify --repository "$REPO" --pr-number "$PR_NUMBER" \
+            --event-action "$GH_EVENT_ACTION" --expected-head "$HEAD_SHA" \
+            --output "$RUNNER_TEMP/stage-qualification-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT.json" \
+            --github-output "$GITHUB_OUTPUT"
+
       # codeql[actions/untrusted-checkout/medium]
       # Justified: this step deploys the PR's own commit to the stage bot on the home server; that is
       # the job's purpose. The trust boundary is the job-level `if:` above (same-repository PRs by
@@ -83,6 +111,11 @@ jobs:
         shell: bash {0}
         env:
           ADMIN_CHAT_ID: ${{ secrets.BOT_ADMIN_CHAT_ID }}
+          GH_TOKEN: ${{ github.token }}
+          QUALIFIED_TARGET_SHA: ${{ steps.qualification.outputs.target_sha }}
+          QUALIFICATION_FILE: ${{ steps.qualification.outputs.decision_path }}
+          QUALIFICATION_SHA256: ${{ steps.qualification.outputs.decision_sha256 }}
+          QUALIFICATION_HELPER: ${{ steps.qualification.outputs.helper_path }}
           REPO: ${{ github.repository }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
           PR_TITLE: ${{ github.event.pull_request.title }}
@@ -116,6 +149,10 @@ jobs:
             else
               echo "::warning::$LOCK_LIB is missing: this stage deploy runs without the host deploy lock"
             fi
+
+            # The target may have changed during the existing 40-minute host-lock wait.
+            python3 "$QUALIFICATION_HELPER" recheck --decision "$QUALIFICATION_FILE" \
+              --decision-sha256 "$QUALIFICATION_SHA256"
 
             # The runner SIGKILLs every process still carrying this job's tracking id when
             # the job ends ("Terminate orphan process"); pm2 would hand it to the stage bot.
@@ -234,15 +271,18 @@ jobs:
             if [ "$GH_EVENT_ACTION" = "closed" ]; then
               echo "🛑 PR closed — tearing down worktree and restarting stage bot from main..."
 
+              # Update only to the main commit whose exact source was qualified.
+              cd "$MAIN_DIR"
+              git fetch origin "$QUALIFIED_TARGET_SHA"
+              test "$(git branch --show-current)" = main
+              git diff --quiet --ignore-submodules=untracked
+              git diff --cached --quiet
+              git merge-base --is-ancestor HEAD "$QUALIFIED_TARGET_SHA"
+              git merge --ff-only "$QUALIFIED_TARGET_SHA"
+              test "$(git rev-parse HEAD)" = "$QUALIFIED_TARGET_SHA"
               if [ -d "$WORKTREE" ]; then
-                cd "$MAIN_DIR"
                 git worktree remove "$WORKTREE" --force 2>/dev/null || true
               fi
-
-              # Ensure main is up to date before we switch the stage bot to it.
-              cd "$MAIN_DIR"
-              git fetch origin main
-              git pull origin main || true
               install_checkout
 
               start_stage_bot "$MAIN_DIR"
@@ -255,15 +295,15 @@ jobs:
 
             cd "$MAIN_DIR"
             # GitHub serves any reachable commit by SHA, even if the branch moved on.
-            git fetch origin "$HEAD_SHA"
+            git fetch origin "$QUALIFIED_TARGET_SHA"
 
             if [ ! -d "$WORKTREE" ]; then
               echo "📁 Creating worktree..."
-              git worktree add --detach "$WORKTREE" "$HEAD_SHA"
+              git worktree add --detach "$WORKTREE" "$QUALIFIED_TARGET_SHA"
             else
               echo "🔄 Updating worktree..."
               cd "$WORKTREE"
-              git reset --hard "$HEAD_SHA"
+              git reset --hard "$QUALIFIED_TARGET_SHA"
             fi
 
             cd "$WORKTREE"
@@ -274,7 +314,7 @@ jobs:
             $PM2 list
 
       - name: Comment on PR with stage bot link
-        if: github.event.action != 'closed'
+        if: success() && steps.deploy.outcome == 'success' && github.event.action != 'closed'
         uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b # v7.1.0
         env:
           # Via env, not template expansion: branch names may contain backticks/${} that would inject JS.
@@ -309,7 +349,7 @@ jobs:
             }
 
       - name: Comment PR closed
-        if: github.event.action == 'closed'
+        if: success() && steps.deploy.outcome == 'success' && github.event.action == 'closed'
         uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b # v7.1.0
         with:
           script: |

@@ -27,11 +27,26 @@ describe('stage-bot.yml untrusted-checkout suppression', () => {
     expect(text).toContain('Justified:');
   });
 
-  test('the suppression reason holds: the script fetches and resets to the pinned head sha only', () => {
+  test('the suppression reason holds: the script fetches and resets to the pinned qualified target only', () => {
+    const qualificationIndex = lines.findIndex(
+      (line) => line.trim() === '- name: Qualify stage source before changing the live checkout',
+    );
+    expect(qualificationIndex).toBeGreaterThan(0);
+    expect(qualificationIndex).toBeLessThan(stepIndex);
+    const qualification = lines.slice(qualificationIndex, stepIndex).join('\n');
+    expect(qualification).toContain('id: qualification');
+    expect(qualification).toMatch(/HEAD_SHA: \$\{\{ github\.event\.pull_request\.head\.sha \}\}/);
+    expect(qualification).toContain(
+      '--event-action "$GH_EVENT_ACTION" --expected-head "$HEAD_SHA"',
+    );
+
     const script = lines.slice(stepIndex).join('\n');
-    expect(script).toContain('git fetch origin "$HEAD_SHA"');
-    expect(script).toContain('git worktree add --detach "$WORKTREE" "$HEAD_SHA"');
-    expect(script).toContain('git reset --hard "$HEAD_SHA"');
+    expect(script).toMatch(
+      /QUALIFIED_TARGET_SHA: \$\{\{ steps\.qualification\.outputs\.target_sha \}\}/,
+    );
+    expect(script).toContain('git fetch origin "$QUALIFIED_TARGET_SHA"');
+    expect(script).toContain('git worktree add --detach "$WORKTREE" "$QUALIFIED_TARGET_SHA"');
+    expect(script).toContain('git reset --hard "$QUALIFIED_TARGET_SHA"');
   });
 });
 

@@ -1,12 +1,17 @@
 /** Spending analytics — computes financial snapshots with trends, anomalies, and budget burn rates */
+import Big from 'big.js';
 import { format, getDaysInMonth, startOfMonth, subDays, subMonths } from 'date-fns';
-import { BASE_CURRENCY, type CurrencyCode } from '../../config/constants';
+import { BASE_CURRENCY, type CurrencyCode, getCurrencyPrecision } from '../../config/constants';
 import { database } from '../../database';
 import type { Budget } from '../../database/types';
-import { convertCurrency } from '../currency/converter';
+import { normalizeCategoryName } from '../../utils/fuzzy-search';
+import { convertCurrency, convertCurrencyBig } from '../currency/converter';
+import { sumExpensesInCurrency, sumExpensesInCurrencyBig } from '../currency/totals';
 import {
   buildCategoryProfiles,
   buildIntervalProfiles,
+  forecastHistoryUnavailableReason,
+  forecastUnavailableReason,
   passesActivityGate,
   projectCategory,
 } from './forecast-core';
@@ -15,6 +20,7 @@ import { analyzeCategory } from './ta/analyzer';
 import { categoryCorrelation } from './ta/pattern';
 import type { CorrelationResult } from './ta/types';
 import type {
+  AdviceDisplayAmounts,
   BudgetBurnRate,
   BudgetUtilization,
   CategoryAnomaly,
@@ -137,7 +143,18 @@ function projectOneCategory(
     lastTxDay: number | undefined;
     intervalProfile: IntervalProfile | undefined;
   },
-): CategoryProjection {
+): CategoryProjection | null {
+  if (
+    forecastUnavailableReason(
+      cat.tx_count,
+      daysElapsed,
+      daysInMonth,
+      history.profile,
+      history.intervalProfile,
+    )
+  ) {
+    return null;
+  }
   const daysSinceLastTx =
     history.lastTxDay !== undefined ? daysElapsed - history.lastTxDay : undefined;
   const projected = projectCategory(
@@ -151,7 +168,7 @@ function projectOneCategory(
 
   let budgetLimitEur: number | null = null;
   let willExceed = false;
-  if (budget) {
+  if (budget && budget.limit > 0) {
     budgetLimitEur = convertCurrency(budget.limit, budget.currency as CurrencyCode, BASE_CURRENCY);
     willExceed = projected > budgetLimitEur;
   }
@@ -209,7 +226,7 @@ interface MonthProgress {
 
 /** Per-category inputs for one budget's burn-rate computation (amounts in EUR). */
 interface CategorySpendInputs {
-  spentEur: number;
+  spent: number;
   txCount: number;
   profileEur: CategoryProfile | null;
   lastTxDay: number | undefined;
@@ -248,30 +265,53 @@ function computeBudgetBurnRate(
   inputs: CategorySpendInputs,
 ): BudgetBurnRate {
   const { dayOfMonth, daysInMonth, daysElapsed, daysRemaining } = month;
-  const { spentEur, txCount, profileEur, lastTxDay, intervalProfile } = inputs;
+  const { spent, txCount, profileEur, lastTxDay, intervalProfile } = inputs;
   const currency = budget.currency as CurrencyCode;
-  // Convert EUR spent to budget currency for comparison
-  const spent = convertCurrency(spentEur, BASE_CURRENCY, currency);
 
-  const dailyBurnRate = daysElapsed > 0 ? Math.round((spent / daysElapsed) * 100) / 100 : 0;
+  const precision = getCurrencyPrecision(currency);
+  const dailyBurnRate = daysElapsed > 0 ? new Big(spent).div(daysElapsed) : new Big(0);
 
-  // Profile is in EUR — convert EMA to budget currency for projection
+  // Historical profiles are in EUR: all monetary inputs must match native current spending.
+  const convertHistory = (value: number) =>
+    convertCurrencyBig(new Big(value), BASE_CURRENCY, currency).toNumber();
   const profile: CategoryProfile | null = profileEur
     ? {
         ...profileEur,
-        ema: convertCurrency(profileEur.ema, BASE_CURRENCY, currency),
+        ema: convertHistory(profileEur.ema),
+        ...(profileEur.monthlyTotals
+          ? { monthlyTotals: profileEur.monthlyTotals.map(convertHistory) }
+          : {}),
       }
     : null;
-
-  // Activity gate: skip projection if not enough transactions
-  const hasEnoughActivity = passesActivityGate(txCount, daysElapsed, daysInMonth, profile);
+  const nativeInterval = intervalProfile
+    ? { ...intervalProfile, avgAmount: convertHistory(intervalProfile.avgAmount) }
+    : undefined;
+  const unavailableReason = forecastUnavailableReason(
+    txCount,
+    daysElapsed,
+    daysInMonth,
+    profile,
+    nativeInterval,
+  );
+  const forecastAvailable = unavailableReason === undefined;
   const daysSinceLastTx = lastTxDay !== undefined ? dayOfMonth - lastTxDay : undefined;
-  const projectedTotal = hasEnoughActivity
-    ? projectCategory(spent, daysElapsed, daysInMonth, profile, daysSinceLastTx, intervalProfile)
+  const projectedTotal = forecastAvailable
+    ? projectCategory(
+        spent,
+        daysElapsed,
+        daysInMonth,
+        profile,
+        daysSinceLastTx,
+        nativeInterval,
+        precision,
+      )
     : spent;
 
-  const projectedOvershoot = projectedTotal - budget.limit_amount;
-  const runwayDays = dailyBurnRate > 0 ? (budget.limit_amount - spent) / dailyBurnRate : Infinity;
+  const projectedOvershoot = new Big(projectedTotal).minus(budget.limit_amount);
+  // Divide once so a repeating daily rate cannot move runway below a rounding boundary.
+  const runwayDays = dailyBurnRate.gt(0)
+    ? new Big(budget.limit_amount).minus(spent).times(daysElapsed).div(spent).round(1).toNumber()
+    : 999;
 
   return {
     category: budget.category,
@@ -280,10 +320,12 @@ function computeBudgetBurnRate(
     currency,
     days_elapsed: daysElapsed,
     days_remaining: daysRemaining,
-    daily_burn_rate: Math.round(dailyBurnRate * 100) / 100,
-    projected_total: Math.round(projectedTotal * 100) / 100,
-    projected_overshoot: Math.round(projectedOvershoot * 100) / 100,
-    runway_days: runwayDays === Infinity ? 999 : Math.round(runwayDays * 10) / 10,
+    daily_burn_rate: dailyBurnRate.round(precision).toNumber(),
+    projected_total: new Big(projectedTotal).round(precision).toNumber(),
+    projected_overshoot: projectedOvershoot.round(precision).toNumber(),
+    forecast_available: forecastAvailable,
+    ...(unavailableReason ? { forecast_unavailable_reason: unavailableReason } : {}),
+    runway_days: runwayDays,
     status: classifyBurnStatus(
       spent,
       budget.limit_amount,
@@ -319,7 +361,7 @@ export class SpendingAnalytics {
     const budgets = database.budgets.getAllBudgetsForMonth(groupId, currentMonthStr);
     const categoryTotals = database.expenses.getCategoryTotals(groupId, currentMonthStart, today);
 
-    return {
+    const snapshot: FinancialSnapshot = {
       burnRates: this.computeBurnRates(
         groupId,
         now,
@@ -363,6 +405,78 @@ export class SpendingAnalytics {
         categoryTotals,
       ),
     };
+    snapshot.adviceDisplay = this.computeAdviceDisplay(
+      groupId,
+      now,
+      currentMonthStart,
+      today,
+      snapshot.anomalies,
+    );
+    return snapshot;
+  }
+
+  /** Keep response amounts in the group currency without changing EUR analytical signals. */
+  private computeAdviceDisplay(
+    groupId: number,
+    now: Date,
+    monthStart: string,
+    today: string,
+    anomalies: readonly CategoryAnomaly[],
+  ): AdviceDisplayAmounts {
+    const currency = database.groups.findById(groupId)?.default_currency ?? BASE_CURRENCY;
+    const rounded = (amount: Big) =>
+      amount.round(getCurrencyPrecision(currency), Big.roundHalfUp).toNumber();
+    const current = database.expenses.getCategoryCurrencyTotals(groupId, monthStart, today);
+    const recent = database.expenses.getCategoryCurrencyTotals(
+      groupId,
+      format(subDays(now, 6), 'yyyy-MM-dd'),
+      today,
+    );
+    const earlier = database.expenses.getCategoryCurrencyTotals(
+      groupId,
+      format(subDays(now, 13), 'yyyy-MM-dd'),
+      format(subDays(now, 7), 'yyyy-MM-dd'),
+    );
+    const historyByMonth = anomalies.length
+      ? Array.from({ length: 3 }, (_, index) => {
+          const nextMonth = subMonths(startOfMonth(now), index);
+          return database.expenses.getCategoryCurrencyTotals(
+            groupId,
+            format(subMonths(nextMonth, 1), 'yyyy-MM-dd'),
+            format(subDays(nextMonth, 1), 'yyyy-MM-dd'),
+          );
+        })
+      : [];
+
+    return {
+      currency,
+      month_total: rounded(sumExpensesInCurrencyBig(current, currency)),
+      week_total: rounded(sumExpensesInCurrencyBig(recent, currency)),
+      anomalies: anomalies.flatMap(({ category }) => {
+        const activeMonths = historyByMonth
+          .map((rows) => rows.filter((row) => row.category === category))
+          .filter((rows) => rows.length > 0);
+        if (!activeMonths.length) return [];
+        return [
+          {
+            category,
+            current_month_total: rounded(
+              sumExpensesInCurrencyBig(
+                current.filter((row) => row.category === category),
+                currency,
+              ),
+            ),
+            avg_3_month: rounded(
+              sumExpensesInCurrencyBig(activeMonths.flat(), currency).div(activeMonths.length),
+            ),
+          },
+        ];
+      }),
+      velocity: {
+        period_1_daily_avg: rounded(sumExpensesInCurrencyBig(earlier, currency).div(7)),
+        period_2_daily_avg: rounded(sumExpensesInCurrencyBig(recent, currency).div(7)),
+      },
+    };
   }
 
   /**
@@ -389,10 +503,9 @@ export class SpendingAnalytics {
 
     const categoryTotals =
       prefetchedCategoryTotals ?? database.expenses.getCategoryTotals(groupId, monthStart, today);
-    const categorySpentEur: Record<string, number> = {};
+    const currencyTotals = database.expenses.getCategoryCurrencyTotals(groupId, monthStart, today);
     const categoryTxCount: Record<string, number> = {};
     for (const ct of categoryTotals) {
-      categorySpentEur[ct.category] = ct.total;
       categoryTxCount[ct.category] = ct.tx_count;
     }
 
@@ -418,7 +531,10 @@ export class SpendingAnalytics {
 
       results.push(
         computeBudgetBurnRate(budget, month, {
-          spentEur: categorySpentEur[budget.category] || 0,
+          spent: sumExpensesInCurrency(
+            currencyTotals.filter((row) => row.category === budget.category),
+            budget.currency,
+          ),
           txCount: categoryTxCount[budget.category] || 0,
           profileEur: categoryProfiles.get(budget.category) ?? null,
           lastTxDay: lastTxByCategory[budget.category],
@@ -721,7 +837,7 @@ export class SpendingAnalytics {
   }
 
   /**
-   * Budget utilization rate (total budget vs total spent)
+   * Utilization of positive category limits; disabled and unbudgeted categories stay in factual totals.
    */
   protected computeBudgetUtilization(
     groupId: number,
@@ -730,33 +846,39 @@ export class SpendingAnalytics {
     today: string,
     prefetchedBudgets?: Budget[],
   ): BudgetUtilization | null {
-    const budgets =
-      prefetchedBudgets ?? database.budgets.getAllBudgetsForMonth(groupId, currentMonth);
+    const budgets = (
+      prefetchedBudgets ?? database.budgets.getAllBudgetsForMonth(groupId, currentMonth)
+    ).filter((budget) => budget.limit_amount > 0);
     if (budgets.length === 0) return null;
 
-    // Sum all budgets in EUR
-    let totalBudgetEur = 0;
-    for (const budget of budgets) {
-      const limitEur = convertCurrency(
-        budget.limit_amount,
-        budget.currency as CurrencyCode,
-        BASE_CURRENCY,
-      );
-      totalBudgetEur += limitEur;
-    }
-
-    const totalSpentEur = database.expenses.getTotalEurForRange(groupId, monthStart, today);
-
-    const remaining = totalBudgetEur - totalSpentEur;
-    const utilizationPercent = totalBudgetEur > 0 ? (totalSpentEur / totalBudgetEur) * 100 : 0;
-    const remainingPercent = totalBudgetEur > 0 ? (remaining / totalBudgetEur) * 100 : 0;
+    const currency = database.groups.findById(groupId)?.default_currency ?? BASE_CURRENCY;
+    const categories = [...new Set(budgets.map((budget) => budget.category))];
+    const categorySet = new Set(categories.map(normalizeCategoryName));
+    const totalBudget = budgets
+      .reduce(
+        (sum, budget) =>
+          sum.plus(convertCurrencyBig(new Big(budget.limit_amount), budget.currency, currency)),
+        new Big(0),
+      )
+      .round(getCurrencyPrecision(currency))
+      .toNumber();
+    // Preserve each stored decimal before summing: SQLite SUM can cross an FX rounding boundary.
+    const categoryExpenses = database.expenses
+      .findByDateRange(groupId, monthStart, today, -1)
+      .filter((expense) => categorySet.has(normalizeCategoryName(expense.category)));
+    const totalSpent = sumExpensesInCurrency(categoryExpenses, currency);
+    const remaining = new Big(totalBudget).minus(totalSpent).toNumber();
+    const percentage = (amount: number) =>
+      totalBudget > 0 ? new Big(amount).div(totalBudget).times(100).round(1).toNumber() : 0;
 
     return {
-      total_budget: Math.round(totalBudgetEur * 100) / 100,
-      total_spent: Math.round(totalSpentEur * 100) / 100,
-      remaining: Math.round(remaining * 100) / 100,
-      utilization_percent: Math.round(utilizationPercent * 10) / 10,
-      remaining_percent: Math.round(remainingPercent * 10) / 10,
+      currency,
+      categories,
+      total_budget: totalBudget,
+      total_spent: totalSpent,
+      remaining,
+      utilization_percent: percentage(totalSpent),
+      remaining_percent: percentage(remaining),
     };
   }
 
@@ -830,6 +952,22 @@ export class SpendingAnalytics {
 
     const categoryProfiles = profiles ?? this.getCategoryProfiles(groupId, now);
     const overallProfile = buildOverallProfile(categoryProfiles);
+    const currentCatTotals =
+      prefetchedCategoryTotals ?? database.expenses.getCategoryTotals(groupId, monthStart, today);
+    // Every profile entering this monthly aggregate needs support, including inactive categories.
+    // Current categories also need history; stable cycles remain available in budget forecasts.
+    if (
+      [...categoryProfiles.values()].some((profile) => forecastHistoryUnavailableReason(profile)) ||
+      currentCatTotals.some((category) =>
+        forecastHistoryUnavailableReason(categoryProfiles.get(category.category) ?? null),
+      )
+    ) {
+      return null;
+    }
+    const totalTxCount = currentCatTotals.reduce((sum, category) => sum + category.tx_count, 0);
+    if (forecastUnavailableReason(totalTxCount, daysElapsed, daysInMonth, overallProfile)) {
+      return null;
+    }
     const projectedTotal = projectCategory(currentTotal, daysElapsed, daysInMonth, overallProfile);
 
     // Get last month total for comparison
@@ -849,9 +987,7 @@ export class SpendingAnalytics {
 
     const confidence = projectionConfidence(daysElapsed);
 
-    // Category projections — with stall detection and interval-based projection
-    const currentCatTotals =
-      prefetchedCategoryTotals ?? database.expenses.getCategoryTotals(groupId, monthStart, today);
+    // Category projections share the same support/activity gates as budget forecasts.
     const budgets =
       prefetchedBudgets ?? database.budgets.getAllBudgetsForMonth(groupId, currentMonth);
     const budgetMap: Record<string, { limit: number; currency: string }> = {};
@@ -862,13 +998,20 @@ export class SpendingAnalytics {
     const { lastTxByCategory, intervalProfiles } =
       projectionCtx ?? this.getProjectionContext(groupId, now, monthStart, today);
 
-    const categoryProjections: CategoryProjection[] = currentCatTotals.map((cat) =>
-      projectOneCategory(cat, budgetMap[cat.category], daysElapsed, daysInMonth, {
-        profile: categoryProfiles.get(cat.category) ?? null,
-        lastTxDay: lastTxByCategory[cat.category],
-        intervalProfile: intervalProfiles.get(cat.category),
-      }),
-    );
+    const categoryProjections: CategoryProjection[] = currentCatTotals.flatMap((cat) => {
+      const projection = projectOneCategory(
+        cat,
+        budgetMap[cat.category],
+        daysElapsed,
+        daysInMonth,
+        {
+          profile: categoryProfiles.get(cat.category) ?? null,
+          lastTxDay: lastTxByCategory[cat.category],
+          intervalProfile: intervalProfiles.get(cat.category),
+        },
+      );
+      return projection ? [projection] : [];
+    });
 
     // Sort by projected descending
     categoryProjections.sort((a, b) => b.projected - a.projected);

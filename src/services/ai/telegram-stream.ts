@@ -5,6 +5,11 @@
 import type { Bot } from 'gramio';
 import { TelegramError } from 'gramio';
 import {
+  callWithPreparedText,
+  TextDeliveryCancelledError,
+  type TextMethod,
+} from '../../bot/telegram-text-boundary';
+import {
   escapeHtml,
   neutralizeHtml,
   processThinkTags,
@@ -175,11 +180,13 @@ export class TelegramStreamWriter {
   private pendingIndicators: string[] = []; // in-flight steps
   private workLog: string[] = []; // finished ✅/❌ steps of every round, display-safe
   private remainingChunks: string[] = []; // answer parts after the first message
+  private finalDeliveryGuard: (() => boolean) | undefined;
   private typingInterval: ReturnType<typeof setInterval> | null = null;
 
   constructor(
     private bot: Bot,
     private chatId: number,
+    private readonly holdAnswer = false,
   ) {
     // Send placeholder; sendOrEdit will edit it in-place instead of creating a new message,
     // which prevents double-message race when the API call resolves after streaming begins.
@@ -223,6 +230,7 @@ export class TelegramStreamWriter {
     this.toolLabel = null;
     this.pendingIndicators = [];
     this.remainingChunks = [];
+    this.finalDeliveryGuard = undefined;
   }
 
   /**
@@ -262,7 +270,7 @@ export class TelegramStreamWriter {
   private async flushNow(): Promise<void> {
     try {
       // Display: work log (if any tool started) on top, then the streamed text with a typing mark
-      const text = processThinkTags(this.fullText);
+      const text = this.holdAnswer ? '' : processThinkTags(this.fullText);
       const log = this.workLogFor(text.length);
       const bodyLimit = log
         ? MAX_MESSAGE_LENGTH - WORK_LOG_GAP.length - log.length
@@ -270,7 +278,7 @@ export class TelegramStreamWriter {
       let body = this.truncateForTelegram(text, bodyLimit) || '⏳';
       // Append "..." to indicate the AI is still writing.
       // Skip if truncateForTelegram already added "..." (truncation) or if text is empty (placeholder).
-      if (this.fullText && !/\.{3}(<\/[a-z]+>)*$/i.test(body)) {
+      if (text && !/\.{3}(<\/[a-z]+>)*$/i.test(body)) {
         body += '...';
       }
 
@@ -339,7 +347,13 @@ export class TelegramStreamWriter {
    * blank answer, or the marker next to other text, is then a failed answer, not a choice.
    * Otherwise the user sees NO_ANSWER_MESSAGE, never a message made only of tool status lines.
    */
-  async finalize({ allowSilence = false }: { allowSilence?: boolean } = {}): Promise<void> {
+  async finalize({
+    allowSilence = false,
+    ensureDelivery = false,
+  }: {
+    allowSilence?: boolean;
+    ensureDelivery?: boolean;
+  } = {}): Promise<void> {
     this.stopTyping();
     this.toolLabel = null;
     // A streaming edit still in flight would land over the final message
@@ -358,7 +372,18 @@ export class TelegramStreamWriter {
     }
     // Save clean text for chat history before adding UI chrome
     this.historyText = response;
+    if (this.holdAnswer && !ensureDelivery) return;
 
+    const finalMessage = this.prepareFinalMessage(response);
+    const guard = ensureDelivery ? this.finalDeliveryGuard : undefined;
+    await this.sendOrEdit(finalMessage, guard);
+    if (ensureDelivery && this.lastSentText !== finalMessage) {
+      await this.ensureFinalDelivery(finalMessage, guard);
+    }
+  }
+
+  /** Prepare every answer chunk without cutting any answer text. */
+  private prepareFinalMessage(response: string): string {
     const answer = response.replace(/\n{3,}/g, '\n\n').trim();
     const log = this.workLogFor(answer.length);
     const firstLimit = log
@@ -373,7 +398,43 @@ export class TelegramStreamWriter {
     // No cut by HTML length: the chunk is already within the limit, and Telegram counts the
     // parsed text — escaping `&` as `&amp;` must not cost the answer its tail.
     const firstHtml = this.truncateForTelegram(first, Number.POSITIVE_INFINITY);
-    await this.sendOrEdit(log ? `${log}${WORK_LOG_GAP}${firstHtml}` : firstHtml);
+    return log ? `${log}${WORK_LOG_GAP}${firstHtml}` : firstHtml;
+  }
+
+  private async ensureFinalDelivery(finalMessage: string, guard?: () => boolean): Promise<void> {
+    // A held answer has never been visible. A terminal edit failure needs one fresh send;
+    // propagate its failure so callers cannot record an undelivered receipt as answered.
+    const previous = this.sentMessageId;
+    this.sentMessageId = null;
+    try {
+      await this.deliverHtml(finalMessage, guard);
+      this.markSent(finalMessage);
+    } catch (err) {
+      try {
+        await this.handleSendError(err, finalMessage, guard);
+      } finally {
+        // Cancellation also restores the placeholder for a new truthful receipt fallback.
+        if (this.lastSentText !== finalMessage) this.sentMessageId = previous;
+      }
+      if (this.lastSentText !== finalMessage) throw err;
+    }
+    if (previous && previous !== this.sentMessageId) {
+      await this.bot.api
+        .deleteMessage({ chat_id: this.chatId, message_id: previous })
+        .catch(() => {});
+    }
+  }
+
+  /** Publish only after the caller has checked the complete candidate against tool evidence. */
+  async publish(guard?: () => boolean): Promise<void> {
+    this.finalDeliveryGuard = guard;
+    await this.finalize({ ensureDelivery: true });
+  }
+
+  /** A separate best-effort notice; acknowledged answer chunks stay untouched. */
+  async reportPartialDelivery(message: string): Promise<void> {
+    this.stopTyping();
+    await this.sendFailure({ chat_id: this.chatId, text: message });
   }
 
   /**
@@ -451,23 +512,52 @@ export class TelegramStreamWriter {
    * Send the answer parts that did not fit into the first message (see finalize()).
    */
   async sendRemainingChunks(): Promise<void> {
-    for (const chunk of this.remainingChunks) {
+    const guard = this.finalDeliveryGuard;
+    while (this.remainingChunks.length > 0) {
+      const chunk = this.remainingChunks[0];
+      if (chunk === undefined) return;
       try {
-        await this.bot.api.sendMessage({
-          chat_id: this.chatId,
-          text: chunk,
-          parse_mode: 'HTML',
-        });
+        await this.deliverContinuation(chunk, guard);
+        this.remainingChunks.shift();
       } catch (err) {
         logger.error({ err }, '[STREAM] Failed to send chunk');
+        throw err;
       }
+    }
+  }
+
+  /** Continuations are fresh messages; recovery must never overwrite the first acknowledged part. */
+  private async deliverContinuation(chunk: string, guard?: () => boolean): Promise<void> {
+    const send = (text: string, html: boolean) =>
+      this.callForFinalText('sendMessage', text, guard, () =>
+        this.bot.api.sendMessage({
+          chat_id: this.chatId,
+          text,
+          ...(html ? { parse_mode: 'HTML' as const } : {}),
+        }),
+      );
+    try {
+      await send(chunk, true);
+    } catch (error) {
+      if (error instanceof TextDeliveryCancelledError) throw error;
+      if (!(error instanceof TelegramError)) throw error;
+      if (error.code === 429) {
+        const retryAfter = error.payload?.retry_after ?? 5;
+        logger.warn({ retryAfter }, '[STREAM] Continuation rate limited, retrying once');
+        await new Promise((resolve) => setTimeout(resolve, retryAfter * 1000));
+        await send(chunk, true);
+        return;
+      }
+      if (!error.message.includes("can't parse entities")) throw error;
+      logger.warn('[STREAM] Continuation HTML parse error, falling back to plain text');
+      await send(stripAllHtml(chunk), false);
     }
   }
 
   /**
    * Send or edit the Telegram message with error handling and cooldown tracking
    */
-  private async sendOrEdit(text: string): Promise<void> {
+  private async sendOrEdit(text: string, guard?: () => boolean): Promise<void> {
     if (text === this.lastSentText) return;
 
     try {
@@ -478,10 +568,10 @@ export class TelegramStreamWriter {
         this.sentMessageId = placeholderId;
       }
 
-      await this.deliverHtml(text);
+      await this.deliverHtml(text, guard);
       this.markSent(text);
     } catch (err) {
-      await this.handleSendError(err, text);
+      await this.handleSendError(err, text, guard);
     }
   }
 
@@ -489,22 +579,38 @@ export class TelegramStreamWriter {
    * Edit the streamed message in place, or send a new one when there is none yet
    * (placeholder creation failed).
    */
-  private async deliverHtml(text: string): Promise<void> {
+  private async deliverHtml(text: string, guard?: () => boolean): Promise<void> {
     if (this.sentMessageId) {
-      await this.bot.api.editMessageText({
-        chat_id: this.chatId,
-        message_id: this.sentMessageId,
-        text,
-        parse_mode: 'HTML',
-      });
+      const messageId = this.sentMessageId;
+      await this.callForFinalText('editMessageText', text, guard, () =>
+        this.bot.api.editMessageText({
+          chat_id: this.chatId,
+          message_id: messageId,
+          text,
+          parse_mode: 'HTML',
+        }),
+      );
       return;
     }
-    const sent = await this.bot.api.sendMessage({
-      chat_id: this.chatId,
-      text,
-      parse_mode: 'HTML',
-    });
+    const sent = await this.callForFinalText('sendMessage', text, guard, () =>
+      this.bot.api.sendMessage({
+        chat_id: this.chatId,
+        text,
+        parse_mode: 'HTML',
+      }),
+    );
     this.sentMessageId = sent.message_id;
+  }
+
+  /** Capture this candidate's guard, including across every actual API wait or retry. */
+  private callForFinalText<T>(
+    method: TextMethod,
+    text: string,
+    guard: (() => boolean) | undefined,
+    call: () => Promise<T>,
+  ): Promise<T> {
+    const prepareText = guard ? () => (guard() ? text : null) : undefined;
+    return callWithPreparedText(this.bot, method, prepareText, call);
   }
 
   /** `text` is on screen (or Telegram says it already was): the next identical flush is skipped. */
@@ -520,32 +626,38 @@ export class TelegramStreamWriter {
   }
 
   /** Route a failed send/edit: rate limit, harmless "not modified", bad HTML, or a real error. */
-  private async handleSendError(err: unknown, text: string): Promise<void> {
+  private async handleSendError(err: unknown, text: string, guard?: () => boolean): Promise<void> {
+    if (err instanceof TextDeliveryCancelledError) throw err;
     if (!(err instanceof TelegramError)) {
       this.recordUpdateError(err);
       return;
     }
     if (err.code === 429) {
-      await this.retryAfterRateLimit(err.payload?.retry_after ?? 5, text);
+      await this.retryAfterRateLimit(err.payload?.retry_after ?? 5, text, guard);
     } else if (err.message.includes('message is not modified')) {
       this.markSent(text);
     } else if (err.message.includes("can't parse entities")) {
       logger.warn('[STREAM] HTML parse error, falling back to plain text');
-      await this.sendPlainTextFallback(text);
+      await this.sendPlainTextFallback(text, guard);
     } else {
       this.recordUpdateError(err);
     }
   }
 
   /** Wait out Telegram's retry_after (default 5 s), then retry the delivery once. */
-  private async retryAfterRateLimit(retryAfter: number, text: string): Promise<void> {
+  private async retryAfterRateLimit(
+    retryAfter: number,
+    text: string,
+    guard?: () => boolean,
+  ): Promise<void> {
     logger.error({ retryAfter }, '[STREAM] Rate limited, retrying after delay');
     await new Promise((resolve) => setTimeout(resolve, retryAfter * 1000));
     // Retry once — rate limiter middleware will also delay the call
     try {
-      await this.deliverHtml(text);
+      await this.deliverHtml(text, guard);
       this.markSent(text);
     } catch (retryErr) {
+      if (retryErr instanceof TextDeliveryCancelledError) throw retryErr;
       logger.error({ err: retryErr }, '[STREAM] Retry after 429 also failed');
       this.lastErrorTime = Date.now();
     }
@@ -555,25 +667,31 @@ export class TelegramStreamWriter {
    * Fallback: strip HTML and send/edit as plain text when HTML parsing fails.
    * This prevents the bot from freezing when Telegram rejects malformed HTML.
    */
-  private async sendPlainTextFallback(htmlText: string): Promise<void> {
+  private async sendPlainTextFallback(htmlText: string, guard?: () => boolean): Promise<void> {
     const plainText = stripAllHtml(htmlText);
     try {
       if (this.sentMessageId) {
-        await this.bot.api.editMessageText({
-          chat_id: this.chatId,
-          message_id: this.sentMessageId,
-          text: plainText,
-        });
+        const messageId = this.sentMessageId;
+        await this.callForFinalText('editMessageText', plainText, guard, () =>
+          this.bot.api.editMessageText({
+            chat_id: this.chatId,
+            message_id: messageId,
+            text: plainText,
+          }),
+        );
       } else {
-        const sent = await this.bot.api.sendMessage({
-          chat_id: this.chatId,
-          text: plainText,
-        });
+        const sent = await this.callForFinalText('sendMessage', plainText, guard, () =>
+          this.bot.api.sendMessage({
+            chat_id: this.chatId,
+            text: plainText,
+          }),
+        );
         this.sentMessageId = sent.message_id;
       }
       this.lastSentText = htmlText;
       this.lastFlushTime = Date.now();
     } catch (fallbackErr) {
+      if (fallbackErr instanceof TextDeliveryCancelledError) throw fallbackErr;
       logger.error({ err: fallbackErr }, '[STREAM] Plain text fallback also failed');
       this.lastErrorTime = Date.now();
     }

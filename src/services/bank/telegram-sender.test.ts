@@ -563,6 +563,7 @@ describe('sendRichMessage', () => {
   test('sends the rich message to the context chat', async () => {
     const recorded: Array<Record<string, unknown>> = [];
     initSender({
+      preRequest: () => {},
       api: {
         sendRichMessage: async (params: Record<string, unknown>) => {
           recorded.push(params);
@@ -571,7 +572,9 @@ describe('sendRichMessage', () => {
       },
     } as unknown as BotInstance);
 
-    const result = await withChatContext(-1003, null, () => sendRichMessage(richMessage));
+    const result = await withChatContext(-1003, null, () =>
+      sendRichMessage(richMessage, () => true),
+    );
 
     expect(result?.message_id).toBe(7);
     expect(recorded).toEqual([{ chat_id: -1003, rich_message: richMessage }]);
@@ -580,6 +583,7 @@ describe('sendRichMessage', () => {
   test('retries once on 429', async () => {
     let calls = 0;
     initSender({
+      preRequest: () => {},
       api: {
         sendRichMessage: async () => {
           calls++;
@@ -589,7 +593,7 @@ describe('sendRichMessage', () => {
       },
     } as unknown as BotInstance);
 
-    const result = await inContext(() => sendRichMessage(richMessage));
+    const result = await inContext(() => sendRichMessage(richMessage, () => true));
 
     expect(result?.message_id).toBe(8);
     expect(calls).toBe(2);
@@ -597,6 +601,7 @@ describe('sendRichMessage', () => {
 
   test('returns null and logs when Telegram rejects it', async () => {
     initSender({
+      preRequest: () => {},
       api: {
         sendRichMessage: async () => {
           throw new Error('Bad Request: can not parse rich message');
@@ -604,7 +609,7 @@ describe('sendRichMessage', () => {
       },
     } as unknown as BotInstance);
 
-    const result = await inContext(() => sendRichMessage(richMessage));
+    const result = await inContext(() => sendRichMessage(richMessage, () => true));
 
     expect(result).toBeNull();
     expect(logMock.warn).toHaveBeenCalledWith(expect.anything(), 'sendRichMessage failed');

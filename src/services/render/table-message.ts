@@ -218,16 +218,24 @@ export function buildPreTableMessages(
  * Send the table to the current chat context: a native rich table when it fits and Telegram
  * accepts it, otherwise the <pre> fallback.
  */
-export async function sendTableMessage(input: TableMessageInput): Promise<void> {
+export async function sendTableMessage(
+  input: TableMessageInput,
+  isCurrent: () => boolean,
+): Promise<boolean> {
+  if (typeof isCurrent !== 'function' || !isCurrent()) return false;
   const tokens = marked.lexer(input.markdown);
   const richMessage = buildRichTableMessage(input, tokens);
-  if (richMessage && (await sendRichMessage(richMessage))) return;
+  if (richMessage && (await sendRichMessage(richMessage, isCurrent))) return true;
+  if (!isCurrent()) return false;
 
   logger.warn(
     { title: input.title, fitsRichLimits: richMessage !== null },
     'render_table: sending the table as <pre> text',
   );
   for (const text of buildPreTableMessages(input, tokens)) {
-    await sendMessage(text);
+    if (!isCurrent()) return false;
+    const sent = await sendMessage(text, { prepareText: () => (isCurrent() ? text : null) });
+    if (!sent) return false;
   }
+  return true;
 }

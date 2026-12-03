@@ -11,6 +11,7 @@
 import { mock } from 'bun:test';
 import type { Budget, Category, Expense, Group } from '../../database/types';
 import { mockDatabase } from '../../test-utils/mocks/database';
+import type { BudgetDeleteResult } from '../budget-manager';
 import type { AgentContext } from './types';
 
 // ── Mock database ────────────────────────────────────────────────────
@@ -194,6 +195,13 @@ mock.module('../../database', () => ({
 
 // Mock Google Sheets (used by sync/write tools)
 mock.module('../google/sheets', () => ({
+  googleConn: (group: Pick<Group, 'google_refresh_token' | 'oauth_client'>) => {
+    if (!group.google_refresh_token) throw new Error('Group has no Google refresh token');
+    return {
+      refreshToken: group.google_refresh_token,
+      oauthClient: group.oauth_client,
+    };
+  },
   readExpensesFromSheet: mock(() => Promise.resolve({ expenses: [], errors: [] })),
   appendExpenseRow: mock(() => Promise.resolve()),
   hasBudgetSheet: mock(() => Promise.resolve(false)),
@@ -213,8 +221,8 @@ mock.module('../expense-recorder', () => ({
 
 // Mock BudgetManager (used by set_budget and delete_budget tools)
 export const mockBudgetManagerSet = mock(() => Promise.resolve({ sheetsSynced: false }));
-export const mockBudgetManagerDelete = mock(() =>
-  Promise.resolve({ deleted: true, sheetsSynced: false, resolvedCategory: undefined }),
+export const mockBudgetManagerDelete = mock(
+  (): Promise<BudgetDeleteResult> => Promise.resolve({ deleted: true, sheetsSynced: false }),
 );
 mock.module('../budget-manager', () => ({
   getBudgetManager: () => ({
@@ -224,7 +232,9 @@ mock.module('../budget-manager', () => ({
 }));
 
 // Mock budget sync — prevents dynamic import from pulling in sheets
-export const mockEnsureFreshBudgets = mock(() => Promise.resolve());
+export const mockEnsureFreshBudgets = mock(
+  (): Promise<boolean | undefined> => Promise.resolve(undefined),
+);
 export const mockSilentSyncBudgets = mock(() => Promise.resolve(0));
 mock.module('../../bot/services/budget-sync', () => ({
   ensureFreshBudgets: mockEnsureFreshBudgets,
@@ -244,7 +254,13 @@ mock.module('../analytics/spending-analytics', () => ({
 }));
 
 // Import after mocks are set up
-export { executeTool } from './tool-executor';
+const { executeTool: executeActualTool } = await import('./tool-executor');
+/** Isolated handler fixtures explicitly supply authority; agent suites verify its derivation. */
+export const executeTool = (
+  name: string,
+  input: Parameters<typeof executeActualTool>[1],
+  ctx: AgentContext,
+) => executeActualTool(name, input, ctx, () => null);
 
 // ── Fixtures ─────────────────────────────────────────────────────────
 
@@ -283,9 +299,7 @@ export function resetAllMocks() {
   mockBudgetManagerSet.mockReset();
   mockBudgetManagerSet.mockReturnValue(Promise.resolve({ sheetsSynced: false }));
   mockBudgetManagerDelete.mockReset();
-  mockBudgetManagerDelete.mockReturnValue(
-    Promise.resolve({ deleted: true, sheetsSynced: false, resolvedCategory: undefined }),
-  );
+  mockBudgetManagerDelete.mockReturnValue(Promise.resolve({ deleted: true, sheetsSynced: false }));
 
   mockRecord.mockReset();
   mockRecord.mockReturnValue(Promise.resolve({ expense: { id: 42 }, eurAmount: 25.5 }));
