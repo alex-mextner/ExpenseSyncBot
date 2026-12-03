@@ -128,6 +128,10 @@ interface EnvConfig {
   OPENROUTER_MODEL: string;
   OPENROUTER_FAST_MODEL: string;
 
+  // Jev approval remains disabled until the reviewed calibration policy passes.
+  JEV_API_KEY: string;
+  AI_GATEWAY_API_KEY: string;
+
   GITHUB_TOKEN: string;
   BOT_ADMIN_CHAT_ID: number | null;
   LARGE_TX_THRESHOLD_EUR: number;
@@ -209,6 +213,9 @@ function validateEnv(): EnvConfig {
       getEnvVariable('OPENROUTER_BASE_URL', false) || 'https://openrouter.ai/api/v1',
     OPENROUTER_MODEL: getEnvVariable('OPENROUTER_MODEL', false),
     OPENROUTER_FAST_MODEL: getEnvVariable('OPENROUTER_FAST_MODEL', false),
+
+    JEV_API_KEY: getEnvVariable('JEV_API_KEY', false) || getEnvVariable('VERCEL_JEV', false),
+    AI_GATEWAY_API_KEY: getEnvVariable('AI_GATEWAY_API_KEY', false),
 
     GITHUB_TOKEN: getEnvVariable('GITHUB_TOKEN', false),
     BOT_ADMIN_CHAT_ID: process.env['BOT_ADMIN_CHAT_ID']

@@ -208,6 +208,7 @@ function parseExpenseRow(
 export async function readExpensesFromSheet(
   conn: GoogleConn,
   spreadsheetId: string,
+  signal?: AbortSignal,
 ): Promise<{
   expenses: SheetRow[];
   errors: MultiCurrencyRowError[];
@@ -216,14 +217,17 @@ export async function readExpensesFromSheet(
   const auth = authClient(conn);
   const sheets = google.sheets({ version: 'v4', auth });
 
+  signal?.throwIfAborted();
+  const request = { spreadsheetId, range: `${SPREADSHEET_CONFIG.sheetName}!A:Z` };
   const response = await withSheetsRetry(
     () =>
-      sheets.spreadsheets.values.get({
-        spreadsheetId,
-        range: `${SPREADSHEET_CONFIG.sheetName}!A:Z`,
-      }),
+      signal
+        ? sheets.spreadsheets.values.get(request, { signal })
+        : sheets.spreadsheets.values.get(request),
     'readExpensesFromSheet',
+    signal ? { signal } : undefined,
   );
+  signal?.throwIfAborted();
 
   const rows = response.data.values || [];
 
