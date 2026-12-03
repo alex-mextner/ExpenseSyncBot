@@ -9,6 +9,8 @@ import { mock } from 'bun:test';
 import { format, subDays, subMonths } from 'date-fns';
 import { BudgetRepository } from '../../database/repositories/budget.repository';
 import { ExpenseRepository } from '../../database/repositories/expense.repository';
+import { GroupRepository } from '../../database/repositories/group.repository';
+import type { BankAccount, BankTransaction } from '../../database/types';
 import { createTestDb } from '../../test-utils/db';
 import { seedGroupAndUser } from '../../test-utils/fixtures';
 
@@ -17,7 +19,13 @@ const mockDatabase: {
   db?: Database;
   expenses?: ExpenseRepository;
   budgets?: BudgetRepository;
-} = {};
+  groups?: GroupRepository;
+  bankAccounts: { findByGroupId: () => BankAccount[] };
+  bankTransactions: { findByGroupId: () => BankTransaction[] };
+} = {
+  bankAccounts: { findByGroupId: () => [] },
+  bankTransactions: { findByGroupId: () => [] },
+};
 
 // Mock the database module so SpendingAnalytics picks up our in-memory repos
 mock.module('../../database', () => ({ database: mockDatabase }));
@@ -36,6 +44,7 @@ export function installAnalyticsFixture(): AnalyticsFixture {
   mockDatabase.db = db;
   mockDatabase.expenses = expenseRepo;
   mockDatabase.budgets = budgetRepo;
+  mockDatabase.groups = new GroupRepository(db);
   return { db, expenseRepo, budgetRepo };
 }
 

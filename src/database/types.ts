@@ -210,6 +210,8 @@ export interface ChatMessage {
   user_id: number;
   role: 'user' | 'assistant';
   content: string;
+  /** Exact authored user text; absent/null legacy entries have no monetary authority. */
+  user_content?: string | null;
   message_thread_id: number | null;
   created_at: string;
 }
@@ -219,6 +221,7 @@ export interface CreateChatMessageData {
   user_id: number;
   role: 'user' | 'assistant';
   content: string;
+  user_content?: string | null;
   message_thread_id?: number | null;
 }
 

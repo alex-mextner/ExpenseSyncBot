@@ -136,7 +136,7 @@
       "type": "table",
       "name": "chat_messages",
       "tbl_name": "chat_messages",
-      "sql": "CREATE TABLE chat_messages (\n            id INTEGER PRIMARY KEY AUTOINCREMENT,\n            group_id INTEGER NOT NULL,\n            user_id INTEGER NOT NULL,\n            role TEXT NOT NULL CHECK(role IN ('user', 'assistant')),\n            content TEXT NOT NULL,\n            created_at TEXT DEFAULT CURRENT_TIMESTAMP, message_thread_id INTEGER,\n            FOREIGN KEY (group_id) REFERENCES groups(id) ON DELETE CASCADE,\n            FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE\n          )"
+      "sql": "CREATE TABLE chat_messages (\n            id INTEGER PRIMARY KEY AUTOINCREMENT,\n            group_id INTEGER NOT NULL,\n            user_id INTEGER NOT NULL,\n            role TEXT NOT NULL CHECK(role IN ('user', 'assistant')),\n            content TEXT NOT NULL,\n            created_at TEXT DEFAULT CURRENT_TIMESTAMP, message_thread_id INTEGER, user_content TEXT,\n            FOREIGN KEY (group_id) REFERENCES groups(id) ON DELETE CASCADE,\n            FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE\n          )"
     },
     {
       "type": "index",
@@ -563,6 +563,198 @@
       "name": "idx_budget_prompts_message",
       "tbl_name": "budget_prompts",
       "sql": "CREATE INDEX idx_budget_prompts_message\n          ON budget_prompts(telegram_message_id)\n        "
+    },
+    {
+      "type": "table",
+      "name": "ai_financial_revisions",
+      "tbl_name": "ai_financial_revisions",
+      "sql": "CREATE TABLE ai_financial_revisions (\n            scope TEXT PRIMARY KEY NOT NULL,\n            version INTEGER NOT NULL DEFAULT 0 CHECK (version >= 0)\n          )"
+    },
+    {
+      "type": "index",
+      "name": "sqlite_autoindex_ai_financial_revisions_1",
+      "tbl_name": "ai_financial_revisions",
+      "sql": null
+    },
+    {
+      "type": "trigger",
+      "name": "ai_financial_revision_expenses_INSERT",
+      "tbl_name": "expenses",
+      "sql": "CREATE TRIGGER ai_financial_revision_expenses_INSERT\n              AFTER INSERT ON main.\"expenses\"\n              BEGIN\n                INSERT INTO ai_financial_revisions (scope, version)\n                SELECT 'group:' || group_id, 1\n                   FROM (SELECT NEW.group_id AS group_id)\n                   WHERE group_id IS NOT NULL\n                ON CONFLICT(scope) DO UPDATE SET version = version + 1;\n              END"
+    },
+    {
+      "type": "trigger",
+      "name": "ai_financial_revision_expenses_UPDATE",
+      "tbl_name": "expenses",
+      "sql": "CREATE TRIGGER ai_financial_revision_expenses_UPDATE\n              AFTER UPDATE ON main.\"expenses\"\n              BEGIN\n                INSERT INTO ai_financial_revisions (scope, version)\n                SELECT 'group:' || group_id, 1\n                   FROM (SELECT OLD.group_id AS group_id UNION SELECT NEW.group_id AS group_id)\n                   WHERE group_id IS NOT NULL\n                ON CONFLICT(scope) DO UPDATE SET version = version + 1;\n              END"
+    },
+    {
+      "type": "trigger",
+      "name": "ai_financial_revision_expenses_DELETE",
+      "tbl_name": "expenses",
+      "sql": "CREATE TRIGGER ai_financial_revision_expenses_DELETE\n              AFTER DELETE ON main.\"expenses\"\n              BEGIN\n                INSERT INTO ai_financial_revisions (scope, version)\n                SELECT 'group:' || group_id, 1\n                   FROM (SELECT OLD.group_id AS group_id)\n                   WHERE group_id IS NOT NULL\n                ON CONFLICT(scope) DO UPDATE SET version = version + 1;\n              END"
+    },
+    {
+      "type": "trigger",
+      "name": "ai_financial_revision_budgets_INSERT",
+      "tbl_name": "budgets",
+      "sql": "CREATE TRIGGER ai_financial_revision_budgets_INSERT\n              AFTER INSERT ON main.\"budgets\"\n              BEGIN\n                INSERT INTO ai_financial_revisions (scope, version)\n                SELECT 'group:' || group_id, 1\n                   FROM (SELECT NEW.group_id AS group_id)\n                   WHERE group_id IS NOT NULL\n                ON CONFLICT(scope) DO UPDATE SET version = version + 1;\n              END"
+    },
+    {
+      "type": "trigger",
+      "name": "ai_financial_revision_budgets_UPDATE",
+      "tbl_name": "budgets",
+      "sql": "CREATE TRIGGER ai_financial_revision_budgets_UPDATE\n              AFTER UPDATE ON main.\"budgets\"\n              BEGIN\n                INSERT INTO ai_financial_revisions (scope, version)\n                SELECT 'group:' || group_id, 1\n                   FROM (SELECT OLD.group_id AS group_id UNION SELECT NEW.group_id AS group_id)\n                   WHERE group_id IS NOT NULL\n                ON CONFLICT(scope) DO UPDATE SET version = version + 1;\n              END"
+    },
+    {
+      "type": "trigger",
+      "name": "ai_financial_revision_budgets_DELETE",
+      "tbl_name": "budgets",
+      "sql": "CREATE TRIGGER ai_financial_revision_budgets_DELETE\n              AFTER DELETE ON main.\"budgets\"\n              BEGIN\n                INSERT INTO ai_financial_revisions (scope, version)\n                SELECT 'group:' || group_id, 1\n                   FROM (SELECT OLD.group_id AS group_id)\n                   WHERE group_id IS NOT NULL\n                ON CONFLICT(scope) DO UPDATE SET version = version + 1;\n              END"
+    },
+    {
+      "type": "trigger",
+      "name": "ai_financial_revision_categories_INSERT",
+      "tbl_name": "categories",
+      "sql": "CREATE TRIGGER ai_financial_revision_categories_INSERT\n              AFTER INSERT ON main.\"categories\"\n              BEGIN\n                INSERT INTO ai_financial_revisions (scope, version)\n                SELECT 'group:' || group_id, 1\n                   FROM (SELECT NEW.group_id AS group_id)\n                   WHERE group_id IS NOT NULL\n                ON CONFLICT(scope) DO UPDATE SET version = version + 1;\n              END"
+    },
+    {
+      "type": "trigger",
+      "name": "ai_financial_revision_categories_UPDATE",
+      "tbl_name": "categories",
+      "sql": "CREATE TRIGGER ai_financial_revision_categories_UPDATE\n              AFTER UPDATE ON main.\"categories\"\n              BEGIN\n                INSERT INTO ai_financial_revisions (scope, version)\n                SELECT 'group:' || group_id, 1\n                   FROM (SELECT OLD.group_id AS group_id UNION SELECT NEW.group_id AS group_id)\n                   WHERE group_id IS NOT NULL\n                ON CONFLICT(scope) DO UPDATE SET version = version + 1;\n              END"
+    },
+    {
+      "type": "trigger",
+      "name": "ai_financial_revision_categories_DELETE",
+      "tbl_name": "categories",
+      "sql": "CREATE TRIGGER ai_financial_revision_categories_DELETE\n              AFTER DELETE ON main.\"categories\"\n              BEGIN\n                INSERT INTO ai_financial_revisions (scope, version)\n                SELECT 'group:' || group_id, 1\n                   FROM (SELECT OLD.group_id AS group_id)\n                   WHERE group_id IS NOT NULL\n                ON CONFLICT(scope) DO UPDATE SET version = version + 1;\n              END"
+    },
+    {
+      "type": "trigger",
+      "name": "ai_financial_revision_groups_INSERT",
+      "tbl_name": "groups",
+      "sql": "CREATE TRIGGER ai_financial_revision_groups_INSERT\n              AFTER INSERT ON main.\"groups\"\n              BEGIN\n                INSERT INTO ai_financial_revisions (scope, version)\n                SELECT 'group:' || group_id, 1\n                   FROM (SELECT NEW.id AS group_id)\n                   WHERE group_id IS NOT NULL\n                ON CONFLICT(scope) DO UPDATE SET version = version + 1;\n              END"
+    },
+    {
+      "type": "trigger",
+      "name": "ai_financial_revision_groups_UPDATE",
+      "tbl_name": "groups",
+      "sql": "CREATE TRIGGER ai_financial_revision_groups_UPDATE\n              AFTER UPDATE ON main.\"groups\"\n              BEGIN\n                INSERT INTO ai_financial_revisions (scope, version)\n                SELECT 'group:' || group_id, 1\n                   FROM (SELECT OLD.id AS group_id UNION SELECT NEW.id AS group_id)\n                   WHERE group_id IS NOT NULL\n                ON CONFLICT(scope) DO UPDATE SET version = version + 1;\n              END"
+    },
+    {
+      "type": "trigger",
+      "name": "ai_financial_revision_groups_DELETE",
+      "tbl_name": "groups",
+      "sql": "CREATE TRIGGER ai_financial_revision_groups_DELETE\n              AFTER DELETE ON main.\"groups\"\n              BEGIN\n                INSERT INTO ai_financial_revisions (scope, version)\n                SELECT 'group:' || group_id, 1\n                   FROM (SELECT OLD.id AS group_id)\n                   WHERE group_id IS NOT NULL\n                ON CONFLICT(scope) DO UPDATE SET version = version + 1;\n              END"
+    },
+    {
+      "type": "trigger",
+      "name": "ai_financial_revision_group_spreadsheets_INSERT",
+      "tbl_name": "group_spreadsheets",
+      "sql": "CREATE TRIGGER ai_financial_revision_group_spreadsheets_INSERT\n              AFTER INSERT ON main.\"group_spreadsheets\"\n              BEGIN\n                INSERT INTO ai_financial_revisions (scope, version)\n                SELECT 'group:' || group_id, 1\n                   FROM (SELECT NEW.group_id AS group_id)\n                   WHERE group_id IS NOT NULL\n                ON CONFLICT(scope) DO UPDATE SET version = version + 1;\n              END"
+    },
+    {
+      "type": "trigger",
+      "name": "ai_financial_revision_group_spreadsheets_UPDATE",
+      "tbl_name": "group_spreadsheets",
+      "sql": "CREATE TRIGGER ai_financial_revision_group_spreadsheets_UPDATE\n              AFTER UPDATE ON main.\"group_spreadsheets\"\n              BEGIN\n                INSERT INTO ai_financial_revisions (scope, version)\n                SELECT 'group:' || group_id, 1\n                   FROM (SELECT OLD.group_id AS group_id UNION SELECT NEW.group_id AS group_id)\n                   WHERE group_id IS NOT NULL\n                ON CONFLICT(scope) DO UPDATE SET version = version + 1;\n              END"
+    },
+    {
+      "type": "trigger",
+      "name": "ai_financial_revision_group_spreadsheets_DELETE",
+      "tbl_name": "group_spreadsheets",
+      "sql": "CREATE TRIGGER ai_financial_revision_group_spreadsheets_DELETE\n              AFTER DELETE ON main.\"group_spreadsheets\"\n              BEGIN\n                INSERT INTO ai_financial_revisions (scope, version)\n                SELECT 'group:' || group_id, 1\n                   FROM (SELECT OLD.group_id AS group_id)\n                   WHERE group_id IS NOT NULL\n                ON CONFLICT(scope) DO UPDATE SET version = version + 1;\n              END"
+    },
+    {
+      "type": "trigger",
+      "name": "ai_financial_revision_recurring_patterns_INSERT",
+      "tbl_name": "recurring_patterns",
+      "sql": "CREATE TRIGGER ai_financial_revision_recurring_patterns_INSERT\n              AFTER INSERT ON main.\"recurring_patterns\"\n              BEGIN\n                INSERT INTO ai_financial_revisions (scope, version)\n                SELECT 'group:' || group_id, 1\n                   FROM (SELECT NEW.group_id AS group_id)\n                   WHERE group_id IS NOT NULL\n                ON CONFLICT(scope) DO UPDATE SET version = version + 1;\n              END"
+    },
+    {
+      "type": "trigger",
+      "name": "ai_financial_revision_recurring_patterns_UPDATE",
+      "tbl_name": "recurring_patterns",
+      "sql": "CREATE TRIGGER ai_financial_revision_recurring_patterns_UPDATE\n              AFTER UPDATE ON main.\"recurring_patterns\"\n              BEGIN\n                INSERT INTO ai_financial_revisions (scope, version)\n                SELECT 'group:' || group_id, 1\n                   FROM (SELECT OLD.group_id AS group_id UNION SELECT NEW.group_id AS group_id)\n                   WHERE group_id IS NOT NULL\n                ON CONFLICT(scope) DO UPDATE SET version = version + 1;\n              END"
+    },
+    {
+      "type": "trigger",
+      "name": "ai_financial_revision_recurring_patterns_DELETE",
+      "tbl_name": "recurring_patterns",
+      "sql": "CREATE TRIGGER ai_financial_revision_recurring_patterns_DELETE\n              AFTER DELETE ON main.\"recurring_patterns\"\n              BEGIN\n                INSERT INTO ai_financial_revisions (scope, version)\n                SELECT 'group:' || group_id, 1\n                   FROM (SELECT OLD.group_id AS group_id)\n                   WHERE group_id IS NOT NULL\n                ON CONFLICT(scope) DO UPDATE SET version = version + 1;\n              END"
+    },
+    {
+      "type": "trigger",
+      "name": "ai_financial_revision_bank_accounts_INSERT",
+      "tbl_name": "bank_accounts",
+      "sql": "CREATE TRIGGER ai_financial_revision_bank_accounts_INSERT\n              AFTER INSERT ON main.\"bank_accounts\"\n              BEGIN\n                INSERT INTO ai_financial_revisions (scope, version)\n                SELECT 'group:' || group_id, 1\n                   FROM (SELECT group_id FROM bank_connections WHERE id = NEW.connection_id)\n                   WHERE group_id IS NOT NULL\n                ON CONFLICT(scope) DO UPDATE SET version = version + 1;\n              END"
+    },
+    {
+      "type": "trigger",
+      "name": "ai_financial_revision_bank_accounts_UPDATE",
+      "tbl_name": "bank_accounts",
+      "sql": "CREATE TRIGGER ai_financial_revision_bank_accounts_UPDATE\n              AFTER UPDATE OF connection_id, title, balance, currency, type, is_excluded ON main.\"bank_accounts\"\n              WHEN OLD.connection_id IS NOT NEW.connection_id OR OLD.title IS NOT NEW.title OR OLD.balance IS NOT NEW.balance OR OLD.currency IS NOT NEW.currency OR OLD.type IS NOT NEW.type OR OLD.is_excluded IS NOT NEW.is_excluded\n              BEGIN\n                INSERT INTO ai_financial_revisions (scope, version)\n                SELECT 'group:' || group_id, 1\n                   FROM (SELECT group_id FROM bank_connections WHERE id = OLD.connection_id UNION SELECT group_id FROM bank_connections WHERE id = NEW.connection_id)\n                   WHERE group_id IS NOT NULL\n                ON CONFLICT(scope) DO UPDATE SET version = version + 1;\n              END"
+    },
+    {
+      "type": "trigger",
+      "name": "ai_financial_revision_bank_accounts_DELETE",
+      "tbl_name": "bank_accounts",
+      "sql": "CREATE TRIGGER ai_financial_revision_bank_accounts_DELETE\n              AFTER DELETE ON main.\"bank_accounts\"\n              BEGIN\n                INSERT INTO ai_financial_revisions (scope, version)\n                SELECT 'group:' || group_id, 1\n                   FROM (SELECT group_id FROM bank_connections WHERE id = OLD.connection_id)\n                   WHERE group_id IS NOT NULL\n                ON CONFLICT(scope) DO UPDATE SET version = version + 1;\n              END"
+    },
+    {
+      "type": "trigger",
+      "name": "ai_financial_revision_bank_transactions_INSERT",
+      "tbl_name": "bank_transactions",
+      "sql": "CREATE TRIGGER ai_financial_revision_bank_transactions_INSERT\n              AFTER INSERT ON main.\"bank_transactions\"\n              BEGIN\n                INSERT INTO ai_financial_revisions (scope, version)\n                SELECT 'group:' || group_id, 1\n                   FROM (SELECT group_id FROM bank_connections WHERE id = NEW.connection_id)\n                   WHERE group_id IS NOT NULL\n                ON CONFLICT(scope) DO UPDATE SET version = version + 1;\n              END"
+    },
+    {
+      "type": "trigger",
+      "name": "ai_financial_revision_bank_transactions_UPDATE",
+      "tbl_name": "bank_transactions",
+      "sql": "CREATE TRIGGER ai_financial_revision_bank_transactions_UPDATE\n              AFTER UPDATE ON main.\"bank_transactions\"\n              BEGIN\n                INSERT INTO ai_financial_revisions (scope, version)\n                SELECT 'group:' || group_id, 1\n                   FROM (SELECT group_id FROM bank_connections WHERE id = OLD.connection_id UNION SELECT group_id FROM bank_connections WHERE id = NEW.connection_id)\n                   WHERE group_id IS NOT NULL\n                ON CONFLICT(scope) DO UPDATE SET version = version + 1;\n              END"
+    },
+    {
+      "type": "trigger",
+      "name": "ai_financial_revision_bank_transactions_DELETE",
+      "tbl_name": "bank_transactions",
+      "sql": "CREATE TRIGGER ai_financial_revision_bank_transactions_DELETE\n              AFTER DELETE ON main.\"bank_transactions\"\n              BEGIN\n                INSERT INTO ai_financial_revisions (scope, version)\n                SELECT 'group:' || group_id, 1\n                   FROM (SELECT group_id FROM bank_connections WHERE id = OLD.connection_id)\n                   WHERE group_id IS NOT NULL\n                ON CONFLICT(scope) DO UPDATE SET version = version + 1;\n              END"
+    },
+    {
+      "type": "trigger",
+      "name": "ai_financial_revision_bank_connections_INSERT",
+      "tbl_name": "bank_connections",
+      "sql": "CREATE TRIGGER ai_financial_revision_bank_connections_INSERT\n              AFTER INSERT ON main.\"bank_connections\"\n              BEGIN\n                INSERT INTO ai_financial_revisions (scope, version)\n                SELECT 'group:' || group_id, 1\n                   FROM (SELECT NEW.group_id AS group_id)\n                   WHERE group_id IS NOT NULL\n                ON CONFLICT(scope) DO UPDATE SET version = version + 1;\n              END"
+    },
+    {
+      "type": "trigger",
+      "name": "ai_financial_revision_bank_connections_UPDATE",
+      "tbl_name": "bank_connections",
+      "sql": "CREATE TRIGGER ai_financial_revision_bank_connections_UPDATE\n              AFTER UPDATE OF id, group_id, bank_name, display_name, status, created_at ON main.\"bank_connections\"\n              WHEN OLD.id IS NOT NEW.id OR OLD.group_id IS NOT NEW.group_id OR OLD.bank_name IS NOT NEW.bank_name OR OLD.display_name IS NOT NEW.display_name OR OLD.status IS NOT NEW.status OR OLD.created_at IS NOT NEW.created_at\n              BEGIN\n                INSERT INTO ai_financial_revisions (scope, version)\n                SELECT 'group:' || group_id, 1\n                   FROM (SELECT OLD.group_id AS group_id UNION SELECT NEW.group_id AS group_id)\n                   WHERE group_id IS NOT NULL\n                ON CONFLICT(scope) DO UPDATE SET version = version + 1;\n              END"
+    },
+    {
+      "type": "trigger",
+      "name": "ai_financial_revision_bank_connections_DELETE",
+      "tbl_name": "bank_connections",
+      "sql": "CREATE TRIGGER ai_financial_revision_bank_connections_DELETE\n              AFTER DELETE ON main.\"bank_connections\"\n              BEGIN\n                INSERT INTO ai_financial_revisions (scope, version)\n                SELECT 'group:' || group_id, 1\n                   FROM (SELECT OLD.group_id AS group_id)\n                   WHERE group_id IS NOT NULL\n                ON CONFLICT(scope) DO UPDATE SET version = version + 1;\n              END"
+    },
+    {
+      "type": "trigger",
+      "name": "ai_financial_revision_merchant_rules_INSERT",
+      "tbl_name": "merchant_rules",
+      "sql": "CREATE TRIGGER ai_financial_revision_merchant_rules_INSERT\n              AFTER INSERT ON main.\"merchant_rules\"\n              BEGIN\n                INSERT INTO ai_financial_revisions (scope, version)\n                VALUES ('global:merchant_rules', 1)\n                ON CONFLICT(scope) DO UPDATE SET version = version + 1;\n              END"
+    },
+    {
+      "type": "trigger",
+      "name": "ai_financial_revision_merchant_rules_UPDATE",
+      "tbl_name": "merchant_rules",
+      "sql": "CREATE TRIGGER ai_financial_revision_merchant_rules_UPDATE\n              AFTER UPDATE ON main.\"merchant_rules\"\n              BEGIN\n                INSERT INTO ai_financial_revisions (scope, version)\n                VALUES ('global:merchant_rules', 1)\n                ON CONFLICT(scope) DO UPDATE SET version = version + 1;\n              END"
+    },
+    {
+      "type": "trigger",
+      "name": "ai_financial_revision_merchant_rules_DELETE",
+      "tbl_name": "merchant_rules",
+      "sql": "CREATE TRIGGER ai_financial_revision_merchant_rules_DELETE\n              AFTER DELETE ON main.\"merchant_rules\"\n              BEGIN\n                INSERT INTO ai_financial_revisions (scope, version)\n                VALUES ('global:merchant_rules', 1)\n                ON CONFLICT(scope) DO UPDATE SET version = version + 1;\n              END"
     }
   ],
   "migrations": [
@@ -622,6 +814,8 @@
     "054_add_role_preset_cost_to_ai_usage_events",
     "055_add_timing_and_prompt_size_to_ai_usage_events",
     "056_create_budget_prompts",
-    "057_budget_prompt_target_month"
+    "057_budget_prompt_target_month",
+    "058_create_financial_revisions",
+    "059_chat_message_user_content"
   ]
 }
