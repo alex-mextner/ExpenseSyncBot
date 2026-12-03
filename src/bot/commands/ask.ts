@@ -400,8 +400,7 @@ async function sendSmartAdvice(
 
     logger.info(`[ADVICE] Generating ${tier} advice (severity: ${severity}) for group ${groupId}`);
 
-    // Live-stream the advice into an editable status message so the user sees
-    // the long-form output building up in real time (3k tokens = 15-30s wait).
+    // Keep the status visible, but hold all financial prose until both evidence checks pass.
     const header = `${tierConfig.emoji} ${tierConfig.title}`;
     let writer = new StatusWriter({ header, mode: 'plain' });
 
@@ -417,7 +416,7 @@ async function sendSmartAdvice(
             purpose: 'advice',
             signal: AbortSignal.timeout(ADVICE_TIMEOUT_MS[tier]),
           },
-          { onTextDelta: (delta) => writer.append(delta) },
+          {},
         );
         rawAdvice = result.text;
         break;
@@ -449,8 +448,8 @@ async function sendSmartAdvice(
     }
 
     // QA pass: reject hallucinated/generic/contradictory advice before the user sees the final version.
-    // The streamed placeholder is still up — if rejected, we delete it and skip the send.
-    const validation = await validateAdvice({ tier, trigger, advice: cleanAdvice });
+    // Only a status placeholder is visible; rejected financial text has never been sent.
+    const validation = await validateAdvice({ tier, trigger, advice: cleanAdvice, snapshotText });
     if (!validation.approved) {
       logger.warn(
         {

@@ -27,6 +27,8 @@ import {
 } from './agent-helpers';
 import { AiDebugLogger, type AiDebugRunContext } from './debug-logger';
 import { reportAiFailureToAdmin } from './error-reporter';
+import { checkFinancialResponse, FinancialEvidence } from './financial-evidence';
+import { guardFinancialAnswer } from './financial-response-guard';
 import type { Role } from './model-presets';
 import { findReasoningLeak } from './reasoning-leak';
 import { validateResponse } from './response-validator';
@@ -77,7 +79,7 @@ const PARTIAL_DATA_RULE =
  * with no escalation left): the next round forbids tool calls, so the model has to answer from
  * what it already gathered instead of ending with no text.
  */
-const FINAL_ANSWER_PROMPT = `[SYSTEM] The tool-call limit for this question is reached. Do NOT call any more tools. Answer the user now, using only the tool results above. Never write an amount or a currency that is not in the tool results — do not convert currencies yourself. Adding up amounts that ARE in the tool results is allowed here (no calculate call is possible now): show the amounts you add. ${PARTIAL_DATA_RULE} If some numbers are missing, give what you have and say what is missing.`;
+const FINAL_ANSWER_PROMPT = `[SYSTEM] The tool-call limit for this question is reached. Do NOT call any more tools. Answer the user now, using only the tool results above. Never write an amount or a currency that is not in the tool results — do not convert currencies yourself. No arithmetic is allowed here, including adding amounts from tool results. Quote only values already computed by successful tools; if a calculation is missing, say it is unavailable. ${PARTIAL_DATA_RULE} If some numbers are missing, give what you have and say what is missing.`;
 /**
  * Sent when the model wrote its own notes about the task into the answer (seen on stage,
  * PR #170 QA). The leaked answer itself is not sent back.
@@ -175,6 +177,8 @@ export class ExpenseBotAgent {
    * (the data change stays). Such a run must answer; it never ends in silence.
    */
   private writeToolRan = false;
+  private readonly financialEvidence = new FinancialEvidence();
+  private readOnlyRepair = false;
   /** Currency codes seen in this run's tool results (see amountCurrencies). */
   private readonly toolResultCurrencies = new Set<string>();
   /** Stall guard state and features of the current run (reset at the start of each run). */
@@ -201,7 +205,7 @@ export class ExpenseBotAgent {
    * Run the full agent loop: stream text, execute tools, update Telegram message
    */
   async run(userMessage: string, conversationHistory: ChatMessage[], bot: Bot): Promise<string> {
-    const writer = new TelegramStreamWriter(bot, this.ctx.chatId);
+    const writer = new TelegramStreamWriter(bot, this.ctx.chatId, true);
     const debugCtx = aiDebugLogger.createRunContext(
       this.ctx.userId,
       this.ctx.chatId,
@@ -251,6 +255,8 @@ export class ExpenseBotAgent {
   private resetRunState(): void {
     this.readOnlyToolResults.clear();
     this.writeToolRan = false;
+    this.financialEvidence.clear();
+    this.readOnlyRepair = false;
     this.toolResultCurrencies.clear();
     this.trajectory = newTrajectory(this.now());
     try {
@@ -281,7 +287,12 @@ export class ExpenseBotAgent {
     // available) --- If the model called tools the data is real (a leak re-run reuses those
     // results); if no tools existed there's nothing to validate against. An intentional [SKIP]
     // is not an answer, so it is not validated.
-    if (answer.toolCount === 0 && this.exposure.tools().length > 0 && !isSkipSignal(answer.text)) {
+    if (
+      answer.toolCount === 0 &&
+      !this.writeToolRan &&
+      this.exposure.tools().length > 0 &&
+      !isSkipSignal(answer.text)
+    ) {
       const validated = await this.finalizeWithValidation({
         userMessage,
         messages,
@@ -308,6 +319,9 @@ export class ExpenseBotAgent {
       return '';
     }
 
+    await this.enforceFinancialEvidence(io, answer);
+    await writer.publish();
+
     debugCtx?.logAiText(answer.text);
     debugCtx?.logFinal(answer.text, answer.toolCount);
     debugCtx?.flush();
@@ -315,6 +329,29 @@ export class ExpenseBotAgent {
 
     await writer.sendRemainingChunks();
     return answer.text;
+  }
+
+  /** Every candidate remains buffered until the complete financial check or source fallback. */
+  private async enforceFinancialEvidence(io: RunIo, answer: RunAnswer): Promise<void> {
+    answer.text = await guardFinancialAnswer({
+      response: answer.text,
+      evidence: this.financialEvidence,
+      repair: async (reason) => {
+        this.readOnlyRepair = true;
+        this.trajectory.repairing = true;
+        const retry = await this.rerunWithNote({
+          ...io,
+          rejectedText: null,
+          note: `[SYSTEM] The answer was withheld: ${reason}. Use calculate for every new numerical value, then quote only successful current-run results. Read-only tools are allowed; write tools are forbidden. Do not invent causes, forecasts, or totals from partial pages.`,
+          toolFree: false,
+        });
+        answer.toolCount += retry.toolCount;
+        return retry.text;
+      },
+    });
+    io.writer.reset();
+    io.writer.appendText(answer.text);
+    await io.writer.finalize();
   }
 
   private async handleReasoningLeak(io: RunIo, answer: RunAnswer): Promise<void> {
@@ -349,13 +386,13 @@ export class ExpenseBotAgent {
     answer.toolCount += retry.toolCount;
   }
 
-  /** Report a failed run to the user (and the admin when genuine); always throws. */
+  /** Preserve completed receipts on failure; otherwise report the classified failure. */
   private async failRun(
     error: unknown,
     userMessage: string,
     writer: TelegramStreamWriter,
     debugCtx: AiDebugRunContext | null,
-  ): Promise<never> {
+  ): Promise<string> {
     const classification = classifyAiError(error);
     debugCtx?.logError(
       `${classification?.kind ?? 'unclassified'}: ${error instanceof Error ? error.message : String(error)}`,
@@ -363,6 +400,7 @@ export class ExpenseBotAgent {
     debugCtx?.flush();
     this.recordTrajectory('error', classification?.kind ?? 'unclassified');
     if (!classification) {
+      if (this.financialEvidence.hasReceipts()) return this.publishSavedReceipts(writer);
       // Not a recognizable AI/network/timeout failure — a bug or an unrelated error.
       // (No admin AI-failure report here: it isn't an AI failure.)
       if (this.writeToolRan) {
@@ -410,9 +448,19 @@ export class ExpenseBotAgent {
     } else {
       logger.warn(logFields, logMsg);
     }
+    if (this.financialEvidence.hasReceipts()) return this.publishSavedReceipts(writer);
     // Under the work log when tools ran (they may have changed data), else as a plain message
     await writer.fail(classification.userMessage);
     throw new AgentError(classification.userMessage);
+  }
+
+  private async publishSavedReceipts(writer: TelegramStreamWriter): Promise<string> {
+    const response = this.financialEvidence.fallback();
+    writer.reset();
+    writer.appendText(response);
+    await writer.publish();
+    await writer.sendRemainingChunks();
+    return response;
   }
 
   /**
@@ -434,7 +482,9 @@ export class ExpenseBotAgent {
         },
       },
     );
-    return text || result;
+    const answer = text || result;
+    const checked = checkFinancialResponse(answer, []);
+    return checked.approved && !checked.ambiguous ? answer : new FinancialEvidence().fallback();
   }
 
   /**
@@ -473,6 +523,8 @@ export class ExpenseBotAgent {
             logger.warn(
               `[AGENT] Attempt ${attempt + 1}/${MAX_API_RETRIES + 1} failed (${errName}), retrying in ${delay}ms`,
             );
+            // A completed write must never be replayed when a later provider round retries.
+            if (this.writeToolRan) this.readOnlyRepair = true;
             writer.reset();
             toolCallNames.length = 0;
             await this.sleep(delay);
@@ -532,7 +584,7 @@ export class ExpenseBotAgent {
       logger.info('[AGENT] Retry called tools — accepted');
     } else {
       // Cap: one re-run already happened and it still called no tools. Surface the re-run's answer
-      // (already streamed to the user) instead of looping toward the per-attempt timeout. This is
+      // (still subject to the financial evidence guard) instead of looping toward timeout. This is
       // a quality cap, not a failure — no exception, and since no tools were called nothing was
       // mutated/persisted — so it stays a warn, not an admin failure report.
       logger.warn(
@@ -571,9 +623,8 @@ export class ExpenseBotAgent {
     );
 
     writer.reset();
-    // The rejected answer is already on screen (the loop finalized it): replace it with the
-    // progress mark now, not when the re-run streams its first words. A Telegram 429 can make
-    // this edit wait; it never waits past the run deadline.
+    // Candidates remain buffered. Refresh only the progress mark while repairing the answer;
+    // a Telegram 429 can delay this edit, but never beyond the run deadline.
     await Promise.race([
       writer.flush(true),
       new Promise<void>((resolve) =>
@@ -707,7 +758,16 @@ export class ExpenseBotAgent {
       return await aiStreamRound(
         {
           messages,
-          tools: this.exposure.tools(),
+          tools: this.readOnlyRepair
+            ? this.exposure
+                .tools()
+                .filter(
+                  (tool) =>
+                    tool.type === 'function' &&
+                    (READ_ONLY_TOOL_NAMES[tool.function.name] === true ||
+                      this.exposure.isDiscovery(tool.function.name)),
+                )
+            : this.exposure.tools(),
           maxTokens: 4096,
           temperature: 0.3,
           chain: 'smart',
@@ -833,6 +893,16 @@ export class ExpenseBotAgent {
       logger.warn(`[AGENT] ${name} called before its schema was loaded — rejected, loaded`);
       return { toolResult: unexposed, repeated: false };
     }
+    if (this.readOnlyRepair && READ_ONLY_TOOL_NAMES[name] !== true) {
+      return {
+        toolResult: {
+          success: false,
+          error:
+            'Answer repair cannot execute write tools. Use the successful receipt already present.',
+        },
+        repeated: false,
+      };
+    }
     const isReadOnly = READ_ONLY_TOOL_NAMES[name] === true;
     const cached = isReadOnly ? this.readOnlyToolResults.get(cacheKey) : undefined;
     if (cached) {
@@ -864,6 +934,7 @@ export class ExpenseBotAgent {
   ): Promise<ToolResult> {
     if (!isReadOnly) this.writeToolRan = true;
     const toolResult = await executeTool(name, input, this.ctx);
+    this.financialEvidence.record(name, canonicalJson(input), toolResult);
     if (!isReadOnly || SYNCING_READ_TOOL_NAMES[name] === true) {
       // The data may have changed (a write, or a read that synced from Sheets first) —
       // earlier reads are stale now.
@@ -965,7 +1036,16 @@ export class ExpenseBotAgent {
       const final = await aiStreamRound(
         {
           messages,
-          tools: this.exposure.tools(),
+          tools: this.readOnlyRepair
+            ? this.exposure
+                .tools()
+                .filter(
+                  (tool) =>
+                    tool.type === 'function' &&
+                    (READ_ONLY_TOOL_NAMES[tool.function.name] === true ||
+                      this.exposure.isDiscovery(tool.function.name)),
+                )
+            : this.exposure.tools(),
           toolChoice: 'none',
           maxTokens: 4096,
           temperature: 0.3,

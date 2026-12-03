@@ -171,7 +171,7 @@ describe('get_budgets enriched output', () => {
     expect(result.output).toContain('465.00');
     expect(result.output).toContain('runway:');
     expect(result.output).toContain('19d');
-    expect(result.output).toContain('Grand Total:');
+    expect(result.output).toContain('Total for listed budgets:');
   });
 
   test('past month does not show burn rate details', async () => {
@@ -196,7 +196,7 @@ describe('get_budgets enriched output', () => {
     expect(result.output).not.toContain('runway:');
   });
 
-  test('grand total shows inline percentage without synthetic budget object', async () => {
+  test('listed-budget total shows inline percentage without synthetic budget object', async () => {
     const now = new Date();
     const currentMonth = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}`;
 
@@ -239,8 +239,8 @@ describe('get_budgets enriched output', () => {
 
     const result = await executeTool('get_budgets', { month: currentMonth }, ctx);
     expect(result.success).toBe(true);
-    // Grand Total: 150 / 500 = 30%
-    expect(result.output).toContain('Grand Total:');
+    // Total for listed budgets: 150 / 500 = 30%
+    expect(result.output).toContain('Total for listed budgets:');
     expect(result.output).toContain('30%');
   });
 });

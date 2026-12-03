@@ -3,6 +3,7 @@
  * and a grand total. The report text is the only place the model reads budget progress from, so
  * the wording and the arithmetic are pinned by tool-executor.get-budgets-report.test.ts.
  */
+import Big from 'big.js';
 import { endOfMonth, format, getDaysInMonth } from 'date-fns';
 import { BASE_CURRENCY, type CurrencyCode } from '../../../config/constants';
 import { database } from '../../../database';
@@ -11,6 +12,7 @@ import type { Budget, Expense } from '../../../database/types';
 import { normalizeArrayParam } from '../../../utils/period';
 import { spendingAnalytics } from '../../analytics/spending-analytics';
 import { convertCurrency, formatAmount } from '../../currency/converter';
+import { sumExpensesInCurrency } from '../../currency/totals';
 import type { AgentContext, ToolResult } from '../types';
 import { filterByCategories } from './category-filter';
 
@@ -62,12 +64,14 @@ function formatRunway(runwayDays: number): string {
   return runwayDays >= UNLIMITED_RUNWAY_DAYS ? '∞' : `${Math.round(runwayDays)}d`;
 }
 
-function sumEurByCategory(expenses: Expense[]): Record<string, number> {
-  const spendingByCategory: Record<string, number> = {};
-  for (const e of expenses) {
-    spendingByCategory[e.category] = (spendingByCategory[e.category] || 0) + e.eur_amount;
+function expensesByCategory(expenses: Expense[]): Map<string, Expense[]> {
+  const grouped = new Map<string, Expense[]>();
+  for (const expense of expenses) {
+    const items = grouped.get(expense.category) ?? [];
+    items.push(expense);
+    grouped.set(expense.category, items);
   }
-  return spendingByCategory;
+  return grouped;
 }
 
 /** Burn / projected / runway suffix for one budget line of the current month. */
@@ -85,7 +89,7 @@ function burnDetails(
   }
   // Fallback for categories without burn rate data (e.g. no spending yet)
   const dailyBurn = spentInCurrency / clock.daysElapsed;
-  const remaining = budget.limit_amount - spentInCurrency;
+  const remaining = new Big(budget.limit_amount).minus(spentInCurrency).toNumber();
   const runwayDays = dailyBurn > 0 ? Math.max(0, remaining / dailyBurn) : UNLIMITED_RUNWAY_DAYS;
   return ` | burn: ${formatAmount(dailyBurn, currency, true)}/day, projected: ${formatAmount(dailyBurn * clock.daysInMonth, currency, true)}, runway: ${formatRunway(runwayDays)}`;
 }
@@ -98,21 +102,22 @@ function budgetLine(
 ): string {
   const progress = computeBudgetProgress(budget, spentInCurrency);
   const status = progress.is_exceeded ? 'EXCEEDED' : progress.is_warning ? 'WARNING' : 'OK';
-  const details = clock.tracksPace ? burnDetails(budget, spentInCurrency, clock, burnRate) : '';
+  const remaining = new Big(budget.limit_amount).minus(spentInCurrency).toNumber();
+  const details =
+    ` | remaining: ${formatAmount(remaining, budget.currency, true)}` +
+    (clock.tracksPace ? burnDetails(budget, spentInCurrency, clock, burnRate) : '');
   return `${budget.category}: ${formatAmount(spentInCurrency, budget.currency, true)}/${formatAmount(budget.limit_amount, budget.currency, true)} (${progress.percentage}%) [${status}]${details}`;
 }
 
 /** Single-month view: total spent vs. total limit of the listed budgets, in the group currency. */
 function grandTotalLine(
-  spentEur: number,
-  limitEur: number,
+  spentDisplay: number,
+  limitDisplay: number,
   displayCurrency: CurrencyCode,
   clock: MonthClock,
 ): string {
-  const spentDisplay = convertCurrency(spentEur, BASE_CURRENCY, displayCurrency);
-  const limitDisplay = convertCurrency(limitEur, BASE_CURRENCY, displayCurrency);
   const percentage = limitDisplay > 0 ? Math.round((spentDisplay / limitDisplay) * 100) : 0;
-  const line = `Grand Total: ${formatAmount(spentDisplay, displayCurrency, true)}/${formatAmount(limitDisplay, displayCurrency, true)} (${percentage}%)`;
+  const line = `Total for listed budgets: ${formatAmount(spentDisplay, displayCurrency, true)}/${formatAmount(limitDisplay, displayCurrency, true)} (${percentage}%)`;
   if (!clock.tracksPace) return line;
 
   const dailyBurn = spentDisplay / clock.daysElapsed;
@@ -120,7 +125,7 @@ function grandTotalLine(
   return `${line} | burn: ${formatAmount(dailyBurn, displayCurrency, true)}/day, projected: ${formatAmount(projected, displayCurrency, true)}, ${clock.daysRemaining}d left`;
 }
 
-/** Lines for one month that has budgets; totals are in EUR so months can be summed. */
+/** Lines for one month; only the listed budget categories contribute to these totals. */
 function renderMonth(
   month: string,
   budgets: Budget[],
@@ -130,23 +135,33 @@ function renderMonth(
   isBatch: boolean,
   displayCurrency: CurrencyCode,
 ): string[] {
-  const spendingByCategory = sumEurByCategory(expenses);
+  const groupedExpenses = expensesByCategory(expenses);
   const lines = isBatch
     ? [`=== ${month} ===`]
     : [`Budgets for ${month} (day ${clock.daysElapsed}/${clock.daysInMonth}):`, ''];
 
-  let spentEur = 0;
-  let limitEur = 0;
+  let limitDisplay = new Big(0);
   for (const budget of budgets) {
-    const categorySpentEur = spendingByCategory[budget.category] || 0;
-    const spentInCurrency = convertCurrency(categorySpentEur, BASE_CURRENCY, budget.currency);
+    const spentInCurrency = sumExpensesInCurrency(
+      groupedExpenses.get(budget.category) ?? [],
+      budget.currency,
+    );
     lines.push(budgetLine(budget, spentInCurrency, clock, burnRates.get(budget.category)));
-    spentEur += categorySpentEur;
-    limitEur += convertCurrency(budget.limit_amount, budget.currency, BASE_CURRENCY);
+    limitDisplay = limitDisplay.plus(
+      convertCurrency(budget.limit_amount, budget.currency, displayCurrency),
+    );
   }
 
   if (!isBatch) {
-    lines.push('', grandTotalLine(spentEur, limitEur, displayCurrency, clock));
+    lines.push(
+      '',
+      grandTotalLine(
+        sumExpensesInCurrency(expenses, displayCurrency),
+        limitDisplay.toNumber(),
+        displayCurrency,
+        clock,
+      ),
+    );
   }
   lines.push('');
   return lines;
@@ -171,7 +186,7 @@ export async function executeGetBudgets(
   const burnRates = months.includes(nowMonth) ? loadBurnRates(ctx.groupId) : new Map();
 
   const allLines: string[] = [];
-  let grandTotalEur = 0;
+  const allBudgetedExpenses: Expense[] = [];
 
   for (const month of months) {
     const budgets = filterByCategories(
@@ -185,8 +200,11 @@ export async function executeGetBudgets(
 
     const monthDate = new Date(`${month}-01`);
     const monthEnd = format(endOfMonth(monthDate), 'yyyy-MM-dd');
-    const expenses = database.expenses.findByDateRange(ctx.groupId, `${month}-01`, monthEnd);
-    grandTotalEur = expenses.reduce((total, e) => total + e.eur_amount, grandTotalEur);
+    const categoriesInReport = new Set(budgets.map((budget) => budget.category));
+    const expenses = database.expenses
+      .findByDateRange(ctx.groupId, `${month}-01`, monthEnd, -1)
+      .filter((expense) => categoriesInReport.has(expense.category));
+    allBudgetedExpenses.push(...expenses);
 
     const clock = monthClock(month, monthDate, now);
     allLines.push(
@@ -194,10 +212,10 @@ export async function executeGetBudgets(
     );
   }
 
-  // Grand total across all months for batch (uses accumulated EUR total from all expenses)
-  if (isBatch && grandTotalEur > 0) {
-    const totalDisplay = convertCurrency(grandTotalEur, BASE_CURRENCY, displayCurrency);
-    allLines.push(`=== Grand Total (${months.length} months) ===`);
+  // The batch total has the same category scope as its constituent month reports.
+  if (isBatch && allBudgetedExpenses.length > 0) {
+    const totalDisplay = sumExpensesInCurrency(allBudgetedExpenses, displayCurrency);
+    allLines.push(`=== Total for listed budgets (${months.length} months) ===`);
     allLines.push(`${formatAmount(totalDisplay, displayCurrency, true)}`);
   }
 

@@ -1,16 +1,21 @@
-/** /sum command handler — totals expenses for a date range with optional category filter */
+/** /sum command — current-month spending, historical comparisons and scoped budget progress. */
+import Big from 'big.js';
 import { endOfMonth, format, startOfMonth } from 'date-fns';
 import { InlineKeyboard } from 'gramio';
 import { getCategoryEmoji } from '../../config/category-emojis';
-import { BASE_CURRENCY, type CurrencyCode } from '../../config/constants';
+import { BASE_CURRENCY, type CurrencyCode, getCurrencyPrecision } from '../../config/constants';
 import { database } from '../../database';
 import { computeBudgetProgress } from '../../database/repositories/budget.repository';
-import type { Expense, Group } from '../../database/types';
+import type { Budget, Expense, Group } from '../../database/types';
 import { spendingAnalytics } from '../../services/analytics/spending-analytics';
 import type { CategoryTaAnalysis } from '../../services/analytics/ta/analyzer';
 import type { TechnicalAnalysis } from '../../services/analytics/types';
 import { sendMessage } from '../../services/bank/telegram-sender';
-import { convertCurrency, formatAmount } from '../../services/currency/converter';
+import {
+  convertCurrency,
+  convertCurrencyBig,
+  formatAmount,
+} from '../../services/currency/converter';
 import { sumExpensesInCurrency } from '../../services/currency/totals';
 import { googleConn } from '../../services/google/sheets';
 import { truncateForTelegram } from '../../utils/html';
@@ -21,6 +26,9 @@ import type { Ctx } from '../types';
 import { maybeSmartAdvice } from './ask';
 
 const logger = createLogger('sum');
+
+type BudgetExpense = Pick<Expense, 'category' | 'amount' | 'currency' | 'eur_amount'>;
+type BudgetLimit = Pick<Budget, 'category' | 'limit_amount' | 'currency'>;
 
 interface SumExpense {
   date: string;
@@ -224,8 +232,8 @@ export async function handleSumCommand(ctx: Ctx['Command'], group: Group): Promi
   const currentMonthStart = format(startOfMonth(now), 'yyyy-MM-dd');
   const currentMonthEnd = format(endOfMonth(now), 'yyyy-MM-dd');
 
-  // Get all expenses for the group (with high limit to get all)
-  const allExpenses = database.expenses.findByGroupId(group.id, 100000);
+  // Read the complete history so current-month totals and past-month comparisons cannot truncate.
+  const allExpenses = database.expenses.findByGroupId(group.id, -1);
 
   logger.info(`[SUM] Group ${group.id}: Total expenses: ${allExpenses.length}`);
   logger.info(`[SUM] Date range: ${currentMonthStart} to ${currentMonthEnd}`);
@@ -292,7 +300,7 @@ async function addBudgetInfo(
     spreadsheet_id: string | null;
     default_currency: import('../../config/constants').CurrencyCode;
   },
-  currentMonthExpenses: Array<{ category: string; eur_amount: number }>,
+  currentMonthExpenses: readonly BudgetExpense[],
 ): Promise<void> {
   const now = new Date();
   const currentMonth = format(now, 'yyyy-MM');
@@ -309,16 +317,16 @@ async function addBudgetInfo(
     return;
   }
 
-  // Calculate spending by category
-  const categorySpending: Record<string, number> = {};
+  // Retain original amounts so each category can be totaled in its budget currency.
+  const categoryExpenses = new Map<string, BudgetExpense[]>();
   for (const expense of currentMonthExpenses) {
-    categorySpending[expense.category] =
-      (categorySpending[expense.category] || 0) + expense.eur_amount;
+    const expenses = categoryExpenses.get(expense.category) ?? [];
+    expenses.push(expense);
+    categoryExpenses.set(expense.category, expenses);
   }
 
-  // Calculate budget progress — convert EUR spending to each budget's currency
   const budgetProgress = budgets.map((budget) =>
-    buildBudgetProgressEntry(categorySpending[budget.category] || 0, budget),
+    buildBudgetProgressEntry(categoryExpenses.get(budget.category) ?? [], budget),
   );
 
   // Calculate totals in group's display currency
@@ -326,14 +334,14 @@ async function addBudgetInfo(
     totalSpentDisplay,
     totalBudgetDisplay,
     percentage: totalPercentage,
-  } = buildBudgetTotals(categorySpending, budgets, group.default_currency);
+  } = buildBudgetTotals(currentMonthExpenses, budgets, group.default_currency);
 
   // Sort by percentage descending
   budgetProgress.sort((a, b) => b.percentage - a.percentage);
 
   // Build budget section
   let budgetMessage = `\n\n💰 Бюджет:\n`;
-  budgetMessage += `Всего: ${formatAmount(totalSpentDisplay, group.default_currency)} / ${formatAmount(totalBudgetDisplay, group.default_currency)} (${totalPercentage}%)\n\n`;
+  budgetMessage += `По установленным бюджетам: ${formatAmount(totalSpentDisplay, group.default_currency)} / ${formatAmount(totalBudgetDisplay, group.default_currency)} (${totalPercentage}%)\n\n`;
 
   // Show only exceeded and warning categories
   const importantCategories = budgetProgress.filter((bp) => bp.is_exceeded || bp.is_warning);
@@ -359,12 +367,11 @@ async function addBudgetInfo(
 
 /**
  * Compute progress for a single budget entry.
- * spentEur — category spending in EUR; budget — with limit in budget.currency.
- * Returns spending converted to budget currency with correct percentage.
+ * Preserve native category amounts and convert only foreign spending from its stored EUR value.
  */
 export function buildBudgetProgressEntry(
-  spentEur: number,
-  budget: { category: string; limit_amount: number; currency: string },
+  categoryExpenses: readonly Pick<Expense, 'amount' | 'currency' | 'eur_amount'>[],
+  budget: BudgetLimit,
 ): {
   category: string;
   spentInCurrency: number;
@@ -374,8 +381,8 @@ export function buildBudgetProgressEntry(
   is_exceeded: boolean;
   is_warning: boolean;
 } {
-  const currency = budget.currency as CurrencyCode;
-  const spentInCurrency = convertCurrency(spentEur, BASE_CURRENCY, currency);
+  const currency = budget.currency;
+  const spentInCurrency = sumExpensesInCurrency(categoryExpenses, currency);
   const progress = computeBudgetProgress(budget, spentInCurrency);
   return {
     category: budget.category,
@@ -388,27 +395,28 @@ export function buildBudgetProgressEntry(
   };
 }
 
-/**
- * Compute overall budget totals in a given display currency.
- * All spending is in EUR; all limits may be in different currencies.
- */
+/** Totals cover only the listed budget categories, in the group's display currency. */
 export function buildBudgetTotals(
-  categorySpendingEur: Record<string, number>,
-  budgets: Array<{ category: string; limit_amount: number; currency: string }>,
+  expenses: readonly BudgetExpense[],
+  budgets: readonly BudgetLimit[],
   displayCurrency: CurrencyCode,
 ): { totalSpentDisplay: number; totalBudgetDisplay: number; percentage: number } {
-  let totalSpentEur = 0;
-  let totalBudgetEur = 0;
-  for (const budget of budgets) {
-    totalSpentEur += categorySpendingEur[budget.category] ?? 0;
-    totalBudgetEur += convertCurrency(
-      budget.limit_amount,
-      budget.currency as CurrencyCode,
-      BASE_CURRENCY,
-    );
-  }
-  const totalSpentDisplay = convertCurrency(totalSpentEur, BASE_CURRENCY, displayCurrency);
-  const totalBudgetDisplay = convertCurrency(totalBudgetEur, BASE_CURRENCY, displayCurrency);
+  const categories = new Set(budgets.map((budget) => budget.category));
+  const totalSpentDisplay = sumExpensesInCurrency(
+    expenses.filter((expense) => categories.has(expense.category)),
+    displayCurrency,
+  );
+  // Convert limits directly, then round the decimal sum once in the display currency.
+  const totalBudgetDisplay = budgets
+    .reduce(
+      (total, budget) =>
+        total.plus(
+          convertCurrencyBig(new Big(budget.limit_amount), budget.currency, displayCurrency),
+        ),
+      new Big(0),
+    )
+    .round(getCurrencyPrecision(displayCurrency))
+    .toNumber();
   // Guard on display value: if all budgets have limit_amount=0, totalBudgetDisplay is 0 → return 0% not NaN
   const percentage =
     totalBudgetDisplay > 0 ? Math.round((totalSpentDisplay / totalBudgetDisplay) * 100) : 0;

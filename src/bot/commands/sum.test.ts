@@ -3,27 +3,39 @@
 import { beforeEach, describe, expect, it, mock, test } from 'bun:test';
 import type { CurrencyCode } from '../../config/constants';
 import type { Group } from '../../database/types';
+import { formatAmount } from '../../services/currency/converter';
 import { createMockLogger } from '../../test-utils/mocks/logger';
 import type { Ctx } from '../types';
 import { buildBudgetProgressEntry, buildBudgetTotals } from './sum';
+
+function euroExpense(amount: number) {
+  return { amount, currency: 'EUR' as const, eur_amount: amount };
+}
+
+function euroCategoryExpenses(spending: Record<string, number>) {
+  return Object.entries(spending).map(([category, amount]) => ({
+    category,
+    ...euroExpense(amount),
+  }));
+}
 
 describe('buildBudgetProgressEntry — budget currency conversion', () => {
   // RSD fallback rate: 1 RSD = 0.0086 EUR → 1 EUR ≈ 116 RSD
 
   it('converts EUR spending to budget currency for percentage', () => {
     // 50 EUR ≈ 5 800 RSD; limit 10 000 RSD → ~58%
-    const entry = buildBudgetProgressEntry(50, {
+    const entry = buildBudgetProgressEntry([euroExpense(50)], {
       category: 'Еда',
       limit_amount: 10_000,
       currency: 'RSD',
     });
-    expect(entry.percentage).toBeGreaterThan(40);
-    expect(entry.percentage).toBeLessThan(80);
+    expect(entry.spentInCurrency).toBe(5813.95);
+    expect(entry.percentage).toBe(58);
   });
 
   it('is_exceeded false when EUR spending converts below limit', () => {
     // 50 EUR ≈ 5 800 RSD < 10 000 RSD
-    const entry = buildBudgetProgressEntry(50, {
+    const entry = buildBudgetProgressEntry([euroExpense(50)], {
       category: 'Еда',
       limit_amount: 10_000,
       currency: 'RSD',
@@ -33,7 +45,7 @@ describe('buildBudgetProgressEntry — budget currency conversion', () => {
 
   it('is_exceeded true when EUR spending converts above limit', () => {
     // 150 EUR ≈ 17 400 RSD > 10 000 RSD
-    const entry = buildBudgetProgressEntry(150, {
+    const entry = buildBudgetProgressEntry([euroExpense(150)], {
       category: 'Еда',
       limit_amount: 10_000,
       currency: 'RSD',
@@ -43,7 +55,7 @@ describe('buildBudgetProgressEntry — budget currency conversion', () => {
 
   it('is_warning triggers at 90–99% of limit in budget currency', () => {
     // 85 EUR ≈ 9 860 RSD, limit 10 000 → ~99% → warning
-    const entry = buildBudgetProgressEntry(85, {
+    const entry = buildBudgetProgressEntry([euroExpense(85)], {
       category: 'Еда',
       limit_amount: 10_000,
       currency: 'RSD',
@@ -53,7 +65,7 @@ describe('buildBudgetProgressEntry — budget currency conversion', () => {
   });
 
   it('EUR budget: no conversion, direct comparison', () => {
-    const entry = buildBudgetProgressEntry(75, {
+    const entry = buildBudgetProgressEntry([euroExpense(75)], {
       category: 'Transport',
       limit_amount: 100,
       currency: 'EUR',
@@ -64,7 +76,7 @@ describe('buildBudgetProgressEntry — budget currency conversion', () => {
   });
 
   it('returns correct currency code', () => {
-    const entry = buildBudgetProgressEntry(10, {
+    const entry = buildBudgetProgressEntry([euroExpense(10)], {
       category: 'Еда',
       limit_amount: 5_000,
       currency: 'RSD',
@@ -74,40 +86,38 @@ describe('buildBudgetProgressEntry — budget currency conversion', () => {
 });
 
 describe('buildBudgetTotals — cross-currency totals in display currency', () => {
-  it('converts all limits to EUR and then to display currency', () => {
+  it('converts limits directly to display currency', () => {
     // Budget: 10 000 RSD ≈ 86 EUR; spent: 50 EUR → 50/86 ≈ 58%
     const totals = buildBudgetTotals(
-      { Еда: 50 },
+      euroCategoryExpenses({ Еда: 50 }),
       [{ category: 'Еда', limit_amount: 10_000, currency: 'RSD' }],
       'EUR',
     );
-    expect(totals.percentage).toBeGreaterThan(40);
-    expect(totals.percentage).toBeLessThan(80);
+    expect(totals).toEqual({ totalSpentDisplay: 50, totalBudgetDisplay: 86, percentage: 58 });
   });
 
   it('mixed currencies sum correctly in display currency', () => {
     // Budget A: 100 EUR; Budget B: 10 000 RSD ≈ 86 EUR → total ≈ 186 EUR
     // Spent: 50 EUR (A) + 43 EUR (B) = 93 EUR → ~50%
     const totals = buildBudgetTotals(
-      { A: 50, B: 43 },
+      euroCategoryExpenses({ A: 50, B: 43 }),
       [
         { category: 'A', limit_amount: 100, currency: 'EUR' },
         { category: 'B', limit_amount: 10_000, currency: 'RSD' },
       ],
       'EUR',
     );
-    expect(totals.percentage).toBeGreaterThan(35);
-    expect(totals.percentage).toBeLessThan(65);
+    expect(totals).toEqual({ totalSpentDisplay: 93, totalBudgetDisplay: 186, percentage: 50 });
   });
 
   it('display currency affects output amounts but not percentage', () => {
     const eurTotals = buildBudgetTotals(
-      { Еда: 50 },
+      euroCategoryExpenses({ Еда: 50 }),
       [{ category: 'Еда', limit_amount: 100, currency: 'EUR' }],
       'EUR',
     );
     const rsdTotals = buildBudgetTotals(
-      { Еда: 50 },
+      euroCategoryExpenses({ Еда: 50 }),
       [{ category: 'Еда', limit_amount: 100, currency: 'EUR' }],
       'RSD',
     );
@@ -118,7 +128,7 @@ describe('buildBudgetTotals — cross-currency totals in display currency', () =
 
   it('missing category spending treated as 0', () => {
     const totals = buildBudgetTotals(
-      {},
+      euroCategoryExpenses({}),
       [{ category: 'Еда', limit_amount: 100, currency: 'EUR' }],
       'EUR',
     );
@@ -128,7 +138,7 @@ describe('buildBudgetTotals — cross-currency totals in display currency', () =
 
   it('zero limit_amount returns 0% without division by zero', () => {
     const totals = buildBudgetTotals(
-      { Еда: 50 },
+      euroCategoryExpenses({ Еда: 50 }),
       [{ category: 'Еда', limit_amount: 0, currency: 'EUR' }],
       'EUR',
     );
@@ -138,7 +148,7 @@ describe('buildBudgetTotals — cross-currency totals in display currency', () =
 
   it('multiple budgets same currency — spent sums across categories', () => {
     const totals = buildBudgetTotals(
-      { Еда: 30, Транспорт: 20 },
+      euroCategoryExpenses({ Еда: 30, Транспорт: 20 }),
       [
         { category: 'Еда', limit_amount: 100, currency: 'EUR' },
         { category: 'Транспорт', limit_amount: 100, currency: 'EUR' },
@@ -152,7 +162,7 @@ describe('buildBudgetTotals — cross-currency totals in display currency', () =
 
   it('100% spending reports 100%', () => {
     const totals = buildBudgetTotals(
-      { Еда: 100 },
+      euroCategoryExpenses({ Еда: 100 }),
       [{ category: 'Еда', limit_amount: 100, currency: 'EUR' }],
       'EUR',
     );
@@ -160,7 +170,7 @@ describe('buildBudgetTotals — cross-currency totals in display currency', () =
   });
 
   it('empty budget list returns zero totals', () => {
-    const totals = buildBudgetTotals({ Еда: 50 }, [], 'EUR');
+    const totals = buildBudgetTotals(euroCategoryExpenses({ Еда: 50 }), [], 'EUR');
     expect(totals.totalSpentDisplay).toBe(0);
     expect(totals.totalBudgetDisplay).toBe(0);
     expect(totals.percentage).toBe(0);
@@ -169,7 +179,7 @@ describe('buildBudgetTotals — cross-currency totals in display currency', () =
 
 describe('buildBudgetProgressEntry — boundary cases', () => {
   it('is_warning false at 85% (just under 90% threshold)', () => {
-    const entry = buildBudgetProgressEntry(85, {
+    const entry = buildBudgetProgressEntry([euroExpense(85)], {
       category: 'Food',
       limit_amount: 100,
       currency: 'EUR',
@@ -179,7 +189,7 @@ describe('buildBudgetProgressEntry — boundary cases', () => {
   });
 
   it('is_warning true at exactly 90%', () => {
-    const entry = buildBudgetProgressEntry(90, {
+    const entry = buildBudgetProgressEntry([euroExpense(90)], {
       category: 'Food',
       limit_amount: 100,
       currency: 'EUR',
@@ -190,7 +200,7 @@ describe('buildBudgetProgressEntry — boundary cases', () => {
   });
 
   it('is_warning false at 101% (already exceeded)', () => {
-    const entry = buildBudgetProgressEntry(101, {
+    const entry = buildBudgetProgressEntry([euroExpense(101)], {
       category: 'Food',
       limit_amount: 100,
       currency: 'EUR',
@@ -200,7 +210,7 @@ describe('buildBudgetProgressEntry — boundary cases', () => {
   });
 
   it('zero spending gives 0%', () => {
-    const entry = buildBudgetProgressEntry(0, {
+    const entry = buildBudgetProgressEntry([euroExpense(0)], {
       category: 'Food',
       limit_amount: 100,
       currency: 'EUR',
@@ -211,7 +221,7 @@ describe('buildBudgetProgressEntry — boundary cases', () => {
   });
 
   it('zero limit_amount returns 0% and is_exceeded when spent > 0', () => {
-    const entry = buildBudgetProgressEntry(50, {
+    const entry = buildBudgetProgressEntry([euroExpense(50)], {
       category: 'Food',
       limit_amount: 0,
       currency: 'EUR',
@@ -221,7 +231,7 @@ describe('buildBudgetProgressEntry — boundary cases', () => {
   });
 
   it('spentInCurrency correctly converts EUR→RSD', () => {
-    const entry = buildBudgetProgressEntry(100, {
+    const entry = buildBudgetProgressEntry([euroExpense(100)], {
       category: 'Food',
       limit_amount: 100_000,
       currency: 'RSD',
@@ -401,6 +411,7 @@ describe('handleSumCommand — integration', () => {
     const msg = sendMessageMock.mock.calls.at(-1)?.[0] as string;
     expect(msg).toContain('Расходы за');
     expect(msg).toContain('Всего:');
+    expect(mockExpensesRepo.findByGroupId).toHaveBeenCalledWith(1, -1);
   });
 
   test('skips silentSyncBudgets when google_refresh_token is null', async () => {
@@ -445,6 +456,51 @@ describe('handleSumCommand — integration', () => {
     const msg = sendMessageMock.mock.calls.at(-1)?.[0] as string;
     expect(msg).toContain('Бюджет:');
     expect(msg).toContain('Всего:');
+  });
+
+  test.each([
+    ['RSD', 1900, 16.33, 2000, 95],
+    ['OMR', 0.901, 2.09, 1.001, 90],
+  ] as const)('preserves native %s spending and budget precision in the budget section', async (currency, amount, eurAmount, limit, percentage) => {
+    const today = new Date().toISOString().slice(0, 10);
+    mockExpensesRepo.findByGroupId.mockReturnValue([
+      makeExp({ date: today, category: 'Food', amount, currency, eur_amount: eurAmount }),
+    ]);
+    mockBudgetsRepo.getAllBudgetsForMonth.mockReturnValue([
+      { category: 'Food', limit_amount: limit, currency },
+    ]);
+
+    await handleSumCommand(fakeCtx(), fakeGroup({ default_currency: currency }));
+
+    const msg = sendMessageMock.mock.calls.at(-1)?.[0] as string;
+    const budgetSection = msg.split('💰 Бюджет:\n')[1];
+    const amounts = `${formatAmount(amount, currency)} / ${formatAmount(limit, currency)} (${percentage}%)`;
+    expect(budgetSection).toContain(amounts);
+    expect(budgetSection).toContain(`По установленным бюджетам: ${amounts}`);
+    expect(budgetSection).toContain(`Food: ${amounts}`);
+  });
+
+  test('budget totals exclude unbudgeted categories and expenses outside the current month', async () => {
+    const today = new Date().toISOString().slice(0, 10);
+    mockExpensesRepo.findByGroupId.mockReturnValue([
+      makeExp({ date: today, category: 'Food', amount: 10, eur_amount: 10 }),
+      makeExp({ date: today, category: 'Unbudgeted', amount: 90, eur_amount: 90 }),
+      makeExp({ date: '2025-01-15', category: 'Food', amount: 5, eur_amount: 5 }),
+      makeExp({ date: '2099-01-15', category: 'Food', amount: 500, eur_amount: 500 }),
+    ]);
+    mockBudgetsRepo.getAllBudgetsForMonth.mockReturnValue([
+      { category: 'Food', limit_amount: 20, currency: 'EUR' },
+    ]);
+
+    await handleSumCommand(fakeCtx(), fakeGroup());
+
+    const msg = sendMessageMock.mock.calls.at(-1)?.[0] as string;
+    expect(msg).toContain(`💰 Всего: ${formatAmount(100, 'EUR')}`);
+    const budgetSection = msg.split('💰 Бюджет:\n')[1];
+    expect(budgetSection).toContain(
+      `По установленным бюджетам: ${formatAmount(10, 'EUR')} / ${formatAmount(20, 'EUR')} (50%)`,
+    );
+    expect(budgetSection).not.toContain('Unbudgeted');
   });
 
   test('average-per-month line shown when prior months have data', async () => {

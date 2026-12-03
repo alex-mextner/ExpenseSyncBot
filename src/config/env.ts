@@ -127,6 +127,10 @@ interface EnvConfig {
   OPENROUTER_MODEL: string;
   OPENROUTER_FAST_MODEL: string;
 
+  // Optional Jev financial-response classifier. Deterministic evidence checks are always active.
+  JEV_API_KEY: string;
+  AI_GATEWAY_API_KEY: string;
+
   GITHUB_TOKEN: string;
   BOT_ADMIN_CHAT_ID: number | null;
   LARGE_TX_THRESHOLD_EUR: number;
@@ -201,6 +205,8 @@ function validateEnv(): EnvConfig {
     OPENROUTER_MODEL: getEnvVariable('OPENROUTER_MODEL', false),
     OPENROUTER_FAST_MODEL: getEnvVariable('OPENROUTER_FAST_MODEL', false),
 
+    JEV_API_KEY: getEnvVariable('JEV_API_KEY', false),
+    AI_GATEWAY_API_KEY: getEnvVariable('AI_GATEWAY_API_KEY', false),
     GITHUB_TOKEN: getEnvVariable('GITHUB_TOKEN', false),
     BOT_ADMIN_CHAT_ID: process.env['BOT_ADMIN_CHAT_ID']
       ? parseInt(process.env['BOT_ADMIN_CHAT_ID'], 10)

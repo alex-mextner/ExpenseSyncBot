@@ -4,6 +4,7 @@ import { BASE_CURRENCY, type CurrencyCode } from '../../config/constants';
 import { database } from '../../database';
 import type { Budget } from '../../database/types';
 import { convertCurrency } from '../currency/converter';
+import { sumExpensesInCurrency } from '../currency/totals';
 import {
   buildCategoryProfiles,
   buildIntervalProfiles,
@@ -209,7 +210,7 @@ interface MonthProgress {
 
 /** Per-category inputs for one budget's burn-rate computation (amounts in EUR). */
 interface CategorySpendInputs {
-  spentEur: number;
+  spent: number;
   txCount: number;
   profileEur: CategoryProfile | null;
   lastTxDay: number | undefined;
@@ -248,10 +249,8 @@ function computeBudgetBurnRate(
   inputs: CategorySpendInputs,
 ): BudgetBurnRate {
   const { dayOfMonth, daysInMonth, daysElapsed, daysRemaining } = month;
-  const { spentEur, txCount, profileEur, lastTxDay, intervalProfile } = inputs;
+  const { spent, txCount, profileEur, lastTxDay, intervalProfile } = inputs;
   const currency = budget.currency as CurrencyCode;
-  // Convert EUR spent to budget currency for comparison
-  const spent = convertCurrency(spentEur, BASE_CURRENCY, currency);
 
   const dailyBurnRate = daysElapsed > 0 ? Math.round((spent / daysElapsed) * 100) / 100 : 0;
 
@@ -389,10 +388,9 @@ export class SpendingAnalytics {
 
     const categoryTotals =
       prefetchedCategoryTotals ?? database.expenses.getCategoryTotals(groupId, monthStart, today);
-    const categorySpentEur: Record<string, number> = {};
+    const currencyTotals = database.expenses.getCategoryCurrencyTotals(groupId, monthStart, today);
     const categoryTxCount: Record<string, number> = {};
     for (const ct of categoryTotals) {
-      categorySpentEur[ct.category] = ct.total;
       categoryTxCount[ct.category] = ct.tx_count;
     }
 
@@ -418,7 +416,10 @@ export class SpendingAnalytics {
 
       results.push(
         computeBudgetBurnRate(budget, month, {
-          spentEur: categorySpentEur[budget.category] || 0,
+          spent: sumExpensesInCurrency(
+            currencyTotals.filter((row) => row.category === budget.category),
+            budget.currency,
+          ),
           txCount: categoryTxCount[budget.category] || 0,
           profileEur: categoryProfiles.get(budget.category) ?? null,
           lastTxDay: lastTxByCategory[budget.category],
