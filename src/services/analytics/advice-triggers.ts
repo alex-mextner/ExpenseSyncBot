@@ -1,6 +1,7 @@
 /** Smart advice trigger logic — decides when to send proactive financial insights to groups */
 import { format, startOfMonth } from 'date-fns';
 import { database } from '../../database';
+import { computeBudgetProgress } from '../../database/repositories/budget.repository';
 import { computeOverallSeverity } from './formatters';
 import { spendingAnalytics } from './spending-analytics';
 import type { AdviceTier, FinancialSnapshot, TriggerResult } from './types';
@@ -37,9 +38,8 @@ function canFire(ctx: TriggerContext, topic: string, tier: AdviceTier): boolean 
 }
 
 // Trigger 1: Budget threshold crossing (>80%, >100%).
-// Projection-based triggers (warning/critical burn rate) rely on linear
-// extrapolation — one lumpy expense early in the month (e.g. car repair on
-// day 2) explodes the projection and produces a false "critical" alert.
+// Projection-based warnings need usable history, activity and confidence.
+// A measured near-limit warning can still report spent/limit without a forecast.
 // The spec (docs/specs/2026-03-09-smart-advice.md, review note #10) gates
 // these triggers on the projection's confidence level: when
 // `days_elapsed < 7` the projection is marked `'low'` and must NOT fire
@@ -50,13 +50,20 @@ function budgetThresholdTrigger(ctx: TriggerContext): TriggerResult | null {
   const projectionConfident = snap.projection != null && snap.projection.confidence !== 'low';
 
   for (const br of snap.burnRates) {
-    // Skip projection-based alerts in the first 5 days — projections are too
-    // unreliable with so little data. `exceeded` is handled by checkBudgetLimit.
-    if (br.days_elapsed < 5) continue;
-    if (!(br.status === 'critical' || br.status === 'warning')) continue;
-    if (!(br.budget_limit > 0 && projectionConfident)) continue;
+    // Factual exceeded alerts are handled by the expense saver.
+    if (!(br.status === 'critical' || br.status === 'warning') || br.budget_limit <= 0) continue;
+    const hasForecast = br.forecast_available && br.days_elapsed >= 5 && projectionConfident;
+    const measuredWarning = computeBudgetProgress(
+      {
+        category: br.category,
+        limit_amount: br.budget_limit,
+        currency: br.currency,
+      },
+      br.spent,
+    ).is_warning;
+    if (!hasForecast && !measuredWarning) continue;
 
-    const threshold = br.status === 'critical' ? '100' : '80';
+    const threshold = hasForecast && br.status === 'critical' ? '100' : '80';
     const topic = `budget_threshold:${br.category}:${threshold}`;
     if (!canFire(ctx, topic, 'alert')) continue;
     return {
@@ -65,7 +72,7 @@ function budgetThresholdTrigger(ctx: TriggerContext): TriggerResult | null {
       topic,
       data: {
         category: br.category,
-        projected: br.projected_total,
+        ...(hasForecast ? { projected: br.projected_total } : { spent: br.spent }),
         limit: br.budget_limit,
         currency: br.currency,
       },
