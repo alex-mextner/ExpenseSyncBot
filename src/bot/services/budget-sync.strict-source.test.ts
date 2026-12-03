@@ -1,8 +1,9 @@
 /** Strict Sheets parsing must finish before any destructive budget diff is applied. */
 import { afterEach, beforeEach, expect, mock, setSystemTime, test } from 'bun:test';
 import {
+  budgetGridResponse,
+  logMock,
   mockSpreadsheetsGet,
-  mockValuesGet,
   resetSheetsMocks,
   TEST_CONN,
   TEST_SPREADSHEET,
@@ -70,12 +71,15 @@ const malformedRows: Array<{ name: string; row: unknown[] }> = [
   { name: 'NaN category', row: [Number.NaN, 800, 'EUR'] },
   { name: 'infinite category', row: [Number.POSITIVE_INFINITY, 800, 'EUR'] },
   { name: 'object category', row: [{ label: 'Rent' }, 800, 'EUR'] },
+  { name: 'error category', row: [{ errorValue: { type: 'REF' } }, 800, 'EUR'] },
+  { name: 'error limit', row: ['Rent', { errorValue: { type: 'DIVIDE_BY_ZERO' } }, 'EUR'] },
+  { name: 'error currency', row: ['Rent', 800, { errorValue: { type: 'REF' } }] },
 ];
 
 test.each(malformedRows)('$name aborts the source snapshot before any budget mutation', async ({
   row,
 }) => {
-  mockValuesGet.mockResolvedValue({ data: { values: [['Food', '500', 'EUR'], row] } });
+  mockSpreadsheetsGet.mockResolvedValue(budgetGridResponse('Mar', [['Food', '500', 'EUR'], row]));
   const result = await syncBudgetsDiff(41).then(
     (value) => ({ value, error: null }),
     (error: unknown) => ({ value: null, error }),
@@ -86,23 +90,22 @@ test.each(malformedRows)('$name aborts the source snapshot before any budget mut
   expect(transaction).not.toHaveBeenCalled();
   expect(result.error).toBeInstanceOf(Error);
   expect(result.value).toBeNull();
+  expect(logMock.error).toHaveBeenCalled();
 });
 
 test('strict parsing retains finite numeric cells, decimal text and explicit zero limits', async () => {
-  mockValuesGet.mockResolvedValue({
-    data: {
-      values: [
-        [' Food ', 500.25, ' EUR '],
-        ['Transport', ' 25.50 ', 'RSD'],
-        ['ZeroNumber', 0, 'EUR'],
-        ['ZeroText', '0', 'EUR'],
-        ['Exponent', '5e2'],
-        ['DefaultCurrency', '2.5', ''],
-        [],
-        ['  ', 'invalid'],
-      ],
-    },
-  });
+  mockSpreadsheetsGet.mockResolvedValue(
+    budgetGridResponse('Mar', [
+      [' Food ', 500.25, ' EUR '],
+      ['Transport', ' 25.50 ', 'RSD'],
+      ['ZeroNumber', 0, 'EUR'],
+      ['ZeroText', '0', 'EUR'],
+      ['Exponent', '5e2'],
+      ['DefaultCurrency', '2.5', ''],
+      [],
+      ['  ', 'invalid'],
+    ]),
+  );
   expect(await readMonthBudget(TEST_CONN, TEST_SPREADSHEET, 'Mar', { strict: true })).toEqual([
     { category: 'Food', limit: 500.25, currency: 'EUR' },
     { category: 'Transport', limit: 25.5, currency: 'RSD' },
@@ -114,30 +117,21 @@ test('strict parsing retains finite numeric cells, decimal text and explicit zer
 });
 
 test('non-strict readers skip malformed rows without accepting numeric prefixes', async () => {
-  mockValuesGet.mockResolvedValue({
-    data: {
-      values: [
-        ['Food', '500', 'EUR'],
-        ['Rent', '€500', 'EUR'],
-        ['Missing'],
-        ['Legacy', '12 EUR', 'EUR'],
-      ],
-    },
-  });
+  mockSpreadsheetsGet.mockResolvedValue(
+    budgetGridResponse('Mar', [
+      ['Food', '500', 'EUR'],
+      ['Rent', '€500', 'EUR'],
+      ['Missing'],
+      ['Legacy', '12 EUR', 'EUR'],
+    ]),
+  );
   expect(await readMonthBudget(TEST_CONN, TEST_SPREADSHEET, 'Mar')).toEqual([
     { category: 'Food', limit: 500, currency: 'EUR' },
   ]);
 });
 
 function mockBudgetValueRendering(formattedRows: unknown[][], rawRows: unknown[][]): void {
-  mockValuesGet.mockImplementation(async (request: unknown) => {
-    const unformatted =
-      request !== null &&
-      typeof request === 'object' &&
-      'valueRenderOption' in request &&
-      request.valueRenderOption === 'UNFORMATTED_VALUE';
-    return { data: { values: unformatted ? rawRows : formattedRows } };
-  });
+  mockSpreadsheetsGet.mockResolvedValue(budgetGridResponse('Mar', rawRows, formattedRows));
 }
 
 test.each([
@@ -181,13 +175,14 @@ test.each([
     amount: 0,
     currency: 'EUR',
   });
-  expect(mockValuesGet.mock.calls[0]?.[0]).toEqual({
+  expect(mockSpreadsheetsGet.mock.calls.at(-1)?.[0]).toEqual({
     spreadsheetId: TEST_SPREADSHEET,
-    range: 'Mar!A2:C',
-    valueRenderOption: 'UNFORMATTED_VALUE',
+    ranges: ['Mar!A2:C'],
+    fields:
+      'sheets(properties(title),data(startRow,startColumn,rowData(values(effectiveValue,formattedValue))))',
   });
-  if (signal) expect(mockValuesGet.mock.calls[0]?.[1]).toEqual({ signal });
-  else expect(mockValuesGet.mock.calls[0]).toHaveLength(1);
+  if (signal) expect(mockSpreadsheetsGet.mock.calls.at(-1)?.[1]).toEqual({ signal });
+  else expect(mockSpreadsheetsGet.mock.calls.at(-1)).toHaveLength(1);
 });
 
 test('non-strict reads request raw values and skip malformed text limits', async () => {
@@ -208,10 +203,11 @@ test('non-strict reads request raw values and skip malformed text limits', async
     { category: 'Food', limit: 500, currency: 'EUR' },
     { category: 'Rent', limit: 800, currency: 'EUR' },
   ]);
-  expect(mockValuesGet.mock.calls[0]?.[0]).toEqual({
+  expect(mockSpreadsheetsGet.mock.calls.at(-1)?.[0]).toEqual({
     spreadsheetId: TEST_SPREADSHEET,
-    range: 'Mar!A2:C',
-    valueRenderOption: 'UNFORMATTED_VALUE',
+    ranges: ['Mar!A2:C'],
+    fields:
+      'sheets(properties(title),data(startRow,startColumn,rowData(values(effectiveValue,formattedValue))))',
   });
 });
 
@@ -232,4 +228,5 @@ test('a categorized raw text limit still aborts strict sync before any destructi
   expect(importFromSheet).not.toHaveBeenCalled();
   expect(createCategory).not.toHaveBeenCalled();
   expect(transaction).not.toHaveBeenCalled();
+  expect(logMock.error).toHaveBeenCalled();
 });
