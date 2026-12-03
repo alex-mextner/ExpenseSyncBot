@@ -52,16 +52,6 @@ export interface SmallMultiplesConfig {
   label?: string;
 }
 
-export type WidgetTypeConfig =
-  | { type: 'StatCard'; config: StatCardConfig }
-  | { type: 'KPIBand'; config: KPIBandConfig }
-  | { type: 'Ticker'; config: TickerConfig }
-  | { type: 'Sparkline'; config: SparklineConfig }
-  | { type: 'BarChart'; config: BarChartConfig }
-  | { type: 'BalanceLine'; config: BalanceLineConfig }
-  | { type: 'Heatmap'; config: HeatmapConfig }
-  | { type: 'SmallMultiples'; config: SmallMultiplesConfig };
-
 export interface WidgetConfig {
   id: string;
   type: WidgetType;
