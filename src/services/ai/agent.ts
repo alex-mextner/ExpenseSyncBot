@@ -234,6 +234,7 @@ export class ExpenseBotAgent {
   private recovering = false;
   private monetaryMessage = '';
   private monetaryCurrency: string | null = null;
+  private monetaryCurrencyRequired = false;
   /** Executed occurrences are distinct even when two requested purchases have identical fields. */
   private readonly writeAttempts: WriteAttempt[] = [];
   private recoveryWrites: WriteAttempt[] = [];
@@ -297,6 +298,7 @@ export class ExpenseBotAgent {
       );
       this.monetaryMessage = monetaryRequest.text;
       this.monetaryCurrency = monetaryRequest.currency;
+      this.monetaryCurrencyRequired = monetaryRequest.currencyRequired === true;
       this.financialEvidence = new FinancialEvidence(
         this.monetaryMessage,
         monetaryRequest.currency ||
@@ -349,6 +351,7 @@ export class ExpenseBotAgent {
     this.readOnlyRepair = false;
     this.recovering = false;
     this.monetaryCurrency = null;
+    this.monetaryCurrencyRequired = false;
     this.writeAttempts.length = 0;
     this.recoveryWrites = [];
     this.recoveryBaseline = [];
@@ -1015,6 +1018,7 @@ export class ExpenseBotAgent {
     toolCallNames: string[],
   ): Promise<ExecutedRound> {
     const executed: ExecutedRound = { results: [], repeatedCallIds: new Set(), dataCalls: 0 };
+    this.financialEvidence.beginToolRound();
     for (const tc of result.toolCalls) {
       const input = parseToolInput(tc.arguments);
       if (input === null) {
@@ -1146,6 +1150,7 @@ export class ExpenseBotAgent {
       this.financialEvidence.current(),
       currency,
       this.monetaryCurrency,
+      this.monetaryCurrencyRequired,
     );
     if (monetary) return monetary;
     if (name === 'render_table' && !checkFinancialTable(input, this.financialEvidence.current())) {
