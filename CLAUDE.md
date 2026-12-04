@@ -267,6 +267,8 @@ Automatic bank sync via ZenMoney plugin ecosystem. Syncs accounts and transactio
 
 **TBC card conversions:** The bank does not expose a reliable automatic/manual flag. The provider adds private `tbcOperation` evidence after transfer pairing only when our shim opts into `features.tbcOperationMetadata`. Suppress a conversion notice only for a unique booked POS association in the same card family, credited account, currency and raw booking bucket; never use an amount cutoff. Keep raw history until classification: POS parsing can date the purchase before the incremental query window. Unknown exchanges remain visible. Preserve both transfer legs, original notice eligibility and delivered message IDs when refreshing classification; contradictory reference/ambiguity evidence must survive later partial history. Use current provider account titles for notice retries; card product `friendlyName` takes precedence over generic `typeText`.
 
+**Bank account identity in AI tools:** `get_bank_balances` and `get_bank_transactions` expose `(connection_id, account_id)` as the stable account key. Resolve transfer leg titles from the current account catalog, including hidden accounts; retain a different raw title as `original_title`. Never infer a new/hidden account from a renamed title or rewrite raw transfer history to fix display names. Preserve transfer `kind`, classification evidence and the purchase movement link in AI output: a `card_conversion` is purchase FX, not an additional household transfer or expense; a legacy transfer without `kind` remains unclassified.
+
 #### 7. Receipt Processing
 
 Photo-based receipt recognition: QR scanning, OCR, and AI extraction.
