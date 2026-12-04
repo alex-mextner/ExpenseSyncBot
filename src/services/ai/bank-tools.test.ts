@@ -168,6 +168,11 @@ describe('bank AI tools', () => {
         },
       },
     ]);
+    const rows = result.data as {
+      own_transfer: { from: { original_title?: string }; to: { original_title?: string } };
+    }[];
+    expect(rows[1]?.own_transfer.from).not.toHaveProperty('original_title');
+    expect(rows[1]?.own_transfer.to).not.toHaveProperty('original_title');
     expect(transactions.map((tx) => tx.raw_data)).toEqual(originalRaw);
   });
 
@@ -197,6 +202,12 @@ describe('bank AI tools', () => {
     );
     transactions.push(
       makeBankTransaction({ id: 5, external_id: 'd_purchase', status: 'confirmed' }),
+      makeBankTransaction({
+        id: 6,
+        connection_id: 2,
+        external_id: 'd_purchase',
+        status: 'confirmed',
+      }),
     );
 
     const result = await executeTool('get_bank_transactions', {}, ctx);
@@ -220,7 +231,8 @@ describe('bank AI tools', () => {
         },
       },
       { own_transfer: { kind: null, purchase_movement_id: null, classification_reason: null } },
-      { external_id: 'd_purchase', own_transfer: null },
+      { connection_id: 1, external_id: 'd_purchase', own_transfer: null },
+      { connection_id: 2, external_id: 'd_purchase', own_transfer: null },
     ]);
   });
 

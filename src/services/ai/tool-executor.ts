@@ -652,6 +652,10 @@ function executeCalculate(input: Record<string, unknown>, ctx: AgentContext): To
 
 // === Bank tools ===
 
+function bankAccountKey(connectionId: number, accountId: string): string {
+  return `${connectionId}:${accountId}`;
+}
+
 function ownTransferDetails(
   rawData: string,
   connectionId: number,
@@ -661,7 +665,7 @@ function ownTransferDetails(
     const parsed = JSON.parse(rawData) as { own_transfer?: OwnAccountTransfer } | null;
     if (!parsed?.own_transfer) return null;
     const legDetails = ({ accountId, title, amount, currency }: OwnAccountTransfer['from']) => {
-      const currentTitle = accountTitles.get(`${connectionId}:${accountId}`) ?? title;
+      const currentTitle = accountTitles.get(bankAccountKey(connectionId, accountId)) ?? title;
       return {
         account_id: accountId,
         title: currentTitle,
@@ -703,7 +707,7 @@ function executeGetBankTransactions(input: Record<string, unknown>, ctx: AgentCo
   const accountTitles = new Map(
     database.bankAccounts
       .findByGroupId(ctx.groupId, true)
-      .map((a) => [`${a.connection_id}:${a.account_id}`, a.title]),
+      .map((a) => [bankAccountKey(a.connection_id, a.account_id), a.title]),
   );
 
   return {
@@ -714,7 +718,7 @@ function executeGetBankTransactions(input: Record<string, unknown>, ctx: AgentCo
       connection_id: tx.connection_id,
       account_id: tx.account_id,
       account_title: tx.account_id
-        ? (accountTitles.get(`${tx.connection_id}:${tx.account_id}`) ?? null)
+        ? (accountTitles.get(bankAccountKey(tx.connection_id, tx.account_id)) ?? null)
         : null,
       date: tx.date,
       amount: tx.amount,

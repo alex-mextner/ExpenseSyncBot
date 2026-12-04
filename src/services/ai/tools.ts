@@ -422,7 +422,7 @@ export const TOOL_DEFINITIONS: OpenAI.ChatCompletionTool[] = fromAnthropicFormat
   {
     name: 'get_bank_transactions',
     description:
-      'Get bank transactions for a period, scoped to this group. Use to answer questions about bank spending or reconciliation. Rows with own_transfer describe transfers between the group’s own accounts. Exclude them from spending totals. Identify accounts by (connection_id, account_id), never by title: titles may change. Transfer leg title is the current name when available; original_title preserves a different historical name, not a separate account. kind=card_conversion is technical FX for the purchase whose external_id matches purchase_movement_id: never count it as a separate household transfer or a second expense. kind=currency_exchange remains visible; null kind means legacy classification is unknown.',
+      'Get bank transactions for a period, scoped to this group. Use to answer questions about bank spending or reconciliation. Rows with own_transfer describe transfers between the group’s own accounts. Exclude them from spending totals. Identify accounts by (connection_id, account_id), never by title: titles may change. Transfer leg title is the current name when available; original_title preserves a different historical name, not a separate account. kind=card_conversion is technical FX for the purchase in the same connection_id whose external_id matches purchase_movement_id: never count it as a separate household transfer or a second expense. kind=currency_exchange remains visible; null kind means legacy classification is unknown.',
     input_schema: {
       type: 'object' as const,
       properties: {
