@@ -652,16 +652,32 @@ function executeCalculate(input: Record<string, unknown>, ctx: AgentContext): To
 
 // === Bank tools ===
 
-function ownTransferDetails(rawData: string) {
+function bankAccountKey(connectionId: number, accountId: string): string {
+  return `${connectionId}:${accountId}`;
+}
+
+function ownTransferDetails(
+  rawData: string,
+  connectionId: number,
+  accountTitles: ReadonlyMap<string, string>,
+) {
   try {
     const parsed = JSON.parse(rawData) as { own_transfer?: OwnAccountTransfer } | null;
     if (!parsed?.own_transfer) return null;
-    const legDetails = ({ title, amount, currency }: OwnAccountTransfer['from']) => ({
-      title,
-      amount,
-      currency,
-    });
+    const legDetails = ({ accountId, title, amount, currency }: OwnAccountTransfer['from']) => {
+      const currentTitle = accountTitles.get(bankAccountKey(connectionId, accountId)) ?? title;
+      return {
+        account_id: accountId,
+        title: currentTitle,
+        ...(currentTitle !== title ? { original_title: title } : {}),
+        amount,
+        currency,
+      };
+    };
     return {
+      kind: parsed.own_transfer.kind ?? null,
+      purchase_movement_id: parsed.own_transfer.purchaseMovementId ?? null,
+      classification_reason: parsed.own_transfer.classificationReason ?? null,
       from: legDetails(parsed.own_transfer.from),
       to: legDetails(parsed.own_transfer.to),
     };
@@ -687,11 +703,23 @@ function executeGetBankTransactions(input: Record<string, unknown>, ctx: AgentCo
   else if (statuses.length > 1) filters.status = statuses as BankTransaction['status'][];
 
   const transactions = database.bankTransactions.findByGroupId(ctx.groupId, filters);
+  // Hidden accounts still identify historical transfers; a rename never creates a new account.
+  const accountTitles = new Map(
+    database.bankAccounts
+      .findByGroupId(ctx.groupId, true)
+      .map((a) => [bankAccountKey(a.connection_id, a.account_id), a.title]),
+  );
 
   return {
     success: true,
     data: transactions.map((tx) => ({
       id: tx.id,
+      external_id: tx.external_id,
+      connection_id: tx.connection_id,
+      account_id: tx.account_id,
+      account_title: tx.account_id
+        ? (accountTitles.get(bankAccountKey(tx.connection_id, tx.account_id)) ?? null)
+        : null,
       date: tx.date,
       amount: tx.amount,
       currency: tx.currency,
@@ -699,7 +727,10 @@ function executeGetBankTransactions(input: Record<string, unknown>, ctx: AgentCo
       category_suggestion: null,
       status: tx.status,
       sign_type: tx.sign_type,
-      own_transfer: tx.status === 'skipped' ? ownTransferDetails(tx.raw_data) : null,
+      own_transfer:
+        tx.status === 'skipped'
+          ? ownTransferDetails(tx.raw_data, tx.connection_id, accountTitles)
+          : null,
     })),
   };
 }
@@ -759,6 +790,8 @@ function executeGetBankBalances(input: Record<string, unknown>, ctx: AgentContex
   return {
     success: true,
     data: filtered.map((a) => ({
+      connection_id: a.connection_id,
+      account_id: a.account_id,
       bank_name: database.bankConnections.findById(a.connection_id)?.bank_name,
       account_title: a.title,
       balance: a.balance,

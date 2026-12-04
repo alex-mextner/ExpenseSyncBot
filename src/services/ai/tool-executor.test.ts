@@ -602,8 +602,11 @@ describe('get_bank_transactions batch', () => {
       {
         id: 1,
         own_transfer: {
-          from: { title: 'Reserve', amount: 40, currency: 'EUR' },
-          to: { title: 'Main', amount: 44, currency: 'USD' },
+          kind: null,
+          purchase_movement_id: null,
+          classification_reason: null,
+          from: { account_id: 'a', title: 'Reserve', amount: 40, currency: 'EUR' },
+          to: { account_id: 'b', title: 'Main', amount: 44, currency: 'USD' },
         },
       },
       { id: 2, own_transfer: null },

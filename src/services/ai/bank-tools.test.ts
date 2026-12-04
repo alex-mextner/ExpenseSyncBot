@@ -1,12 +1,18 @@
-// src/services/ai/bank-tools.test.ts
+// Bank AI tools preserve account identity across renames and expose scoped bank data.
 
-import { describe, expect, mock, test } from 'bun:test';
+import { afterEach, beforeEach, describe, expect, mock, test } from 'bun:test';
+import type { BankAccount, BankTransaction, OwnAccountTransfer } from '../../database/types';
+import { makeBankTransaction } from '../../test-utils/fixtures';
 import { mockDatabase } from '../../test-utils/mocks/database';
+import { createMockLogger } from '../../test-utils/mocks/logger';
 
 type FindByGroupIdFn = (groupId: number, includeExcluded?: boolean) => unknown[];
 
 const mockFindByGroupId: { impl: FindByGroupIdFn } = { impl: () => [] };
 const mockFindById: { impl: (id: number) => unknown } = { impl: () => null };
+let transactions: BankTransaction[] = [];
+const logMock = createMockLogger();
+mock.module('../../utils/logger', () => ({ createLogger: () => logMock, logger: logMock }));
 
 mock.module('../../database', () => ({
   database: mockDatabase({
@@ -16,7 +22,7 @@ mock.module('../../database', () => ({
       ),
     },
     bankTransactions: {
-      findByGroupId: mock(() => []),
+      findByGroupId: mock(() => transactions),
       findUnmatched: mock(() => []),
     },
     bankConnections: {
@@ -43,7 +49,236 @@ const ctx: AgentContext = {
   telegramGroupId: TEST_GROUP_ID,
 };
 
+function account(overrides: Partial<BankAccount> = {}): BankAccount {
+  return {
+    id: 1,
+    connection_id: 4,
+    account_id: 'eur-account',
+    title: 'Family EUR',
+    balance: 100,
+    currency: 'EUR',
+    type: 'ccard',
+    is_excluded: 0,
+    updated_at: '',
+    ...overrides,
+  };
+}
+
 describe('bank AI tools', () => {
+  beforeEach(() => {
+    mockFindByGroupId.impl = () => [];
+    mockFindById.impl = () => null;
+    transactions = [];
+    logMock.error.mockClear();
+    logMock.warn.mockClear();
+  });
+
+  afterEach(() => {
+    expect(logMock.error).not.toHaveBeenCalled();
+    expect(logMock.warn).not.toHaveBeenCalled();
+  });
+
+  test('get_bank_balances exposes the stable connection and account identity', async () => {
+    mockFindByGroupId.impl = () => [account()];
+    const result = await executeTool('get_bank_balances', {}, ctx);
+    expect(result.success).toBe(true);
+    expect(result.data).toMatchObject([
+      { connection_id: 4, account_id: 'eur-account', account_title: 'Family EUR' },
+    ]);
+  });
+
+  test('renamed transfer legs join current balances by scoped IDs and retain their original titles', async () => {
+    const accounts = [
+      account(),
+      account({
+        id: 2,
+        account_id: 'usd-account',
+        title: 'Family USD',
+        currency: 'USD',
+        is_excluded: 1,
+      }),
+      account({ id: 3, connection_id: 5, title: 'Unrelated EUR' }),
+    ];
+    mockFindByGroupId.impl = (groupId, includeExcluded) =>
+      groupId === TEST_GROUP_ID
+        ? accounts.filter((a) => includeExcluded || a.is_excluded === 0)
+        : [];
+    const oldTransfer: OwnAccountTransfer = {
+      date: '2026-11-30',
+      from: {
+        accountId: 'eur-account',
+        externalId: 'out',
+        title: 'Card EUR',
+        amount: 100,
+        currency: 'EUR',
+      },
+      to: {
+        accountId: 'usd-account',
+        externalId: 'in',
+        title: 'Card USD',
+        amount: 105,
+        currency: 'USD',
+      },
+    };
+    const currentTransfer: OwnAccountTransfer = {
+      ...oldTransfer,
+      from: { ...oldTransfer.from, title: 'Family EUR' },
+      to: { ...oldTransfer.to, title: 'Family USD' },
+    };
+    transactions = [oldTransfer, currentTransfer].map((transfer, index) =>
+      makeBankTransaction({
+        id: index + 1,
+        connection_id: 4,
+        account_id: 'eur-account',
+        status: 'skipped',
+        raw_data: JSON.stringify({ own_transfer: transfer }),
+      }),
+    );
+    const originalRaw = transactions.map((tx) => tx.raw_data);
+
+    const result = await executeTool('get_bank_transactions', {}, ctx);
+    expect(result.success).toBe(true);
+    expect(result.data).toMatchObject([
+      {
+        connection_id: 4,
+        account_id: 'eur-account',
+        account_title: 'Family EUR',
+        own_transfer: {
+          from: {
+            account_id: 'eur-account',
+            title: 'Family EUR',
+            original_title: 'Card EUR',
+            amount: 100,
+            currency: 'EUR',
+          },
+          to: {
+            account_id: 'usd-account',
+            title: 'Family USD',
+            original_title: 'Card USD',
+            amount: 105,
+            currency: 'USD',
+          },
+        },
+      },
+      {
+        connection_id: 4,
+        own_transfer: {
+          from: { account_id: 'eur-account', title: 'Family EUR', amount: 100, currency: 'EUR' },
+          to: { account_id: 'usd-account', title: 'Family USD', amount: 105, currency: 'USD' },
+        },
+      },
+    ]);
+    const rows = result.data as {
+      own_transfer: { from: { original_title?: string }; to: { original_title?: string } };
+    }[];
+    expect(rows[1]?.own_transfer.from).not.toHaveProperty('original_title');
+    expect(rows[1]?.own_transfer.to).not.toHaveProperty('original_title');
+    expect(transactions.map((tx) => tx.raw_data)).toEqual(originalRaw);
+  });
+
+  test('technical card conversion preserves its purchase link instead of looking like an ordinary own transfer', async () => {
+    const transfer: OwnAccountTransfer = {
+      date: '2026-12-01',
+      from: {
+        accountId: 'eur',
+        externalId: 'out',
+        title: 'Card EUR',
+        amount: 42.5,
+        currency: 'EUR',
+      },
+      to: { accountId: 'usd', externalId: 'in', title: 'Card USD', amount: 45, currency: 'USD' },
+    };
+    transactions = [
+      { ...transfer, kind: 'card_conversion', purchaseMovementId: 'd_purchase' },
+      { ...transfer, kind: 'transfer' },
+      { ...transfer, kind: 'currency_exchange', classificationReason: 'ambiguous' },
+      transfer,
+    ].map((own_transfer, index) =>
+      makeBankTransaction({
+        id: index + 1,
+        status: 'skipped',
+        raw_data: JSON.stringify({ own_transfer }),
+      }),
+    );
+    transactions.push(
+      makeBankTransaction({ id: 5, external_id: 'd_purchase', status: 'confirmed' }),
+      makeBankTransaction({
+        id: 6,
+        connection_id: 2,
+        external_id: 'd_purchase',
+        status: 'confirmed',
+      }),
+    );
+
+    const result = await executeTool('get_bank_transactions', {}, ctx);
+    expect(result.success).toBe(true);
+    expect(result.data).toMatchObject([
+      {
+        own_transfer: {
+          kind: 'card_conversion',
+          purchase_movement_id: 'd_purchase',
+          classification_reason: null,
+        },
+      },
+      {
+        own_transfer: { kind: 'transfer', purchase_movement_id: null, classification_reason: null },
+      },
+      {
+        own_transfer: {
+          kind: 'currency_exchange',
+          purchase_movement_id: null,
+          classification_reason: 'ambiguous',
+        },
+      },
+      { own_transfer: { kind: null, purchase_movement_id: null, classification_reason: null } },
+      { connection_id: 1, external_id: 'd_purchase', own_transfer: null },
+      { connection_id: 2, external_id: 'd_purchase', own_transfer: null },
+    ]);
+  });
+
+  test('an unavailable account keeps its historical label instead of borrowing another connection title', async () => {
+    mockFindByGroupId.impl = () => [account({ connection_id: 5, title: 'Unrelated EUR' })];
+    transactions = [
+      makeBankTransaction({
+        connection_id: 4,
+        account_id: null,
+        status: 'skipped',
+        raw_data: JSON.stringify({
+          own_transfer: {
+            from: {
+              accountId: 'closed',
+              externalId: 'out',
+              title: 'Closed reserve',
+              amount: 30,
+              currency: 'EUR',
+            },
+            to: {
+              accountId: 'eur-account',
+              externalId: 'in',
+              title: 'Card EUR',
+              amount: 30,
+              currency: 'EUR',
+            },
+          },
+        }),
+      }),
+    ];
+
+    const result = await executeTool('get_bank_transactions', {}, ctx);
+    expect(result.success).toBe(true);
+    expect(result.data).toMatchObject([
+      {
+        connection_id: 4,
+        account_id: null,
+        account_title: null,
+        own_transfer: {
+          from: { account_id: 'closed', title: 'Closed reserve', amount: 30, currency: 'EUR' },
+          to: { account_id: 'eur-account', title: 'Card EUR', amount: 30, currency: 'EUR' },
+        },
+      },
+    ]);
+  });
+
   test('get_bank_balances returns empty list when no connections', async () => {
     mockFindByGroupId.impl = () => [];
     const result = await executeTool('get_bank_balances', { bank_name: 'all' }, ctx);
