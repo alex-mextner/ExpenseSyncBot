@@ -184,13 +184,15 @@ export async function recreateSpreadsheet(
   group: { id: number; default_currency: CurrencyCode; enabled_currencies: CurrencyCode[] },
   audit: AuditEntry,
 ): Promise<RecreateResult> {
+  const expenses = deps.loadExpensesForYear(group.id, audit.year);
+  const currencies = [
+    ...new Set([...group.enabled_currencies, ...expenses.map((expense) => expense.currency)]),
+  ];
   const { spreadsheetId: newId, spreadsheetUrl } = await deps.createExpenseSpreadsheet(
     conn,
     group.default_currency,
-    group.enabled_currencies,
+    currencies,
   );
-
-  const expenses = deps.loadExpensesForYear(group.id, audit.year);
   if (expenses.length > 0) {
     const rows: ExpenseRowData[] = expenses.map((e) => {
       const currency = e.currency as CurrencyCode;
@@ -198,9 +200,14 @@ export async function recreateSpreadsheet(
         date: e.date,
         category: e.category,
         comment: e.comment,
-        amounts: buildAmountsRecord(e.amount, currency, group.enabled_currencies),
+        amounts: buildAmountsRecord(e.amount, currency, currencies),
         eurAmount: e.eur_amount,
-        rate: deps.getExchangeRate(currency),
+        rate:
+          currency === 'EUR'
+            ? 1
+            : e.amount !== 0
+              ? e.eur_amount / e.amount
+              : deps.getExchangeRate(currency),
       };
     });
     await deps.appendExpenseRows(conn, newId, rows);

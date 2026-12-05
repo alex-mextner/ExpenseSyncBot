@@ -4,6 +4,12 @@
 import type { CurrencyCode } from '../../../config/constants';
 import { database } from '../../../database';
 import type { BankTransaction, Expense, Receipt, User } from '../../../database/types';
+import {
+  bankCardButtons,
+  bankCardCallback,
+  bankCardIsCurrent,
+  bankCardText,
+} from '../../../services/bank/legacy-card';
 import { editMessageText, sendMessage } from '../../../services/bank/telegram-sender';
 import { convertAnyToEUR, formatAmount } from '../../../services/currency/converter';
 import type { Ctx } from '../../types';
@@ -29,6 +35,20 @@ async function findCallbackUser(ctx: Ctx['CallbackQuery']): Promise<User | null>
   return user;
 }
 
+/** Render a corrected amount without claiming it; old callback versions remain invalid. */
+async function refreshChangedCard(
+  ctx: Ctx['CallbackQuery'],
+  txId: number,
+  groupId: number,
+): Promise<void> {
+  const current = database.bankTransactions.findById(txId, groupId);
+  await ctx.answerCallbackQuery({ text: 'Банк обновил данные. Проверь сумму и нажми ещё раз.' });
+  if (!current || current.status !== 'pending' || !ctx.message?.id) return;
+  await editMessageText(ctx.message.id, bankCardText(current, current.prefill_category ?? '—'), {
+    reply_markup: bankCardButtons(current),
+  });
+}
+
 // ─── Confirmation flow callbacks ──────────────────────────────────────────────
 
 /**
@@ -38,11 +58,13 @@ async function findCallbackUser(ctx: Ctx['CallbackQuery']): Promise<User | null>
 function claimPendingTransaction(
   txId: number,
   groupId: number,
-): BankTransaction | null | false | 'edit' {
+  callbackData: string | undefined,
+): BankTransaction | null | false | 'edit' | 'stale' {
   return database.transaction(() => {
     const freshTx = database.bankTransactions.findById(txId, groupId);
     if (!freshTx) return null;
     if (freshTx.status !== 'pending') return false;
+    if (!bankCardIsCurrent(freshTx, callbackData)) return 'stale';
     if (freshTx.edit_in_progress === 1) return 'edit'; // someone's editing it
     database.bankTransactions.setEditInProgress(txId, true);
     return freshTx;
@@ -79,7 +101,6 @@ async function autoLinkExactDuplicate(
 /** Fuzzy duplicate: show a link-or-new prompt — let the user decide. */
 async function promptFuzzyDuplicate(
   ctx: Ctx['CallbackQuery'],
-  txId: number,
   claimed: BankTransaction,
   match: Expense,
 ): Promise<void> {
@@ -93,8 +114,11 @@ async function promptFuzzyDuplicate(
       reply_markup: {
         inline_keyboard: [
           [
-            { text: '🔗 Связать', callback_data: `bank_merge:${txId}:${match.id}` },
-            { text: '➕ Новый расход', callback_data: `bank_new:${txId}` },
+            {
+              text: '🔗 Связать',
+              callback_data: bankCardCallback('bank_merge', claimed, match.id),
+            },
+            { text: '➕ Новый расход', callback_data: bankCardCallback('bank_new', claimed) },
           ],
         ],
       },
@@ -105,7 +129,6 @@ async function promptFuzzyDuplicate(
 /** Matching receipt (same amount ±5%, date, currency): offer to link the receipt instead. */
 async function promptReceiptMatch(
   ctx: Ctx['CallbackQuery'],
-  txId: number,
   claimed: BankTransaction,
   receiptMatch: Receipt,
 ): Promise<void> {
@@ -122,9 +145,9 @@ async function promptReceiptMatch(
           [
             {
               text: '🧾 Связать с чеком',
-              callback_data: `bank_receipt:${txId}:${receiptMatch.id}`,
+              callback_data: bankCardCallback('bank_receipt', claimed, receiptMatch.id),
             },
-            { text: '➕ Новый расход', callback_data: `bank_new:${txId}` },
+            { text: '➕ Новый расход', callback_data: bankCardCallback('bank_new', claimed) },
           ],
         ],
       },
@@ -146,7 +169,9 @@ async function askForComment(
     {
       ...replyParametersFor(tx),
       reply_markup: {
-        inline_keyboard: [[{ text: 'Без комментария', callback_data: `bank_nocomment:${txId}` }]],
+        inline_keyboard: [
+          [{ text: 'Без комментария', callback_data: bankCardCallback('bank_nocomment', tx) }],
+        ],
       },
     },
   );
@@ -170,7 +195,8 @@ export async function handleBankConfirmCallback(
 
   if (!(await findCallbackUser(ctx))) return;
 
-  const claimed = claimPendingTransaction(txId, group.id);
+  const claimed = claimPendingTransaction(txId, group.id, ctx.data);
+  if (claimed === 'stale') return refreshChangedCard(ctx, txId, group.id);
   if (claimed === null || claimed === false || claimed === 'edit') {
     await ctx.answerCallbackQuery({ text: claimFailureText(claimed) });
     return;
@@ -192,7 +218,7 @@ export async function handleBankConfirmCallback(
 
   const fuzzyMatch = fuzzy[0];
   if (fuzzyMatch) {
-    await promptFuzzyDuplicate(ctx, txId, claimed, fuzzyMatch);
+    await promptFuzzyDuplicate(ctx, claimed, fuzzyMatch);
     return;
   }
 
@@ -205,7 +231,7 @@ export async function handleBankConfirmCallback(
   );
   const receiptMatch = receiptMatches.exact[0] ?? receiptMatches.fuzzy[0];
   if (receiptMatch) {
-    await promptReceiptMatch(ctx, txId, claimed, receiptMatch);
+    await promptReceiptMatch(ctx, claimed, receiptMatch);
     return;
   }
 
@@ -231,6 +257,7 @@ export async function handleBankMergeCallback(
   const mergeResult = database.transaction(() => {
     const tx = database.bankTransactions.findById(txId, group.id);
     if (!tx || tx.status !== 'pending') return 'tx_done' as const;
+    if (!bankCardIsCurrent(tx, ctx.data)) return 'stale' as const;
 
     const expense = database.expenses.findById(expenseId);
     if (!expense || expense.group_id !== group.id) return 'expense_missing' as const;
@@ -252,6 +279,7 @@ export async function handleBankMergeCallback(
     return expense;
   });
 
+  if (mergeResult === 'stale') return refreshChangedCard(ctx, txId, group.id);
   if (mergeResult === 'tx_done') {
     await ctx.answerCallbackQuery({ text: 'Транзакция уже обработана' });
     return;
@@ -295,6 +323,7 @@ export async function handleBankReceiptCallback(
   const linkResult = database.transaction(() => {
     const tx = database.bankTransactions.findById(txId, group.id);
     if (!tx || tx.status !== 'pending') return 'tx_done' as const;
+    if (!bankCardIsCurrent(tx, ctx.data)) return 'stale' as const;
 
     const receipt = database.receipts.findById(receiptId);
     if (!receipt || receipt.group_id !== group.id) return 'receipt_missing' as const;
@@ -311,6 +340,7 @@ export async function handleBankReceiptCallback(
     return { receipt, expenses: receiptExpenses };
   });
 
+  if (linkResult === 'stale') return refreshChangedCard(ctx, txId, group.id);
   if (linkResult === 'tx_done') {
     await ctx.answerCallbackQuery({ text: 'Транзакция уже обработана' });
     return;
@@ -357,6 +387,7 @@ export async function handleBankNewCallback(
     return;
   }
 
+  if (!bankCardIsCurrent(tx, ctx.data)) return refreshChangedCard(ctx, txId, group.id);
   await askForComment(ctx, txId, tx);
 }
 
@@ -374,10 +405,11 @@ export async function handleBankEditCallback(
   // Take write ownership before reading so sync cannot promote the row during the claim.
   const tx = database
     .getDb()
-    .transaction((): BankTransaction | null | false | 'edit' | 'user' => {
+    .transaction((): BankTransaction | null | false | 'edit' | 'user' | 'stale' => {
       const current = database.bankTransactions.findById(txId, group.id);
       if (!current) return null;
       if (current.status !== 'pending') return false;
+      if (!bankCardIsCurrent(current, ctx.data)) return 'stale';
       if (!ctx.from) return 'user';
 
       const pending = database.bankTransactions.findPendingByConnectionId(current.connection_id);
@@ -387,6 +419,7 @@ export async function handleBankEditCallback(
     })
     .immediate();
 
+  if (tx === 'stale') return refreshChangedCard(ctx, txId, group.id);
   if (tx === 'user') {
     await ctx.answerCallbackQuery({ text: 'Пользователь не найден' });
     return;
@@ -498,9 +531,11 @@ export async function handleBankNoCommentCallback(
     const freshTx = database.bankTransactions.findById(txId, group.id);
     if (!freshTx) return null;
     if (freshTx.status !== 'pending') return false;
+    if (!bankCardIsCurrent(freshTx, ctx.data)) return 'stale';
     return freshTx;
   });
 
+  if (confirmed === 'stale') return refreshChangedCard(ctx, txId, group.id);
   if (confirmed === null) {
     await ctx.answerCallbackQuery({ text: 'Транзакция не найдена' });
     return;

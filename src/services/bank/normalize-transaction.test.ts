@@ -265,3 +265,15 @@ describe('normalizePluginsTransaction', () => {
     expect(normalizePluginsTransaction(tx, accountCurrencyMap)).toBeNull();
   });
 });
+
+test('preserves explicit booked and held evidence without inferring unknown booking state', () => {
+  expect(
+    normalizePluginsTransaction(makePluginsTx({ hold: false }), accountCurrencyMap)?.hold,
+  ).toBe(false);
+  expect(normalizePluginsTransaction(makePluginsTx({ hold: true }), accountCurrencyMap)?.hold).toBe(
+    true,
+  );
+  expect(
+    normalizePluginsTransaction(makePluginsTx({ hold: null }), accountCurrencyMap)?.hold,
+  ).toBeUndefined();
+});

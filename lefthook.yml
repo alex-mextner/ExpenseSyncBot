@@ -15,7 +15,7 @@ pre-push:
     global-git-hooks-dispatcher:
       run: '"${XDG_CONFIG_HOME:-$HOME/.config}/git/run-global-hooks" pre-push'
     tests:
-      # scripts/pre-push-tests.sh: the full suite (on the server where server-run is installed),
+      # scripts/pre-push-tests.sh: the full suite on an approved server runner,
       # skipped for a push of preservation refs only (refs/wip/*, refs/heads/archive/*).
       run: sh scripts/pre-push-tests.sh
       use_stdin: true

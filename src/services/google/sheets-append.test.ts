@@ -684,3 +684,39 @@ describe('appendExpenseRowsRaw', () => {
     expect(args.requestBody.values).toEqual([['2026-04-10', 'Food', '']]);
   });
 });
+
+describe('append confirmation', () => {
+  const row = {
+    date: '2026-11-30',
+    category: 'Tools',
+    comment: 'Synthetic',
+    amounts: { RSD: 500 },
+    eurAmount: 4.3,
+    rate: 0.0086,
+  };
+  test.each([
+    undefined,
+    0,
+    1,
+  ])('rejects missing or partial confirmation for two rows: %s', async (updatedRows) => {
+    mockValuesAppend.mockResolvedValue({
+      data: {
+        updates: {
+          updatedRange: 'Expenses!A2:F3',
+          ...(updatedRows === undefined ? {} : { updatedRows }),
+        },
+      },
+    });
+    await expect(appendExpenseRows(TEST_CONN, TEST_SPREADSHEET, [row, row])).rejects.toThrow(
+      'append confirmation',
+    );
+    expect(mockValuesAppend).toHaveBeenCalledTimes(1);
+  });
+  test('rejects a missing single-row receipt without repeating append', async () => {
+    mockValuesAppend.mockResolvedValue({ data: {} });
+    await expect(appendExpenseRow(TEST_CONN, TEST_SPREADSHEET, row)).rejects.toThrow(
+      'append confirmation',
+    );
+    expect(mockValuesAppend).toHaveBeenCalledTimes(1);
+  });
+});

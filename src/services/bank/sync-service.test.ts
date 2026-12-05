@@ -289,6 +289,8 @@ const bankAccountsUpsertMock = mock(
   },
 );
 
+mock.module('./proposal-service', () => ({ processBankProposals: async () => undefined }));
+
 mock.module('../../database', () => ({
   database: {
     bankConnections: {
@@ -318,6 +320,7 @@ mock.module('../../database', () => ({
       findByConnectionId: (id: number) => store.accounts.filter((a) => a.connection_id === id),
     },
     bankTransactions: {
+      storeEvidence: bankTxInsertIgnoreMock,
       insertIgnore: bankTxInsertIgnoreMock,
       storeOwnTransfer: (data: Omit<CreateBankTransactionData, 'status'>) => {
         const old = store.transactions.find(
@@ -1141,7 +1144,7 @@ describe('runSyncCycle — bank_cards_enabled toggle', () => {
     });
   }
 
-  it('cards disabled: upserts accounts without storing or confirming purchases', async () => {
+  it('cards disabled: retains purchases while avoiding prefill and confirmation messages', async () => {
     const conn = seedConnection({}, { bank_cards_enabled: 0 });
 
     const today = todayStr();
@@ -1176,9 +1179,9 @@ describe('runSyncCycle — bank_cards_enabled toggle', () => {
       balance: 100,
     });
 
-    // With cards off, purchases do not enter transaction storage.
-    expect(bankTxInsertIgnoreMock).not.toHaveBeenCalled();
-    expect(store.transactions.length).toBe(0);
+    // Card visibility does not erase the history used for reconciliation and subscriptions.
+    expect(bankTxInsertIgnoreMock).toHaveBeenCalledTimes(2);
+    expect(store.transactions.length).toBe(2);
 
     // No AI prefill, no confirmation card, no old-tx summary.
     expect(prefillMock).not.toHaveBeenCalled();
@@ -1186,7 +1189,7 @@ describe('runSyncCycle — bank_cards_enabled toggle', () => {
     expect(findOldTxSummaryCard()).toBeUndefined();
 
     const expensesSkippedLog = logMock.info.mock.calls.find(
-      (c) => typeof c[1] === 'string' && c[1].includes('expense transactions skipped'),
+      (c) => typeof c[1] === 'string' && c[1].includes('automatic cards skipped'),
     );
     expect(expensesSkippedLog).toBeTruthy();
 
@@ -1277,7 +1280,12 @@ describe('runSyncCycle — own-account transfers', () => {
     await triggerManualSync(conn.id);
     await triggerManualSync(conn.id);
 
-    expect(store.transactions).toHaveLength(1);
+    expect(store.transactions).toHaveLength(2);
+    expect(store.transactions[1]).toMatchObject({
+      external_id: 'purchase',
+      status: 'pending',
+      telegram_message_id: null,
+    });
     expect(store.transactions[0]).toMatchObject({
       connection_id: conn.id,
       external_id: 'out',

@@ -323,8 +323,11 @@ describe('auditAndRepairSpreadsheets — integration', () => {
     mockSpreadsheetsCreate.mockResolvedValue({
       data: { spreadsheetId: 'NEW-2026', spreadsheetUrl: 'https://docs.google.com/d/NEW-2026' },
     });
-    // appendExpenseRows reads Expenses!1:1 first to discover headers
+    // appendExpenseRows reads Expenses!1:1 first to discover headers.
     mockValuesGet.mockResolvedValue({ data: { values: [DEFAULT_HEADERS] } });
+    mockValuesAppend.mockResolvedValueOnce({
+      data: { updates: { updatedRange: 'Expenses!A2:F3', updatedRows: 2 } },
+    });
 
     const result = await auditAndRepairSpreadsheets(group);
 

@@ -8,6 +8,7 @@ import {
   SUPPORTED_CURRENCIES,
 } from '../../config/constants';
 import { createLogger } from '../../utils/logger.ts';
+import { persistCurrentBankFx } from '../bank/proposal-fx';
 
 const logger = createLogger('converter');
 
@@ -181,6 +182,13 @@ async function fetchExchangeRates(): Promise<Record<CurrencyCode, number> | null
     if (data.result !== 'success' || !data.rates) {
       logger.error('[CURRENCY] Invalid API response format');
       return null;
+    }
+
+    // Persist only the API's own dated observations, never the offline fallback table.
+    try {
+      persistCurrentBankFx(data);
+    } catch {
+      logger.warn('[CURRENCY] Could not persist dated bank FX observations');
     }
 
     // Convert from "1 EUR = X OTHER" to "1 OTHER = X EUR"

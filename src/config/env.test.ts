@@ -203,6 +203,7 @@ describe('env config loading', () => {
       'CLAUDE_API_TOKEN2',
       'GITHUB_TOKEN',
       'HF_TOKEN',
+      'JEV_API_KEY',
       'OPENROUTER_API_KEY',
     ]);
     // Claude stays optional: CLAUDE_API_TOKEN is exposed (empty) and its slots are skipped.

@@ -6,6 +6,7 @@ import { AiUsageEventsRepository } from './repositories/ai-usage-events.reposito
 import { BankAccountsRepository } from './repositories/bank-accounts.repository';
 import { BankConnectionsRepository } from './repositories/bank-connections.repository';
 import { BankCredentialsRepository } from './repositories/bank-credentials.repository';
+import { BankProposalsRepository } from './repositories/bank-proposals.repository';
 import { BankTransactionsRepository } from './repositories/bank-transactions.repository';
 import { type BudgetReadRepository, BudgetRepository } from './repositories/budget.repository';
 import { BudgetPromptRepository } from './repositories/budget-prompt.repository';
@@ -50,6 +51,7 @@ export class DatabaseService {
   public adviceLogs: AdviceLogRepository;
   public syncSnapshots: SyncSnapshotRepository;
   public devTasks: DevTaskRepository;
+  public bankProposals: BankProposalsRepository;
   public bankConnections: BankConnectionsRepository;
   public bankCredentials: BankCredentialsRepository;
   public bankAccounts: BankAccountsRepository;
@@ -80,6 +82,7 @@ export class DatabaseService {
     this.adviceLogs = new AdviceLogRepository(this.db);
     this.syncSnapshots = new SyncSnapshotRepository(this.db);
     this.devTasks = new DevTaskRepository(this.db);
+    this.bankProposals = new BankProposalsRepository(this.db);
     this.bankConnections = new BankConnectionsRepository(this.db);
     this.bankCredentials = new BankCredentialsRepository(this.db);
     this.bankAccounts = new BankAccountsRepository(this.db);

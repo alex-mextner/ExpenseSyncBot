@@ -4,6 +4,7 @@
 import { aiTrajectoryAndUsageMigrations } from './ai-trajectories-and-usage';
 import { analyticsAndDevTaskMigrations } from './analytics-and-dev-tasks';
 import { bankIntegrationMigrations } from './bank-integration';
+import { bankProposalMigration } from './bank-proposals';
 import { bankSyncLeaseMigration } from './bank-sync-leases';
 import { budgetPromptMigrations } from './budget-prompts';
 import { coreTableMigrations } from './core-tables';
@@ -24,4 +25,5 @@ export const migrations: Migration[] = [
   ...budgetPromptMigrations,
   nativeCacheUsageMigration,
   bankSyncLeaseMigration,
+  bankProposalMigration,
 ];

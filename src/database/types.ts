@@ -439,6 +439,11 @@ export interface BankTransaction {
   prefill_category: string | null;
   prefill_comment: string | null;
   status: 'pending' | 'confirmed' | 'skipped' | 'skipped_reversal';
+  /** First observed explicit settlement; UI pending does not describe bank booking. */
+  booked_at?: string | null;
+  /** Versions the economic facts shown by legacy bank confirmation buttons. */
+  evidence_revision?: number;
+  booking_origin?: 'live' | 'historical';
   created_at: string;
 }
 

@@ -7,10 +7,8 @@
 # could not save that work off this machine (#340). No workflow runs on a push of them; work that
 # ships goes through a PR, whose CI runs the suite, from a branch whose push runs it here too.
 #
-# The full suite never runs on the shared workstation (CLAUDE.md § Heavy work runs on the server):
-# where server-run is installed the push waits for the server run; elsewhere it runs locally.
-# Absolute path first: a GUI/IDE git has no ~/.local/bin on PATH, and a silent local fallback on
-# that machine is the overload this exists to prevent.
+# Full suites run on clvm/home via server-run or in established CI, not on the workstation.
+# A missing approved runner fails closed. The suite's exit status still gates every feature push.
 set -eu
 
 preservation=0
@@ -35,6 +33,11 @@ fi
 r="$HOME/.agents/skills/server-offload/server-run"
 [ -x "$r" ] || r=$(command -v server-run) || r=
 if [ -n "$r" ]; then
-  exec "$r" -- bun run test
+  exec "$r" --timeout 900 -- env TEST_CONCURRENCY=6 bun run test
 fi
-exec bun run test
+# The checkout may already be on an owner-approved worker.
+case "$(hostname -s 2>/dev/null || true)" in
+  clvm|home) exec env TEST_CONCURRENCY=6 nice -n 10 bun run test ;;
+esac
+echo 'pre-push: server-run is required for the full test suite; no local fallback' >&2
+exit 2

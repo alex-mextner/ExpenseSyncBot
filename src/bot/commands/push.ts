@@ -1,6 +1,11 @@
 /** /push command handler — writes local expenses to Google Sheets and reconciles missing rows */
 import { database } from '../../database';
 import type { Expense } from '../../database/types';
+import {
+  bankProposalExpenseIds,
+  protectedBankProposalExpenseIds,
+  recoverBankProposalSheetDelivery,
+} from '../../services/bank/proposal-sheet-delivery';
 import { sendMessage } from '../../services/bank/telegram-sender';
 import { getExpenseRecorder } from '../../services/expense-recorder';
 import { googleConn, readExpensesFromSheet, type SheetRow } from '../../services/google/sheets';
@@ -98,6 +103,17 @@ export async function handlePushCommand(
 
   try {
     logger.info(`[PUSH] Reading expenses from database for group ${group.id}`);
+    const unresolvedBefore = protectedBankProposalExpenseIds(group.id);
+    const recovery = await recoverBankProposalSheetDelivery(group.id);
+    const unresolved = protectedBankProposalExpenseIds(group.id);
+    const bankOwned = bankProposalExpenseIds(group.id);
+    const reconciled = [...unresolvedBefore].filter((id) => !unresolved.has(id)).length;
+    const deliveryNote =
+      (reconciled > 0 ? `\n✓ Банковских записей подтверждено в таблице: ${reconciled}` : '') +
+      (recovery.requeued > 0
+        ? `\n↻ Банковских строк отправлено на восстановление: ${recovery.requeued}`
+        : '') +
+      (recovery.unresolved > 0 ? `\n⏳ Ожидают сверки с таблицей: ${recovery.unresolved}` : '');
 
     // Read all expenses from DB (use large limit to get all)
     const dbExpenses = database.expenses.findByGroupId(group.id, 100000);
@@ -116,7 +132,7 @@ export async function handlePushCommand(
 
     // Filter DB expenses that don't exist in sheet
     const expensesToAdd = dbExpenses.filter(
-      (expense) => !existingKeys.has(makeDbExpenseKey(expense)),
+      (expense) => !bankOwned.has(expense.id) && !existingKeys.has(makeDbExpenseKey(expense)),
     );
 
     logger.info(
@@ -125,10 +141,13 @@ export async function handlePushCommand(
 
     if (expensesToAdd.length === 0) {
       await sendMessage(
-        `✅ Все данные уже синхронизированы!\n\n` +
+        (bankOwned.size > 0
+          ? '✅ Проверка таблицы завершена.\n\n'
+          : '✅ Все данные уже синхронизированы!\n\n') +
           `📊 В БД: ${dbExpenses.length}\n` +
           `📋 В таблице: ${sheetExpenses.expenses.length}\n` +
-          `➕ Добавлено: 0`,
+          `➕ Добавлено: 0` +
+          deliveryNote,
       );
       return;
     }
@@ -143,7 +162,8 @@ export async function handlePushCommand(
       `✅ Push завершён!\n\n` +
       `📊 В БД: ${dbExpenses.length}\n` +
       `📋 Было в таблице: ${sheetExpenses.expenses.length}\n` +
-      `➕ Добавлено: ${addedCount}`;
+      `➕ Добавлено: ${addedCount}` +
+      deliveryNote;
 
     if (errorCount > 0) {
       message += `\n⚠️ Ошибок: ${errorCount}`;
