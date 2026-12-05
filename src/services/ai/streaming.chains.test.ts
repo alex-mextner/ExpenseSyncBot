@@ -48,6 +48,16 @@ describe('aiStreamRound fallback chain', () => {
     expect(await chainModels(chain)).toEqual(expected);
   });
 
+  it.each([
+    ['smart' as const, ['claude-smart', 'test-model', 'hf-test']],
+    ['fast' as const, ['claude-fast', 'test-fast', 'hf-fast']],
+    ['ocr' as const, ['claude-vision', 'hf-vision']],
+  ])('third credential alone keeps Claude available in the %s chain', async (chain, expected) => {
+    mockEnv.CLAUDE_API_TOKEN = '';
+    mockEnv.CLAUDE_API_TOKEN3 = 'tertiary-only';
+    expect(await chainModels(chain)).toEqual(expected);
+  });
+
   it('configured chains choose providers while Claude stays first and HF stays last', async () => {
     mockEnv.CLAUDE_API_TOKEN = 'test-claude';
     mockEnv.AI_SMART_CHAIN = { ...DEFAULT_ORDER, order: ['hf', 'claude'], fromEnv: true };
