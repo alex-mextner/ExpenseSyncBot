@@ -18,11 +18,13 @@ import { decryptData } from '../../utils/crypto';
 import { escapeHtml, neutralizeHtml } from '../../utils/html';
 import { createLogger } from '../../utils/logger.ts';
 import { convertAnyToEUR, formatAmount } from '../currency/converter';
+import { bankCardButtons, bankCardText as formatConfirmationCard } from './legacy-card';
 import { getOtpHint } from './otp-hints';
 import { cancelOtpRequest, registerOtpRequest } from './otp-manager';
 import { buildBankManageKeyboard, buildBankStatusText } from './panel-builder';
 import type { PrefillResult } from './prefill';
 import { preFillTransactions } from './prefill';
+import { processBankProposals } from './proposal-service';
 import type { BankPlugin, ScrapeResult, ZenAccount, ZenTransaction } from './registry';
 import { BANK_REGISTRY } from './registry';
 import { createZenMoneyShim } from './runtime';
@@ -69,6 +71,11 @@ export function startSyncService(): void {
         logger.error({ err, connectionId: conn.id }, 'Unhandled sync cycle error'),
       );
     }
+  });
+
+  // The month-end view and pending sheet deliveries also catch up without a live bank connection.
+  cron.schedule('15 * * * *', () => {
+    for (const group of database.groups.findAll()) void processBankProposals(group.id);
   });
 
   logger.info('Bank sync cron scheduled (every 30 min)');
@@ -281,18 +288,27 @@ async function processConnectionSync(
     const scraped = await scrapeBank(ctx);
     if (!lease.finishScrape()) return null;
 
+    const knownAccounts = new Set(
+      database.bankAccounts.findByConnectionId(connectionId).map((account) => account.account_id),
+    );
+    const historicalAccounts = new Set(
+      scraped.accounts
+        .filter((account) => !knownAccounts.has(account.id))
+        .map((account) => account.id),
+    );
     upsertAccounts(connectionId, scraped.accounts);
     const activity = normalizeScrapedActivity(connectionId, scraped, conn.bank_name);
     await syncOwnTransfers(ctx, activity.transfers);
     if (!keepLease()) return null;
 
-    await syncExpenseTransactionsIfEnabled(ctx, activity.transactions);
+    await syncExpenseTransactionsIfEnabled(ctx, activity.transactions, historicalAccounts);
     const updated = updateLeasedConnection(connectionId, keepLease, {
       consecutive_failures: 0,
       last_sync_at: ctx.toDate.toISOString(),
       last_error: null,
     });
     if (!updated) return null;
+    await processBankProposals(ctx.group.id);
 
     logger.info(
       {
@@ -773,15 +789,9 @@ function formatOwnTransferNotice(
 async function syncExpenseTransactionsIfEnabled(
   ctx: SyncContext,
   transactions: ZenTransaction[],
+  historicalAccounts: Set<string>,
 ): Promise<void> {
   const { connectionId, group, conn } = ctx;
-  if (!group.bank_cards_enabled) {
-    logger.info(
-      { connectionId, groupId: group.id, transactions: transactions.length },
-      'Bank cards disabled for group — expense transactions skipped',
-    );
-    return;
-  }
   if (transactions.length === 0) return;
 
   // Load approved merchant rules once for this cycle
@@ -791,8 +801,23 @@ async function syncExpenseTransactionsIfEnabled(
   // Phase 1: insert all transactions into DB
   const newPendingTxs: BankTransaction[] = [];
   for (const tx of transactions) {
-    const inserted = insertBankTransaction(connectionId, tx, approvedRules);
+    const inserted = insertBankTransaction(
+      connectionId,
+      tx,
+      approvedRules,
+      conn.last_sync_at === null || (tx.account !== undefined && historicalAccounts.has(tx.account))
+        ? 'historical'
+        : 'live',
+    );
     if (inserted) newPendingTxs.push(inserted);
+  }
+
+  if (!group.bank_cards_enabled) {
+    logger.info(
+      { connectionId, groupId: group.id, transactions: transactions.length },
+      'Bank cards disabled for group — automatic cards skipped',
+    );
+    return;
   }
 
   // Phase 2+3: AI prefill, per-tx confirmation cards, and old-tx summary
@@ -804,6 +829,7 @@ function insertBankTransaction(
   connectionId: number,
   tx: ZenTransaction,
   approvedRules: MerchantRule[],
+  mode: 'live' | 'historical',
 ): BankTransaction | null {
   const amount = Math.abs(tx.sum);
   if (amount === 0) return null;
@@ -818,23 +844,34 @@ function insertBankTransaction(
   const txDate = tx.date.includes('T') ? (tx.date.split('T')[0] ?? tx.date) : tx.date;
   const txTime = extractTime(tx.date);
 
-  const inserted = database.bankTransactions.insertIgnore({
-    connection_id: connectionId,
-    external_id: tx.id,
-    account_id: tx.account ?? null,
-    date: txDate,
-    time: txTime,
-    amount,
-    sign_type: signType,
-    currency: tx.currency,
-    merchant: tx.merchant ?? null,
-    merchant_normalized: merchantNormalized,
-    mcc: tx.mcc ?? null,
-    raw_data: JSON.stringify(tx),
-    status,
-  });
+  const inserted = database.bankTransactions.storeEvidence(
+    {
+      connection_id: connectionId,
+      external_id: tx.id,
+      account_id: tx.account ?? null,
+      date: txDate,
+      time: txTime,
+      amount,
+      sign_type: signType,
+      currency: tx.currency,
+      invoice_amount: tx.invoice_sum ?? null,
+      invoice_currency: tx.invoice_currency ?? null,
+      merchant: tx.merchant ?? null,
+      merchant_normalized: merchantNormalized,
+      mcc: tx.mcc ?? null,
+      raw_data: JSON.stringify(tx),
+      status,
+    },
+    new Date().toISOString(),
+    mode,
+  );
 
-  return inserted && status === 'pending' ? inserted : null;
+  return inserted &&
+    status === 'pending' &&
+    tx.hold !== true &&
+    inserted.telegram_message_id === null
+    ? inserted
+    : null;
 }
 
 /**
@@ -1022,6 +1059,10 @@ export function normalizePluginsTransaction(
   const result: ZenTransaction = { id, sum, currency, date: rawDateToString(raw.date) };
 
   if (accId) result.account = accId;
+  if (typeof raw.hold === 'boolean') result.hold = raw.hold;
+  if (raw.merchant && 'country' in raw.merchant && raw.merchant.country) {
+    result.merchant_country = raw.merchant.country;
+  }
   applyInvoice(result, movement, currency);
   applyMerchant(result, raw.merchant);
   if (raw.comment) result.comment = raw.comment;
@@ -1092,14 +1133,7 @@ async function sendTodayCard(
 
   const result = await withChatContext(group.telegram_group_id, conn.panel_message_thread_id, () =>
     sendMessage(cardText, {
-      reply_markup: {
-        inline_keyboard: [
-          [
-            { text: '✅ Принять', callback_data: `bank_confirm:${inserted.id}` },
-            { text: '✏️ Исправить', callback_data: `bank_edit:${inserted.id}` },
-          ],
-        ],
-      },
+      reply_markup: bankCardButtons(inserted),
     }),
   );
 
@@ -1154,28 +1188,6 @@ async function pushAutomaticCards(
   }
 }
 
-function formatConfirmationCard(
-  tx: BankTransaction,
-  category: string,
-  bankName: string,
-  isLarge: boolean,
-): string {
-  const prefix = isLarge ? '⚠️ Крупная транзакция' : '💳';
-  const merchant = escapeHtml(tx.merchant_normalized ?? tx.merchant ?? 'Неизвестно');
-  const mccLine = tx.mcc ? `\n🏷 MCC: ${tx.mcc}` : '';
-  const dateTime = tx.time ? `${tx.date} ${tx.time}` : tx.date;
-
-  const amountStr =
-    tx.invoice_amount != null && tx.invoice_currency
-      ? `${formatAmount(tx.invoice_amount, tx.invoice_currency)} (${formatAmount(tx.amount, tx.currency)})`
-      : formatAmount(tx.amount, tx.currency);
-
-  return `${prefix} ${escapeHtml(bankName)} — ${amountStr}
-📅 ${dateTime}
-📍 ${merchant}
-🗂 Категория: ${escapeHtml(category)}${mccLine}`;
-}
-
 async function sendConfirmationCard(
   tx: BankTransaction,
   category: string,
@@ -1187,14 +1199,7 @@ async function sendConfirmationCard(
   const cardText = formatConfirmationCard(tx, category, conn.display_name, isLarge);
 
   const result = await sendMessage(cardText, {
-    reply_markup: {
-      inline_keyboard: [
-        [
-          { text: '✅ Принять', callback_data: `bank_confirm:${tx.id}` },
-          { text: '✏️ Исправить', callback_data: `bank_edit:${tx.id}` },
-        ],
-      ],
-    },
+    reply_markup: bankCardButtons(tx),
   });
 
   if (result) {

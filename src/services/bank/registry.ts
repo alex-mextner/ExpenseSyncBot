@@ -20,6 +20,9 @@ export interface ZenAccount {
 export interface ZenTransaction {
   id: string;
   date: string;
+  /** Explicit bank authorization state; absence is unknown, not booked. */
+  hold?: boolean;
+  merchant_country?: string;
   sum: number; // negative = debit/outgoing, positive = credit/incoming (ZenMoney convention)
   currency: string;
   merchant?: string;

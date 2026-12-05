@@ -270,6 +270,16 @@ async function ensureColumnsForCurrencies(
   return headers;
 }
 
+/** An HTTP success with an incomplete receipt is uncertain; never retry the append blindly. */
+function assertAppendReceipt(updatedRows: number | null | undefined, expectedRows: number): void {
+  if (updatedRows === expectedRows) return;
+  logger.error(
+    { expectedRows, updatedRows: updatedRows ?? null },
+    '[SHEETS] Append did not confirm all requested rows',
+  );
+  throw new Error('Google Sheets append confirmation was incomplete; reconcile before retrying');
+}
+
 async function appendExpenseRowsImpl(
   conn: GoogleConn,
   spreadsheetId: string,
@@ -320,9 +330,7 @@ async function appendExpenseRowsImpl(
   const updatedRows = response.data.updates?.updatedRows;
   logger.info(`[SHEETS-BATCH] Appended ${updatedRows} rows, range=${updatedRange}`);
 
-  if (!updatedRows || updatedRows === 0) {
-    logger.error('[SHEETS-BATCH] No rows appended');
-  }
+  assertAppendReceipt(updatedRows, rows.length);
 }
 
 async function appendExpenseRowImpl(
@@ -377,11 +385,7 @@ async function appendExpenseRowImpl(
     `[SHEETS] API response: range=${updatedRange}, rows=${updatedRows}, cells=${response.data.updates?.updatedCells}`,
   );
 
-  if (!updatedRows || updatedRows === 0) {
-    logger.error(
-      `[SHEETS] No rows were appended! Full response: ${JSON.stringify(response.data, null, 2)}`,
-    );
-  }
+  assertAppendReceipt(updatedRows, 1);
 }
 
 /**

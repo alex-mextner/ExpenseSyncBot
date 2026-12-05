@@ -12,10 +12,12 @@ import {
   buildCombinedBankStatusText,
   timeSince,
 } from '../../services/bank/panel-builder';
+import { showBankProposals } from '../../services/bank/proposal-service';
 import { getBankList, lookupBank } from '../../services/bank/registry';
 import { triggerManualSync } from '../../services/bank/sync-service';
 import { sendMessage } from '../../services/bank/telegram-sender';
 import { convertAnyToEUR } from '../../services/currency/converter';
+import { chatStorage } from '../../utils/chat-context';
 import { neutralizeHtml } from '../../utils/html';
 import { createLogger } from '../../utils/logger.ts';
 import type { BotInstance, Ctx } from '../types';
@@ -48,6 +50,15 @@ export async function handleBankCommand(ctx: Ctx['Command'], group: Group): Prom
 
   // Parse argument, e.g. /bank tbc or /bank tbc-ge
   const arg = ctx.text?.split(' ')[1]?.trim().toLowerCase();
+
+  if (arg === 'proposals') {
+    await showBankProposals(
+      group,
+      ctx.text?.trim().split(/\s+/)[2],
+      chatStorage.getStore()?.threadId ?? null,
+    );
+    return;
+  }
 
   if (arg === 'отмена') {
     await handleWizardCancel(group.id);

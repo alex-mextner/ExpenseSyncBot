@@ -22,7 +22,7 @@ export interface ValuesGetResponse {
   data: { values: unknown[][] };
 }
 export interface ValuesAppendResponse {
-  data: { updates: { updatedRange: string; updatedRows: number } };
+  data: { updates?: { updatedRange?: string; updatedRows?: number } };
 }
 export interface ValuesAppendArgs {
   requestBody: { values: unknown[][] };

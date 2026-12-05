@@ -106,6 +106,24 @@ export interface RecordExpenseData {
   currency: CurrencyCode;
 }
 
+/** Writes the local row inside the proposal's existing SQLite transaction; delivery is separate. */
+export function recordBankProposalExpense(
+  expenses: Pick<ExpenseRepository, 'create'>,
+  groupId: number,
+  userId: number,
+  data: RecordExpenseData,
+  eurAmount: number,
+): Expense {
+  if (
+    !Number.isFinite(data.amount) ||
+    data.amount <= 0 ||
+    !Number.isFinite(eurAmount) ||
+    eurAmount < 0
+  ) {
+    throw new Error('Bank proposal amounts must be finite and positive');
+  }
+  return expenses.create({ group_id: groupId, user_id: userId, ...data, eur_amount: eurAmount });
+}
 /**
  * Input for recording a receipt item (one physical line on the receipt)
  */
@@ -207,8 +225,16 @@ export interface RecorderApi {
     userId: number,
     data: RecordReceiptData,
   ): Promise<RecordReceiptResult>;
-  pushToSheet(groupId: number, expenseList: Expense[]): Promise<void>;
-  deleteFromSheet(groupId: number, expense: Expense): Promise<{ deletedRowIndex: number | null }>;
+  pushToSheet(
+    groupId: number,
+    expenseList: Expense[],
+    options?: { spreadsheetId: string },
+  ): Promise<void>;
+  deleteFromSheet(
+    groupId: number,
+    expense: Expense,
+    options?: { spreadsheetId: string },
+  ): Promise<{ deletedRowIndex: number | null }>;
 }
 
 /**
@@ -454,6 +480,7 @@ export class ExpenseRecorder implements RecorderApi {
   async deleteFromSheet(
     groupId: number,
     expense: Expense,
+    options?: { spreadsheetId: string },
   ): Promise<{ deletedRowIndex: number | null }> {
     // Resolve the target sheet symmetrically with writes: year-specific if
     // registered, otherwise fall back to the current-year sheet. Without the
@@ -461,7 +488,11 @@ export class ExpenseRecorder implements RecorderApi {
     // was no 2024 registration at write time) would be marked "not found in
     // sheet" on delete, the DB row would be removed, and /sync would then
     // resurrect it from the still-present row in the current sheet.
-    const { conn, spreadsheetId } = this.resolveWriteConfigForDate(groupId, expense.date);
+    const config = this.resolveWriteConfigForDate(groupId, expense.date);
+    const spreadsheetId = options?.spreadsheetId ?? config.spreadsheetId;
+    if (options && !options.spreadsheetId.trim())
+      throw new Error('Missing confirmed spreadsheet target');
+    const { conn } = config;
     if (!conn || !spreadsheetId) {
       return { deletedRowIndex: null };
     }
@@ -489,12 +520,19 @@ export class ExpenseRecorder implements RecorderApi {
   /**
    * Push existing DB expenses to sheet (no new DB entries)
    */
-  async pushToSheet(groupId: number, expenseList: Expense[]): Promise<void> {
+  async pushToSheet(
+    groupId: number,
+    expenseList: Expense[],
+    options?: { spreadsheetId: string },
+  ): Promise<void> {
     const base = this.getGroupConfig(groupId);
     if (!base.conn || !base.spreadsheetId) {
       throw new Error(`Group ${groupId} not connected to Google Sheets`);
     }
 
+    if (options && !options.spreadsheetId.trim()) {
+      throw new Error('Missing confirmed spreadsheet target');
+    }
     if (expenseList.length === 0) return;
 
     const { conn, enabledCurrencies } = base;
@@ -514,19 +552,25 @@ export class ExpenseRecorder implements RecorderApi {
     }
 
     for (const [year, expenses] of byYear) {
-      const { spreadsheetId: targetSheet } = this.resolveWriteConfigForDate(
-        groupId,
-        `${year}-01-01`,
-      );
+      // Confirmed bank deliveries retain their actual sheet even when a date is edited.
+      const targetSheet =
+        options?.spreadsheetId ??
+        this.resolveWriteConfigForDate(groupId, `${year}-01-01`).spreadsheetId;
       if (!targetSheet) continue;
 
       const rows = expenses.map((expense) => ({
         date: expense.date,
         category: expense.category,
         comment: expense.comment,
-        amounts: buildAmountsRecord(expense.amount, expense.currency, enabledCurrencies),
+        amounts: buildAmountsRecord(expense.amount, expense.currency, [
+          ...new Set([...enabledCurrencies, expense.currency as CurrencyCode]),
+        ]),
         eurAmount: expense.eur_amount,
-        rate: this.eurConverter.getExchangeRate(expense.currency as CurrencyCode),
+        ...(expense.currency === 'EUR'
+          ? { rate: 1 }
+          : expense.amount > 0
+            ? { rate: expense.eur_amount / expense.amount }
+            : {}),
       }));
 
       await this.sheetWriter.appendExpenseRows(conn, targetSheet, rows);

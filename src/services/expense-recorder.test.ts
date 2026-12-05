@@ -615,6 +615,58 @@ describe('ExpenseRecorder', () => {
   });
 
   describe('pushToSheet()', () => {
+    it('uses the confirmed spreadsheet target even after a cross-year date edit', async () => {
+      const { groupId, userId } = seedGroup({ enabled_currencies: ['EUR'] });
+      groupSpreadsheets.setYear(groupId, 2025, 'sheet-2025');
+      groupSpreadsheets.setYear(groupId, 2026, 'sheet-2026');
+      const saved = expenses.create({
+        group_id: groupId,
+        user_id: userId,
+        date: '2025-12-31',
+        category: 'Tools',
+        comment: 'Known bank row',
+        amount: 100,
+        currency: 'USD',
+        eur_amount: 80,
+      });
+      await recorder.pushToSheet(groupId, [saved], { spreadsheetId: 'sheet-2026' });
+      expect(mockSheetWriter.appendExpenseRows).toHaveBeenCalledTimes(1);
+      expect(mockSheetWriter.appendExpenseRows).toHaveBeenCalledWith(
+        expect.anything(),
+        'sheet-2026',
+        [
+          expect.objectContaining({
+            date: '2025-12-31',
+            amounts: { EUR: null, USD: 100 },
+            eurAmount: 80,
+            rate: 0.8,
+          }),
+        ],
+      );
+      expect(mockConverter.getExchangeRate).not.toHaveBeenCalled();
+    });
+
+    it('preserves the recorded dated EUR rate and native currency even when it is not enabled', async () => {
+      const { groupId, userId } = seedGroup();
+      db.query("UPDATE groups SET enabled_currencies='[]' WHERE id=?").run(groupId);
+      const saved = expenses.create({
+        group_id: groupId,
+        user_id: userId,
+        date: '2026-03-20',
+        category: 'Tools',
+        comment: 'Historical bank charge',
+        amount: 100,
+        currency: 'USD',
+        eur_amount: 80,
+      });
+      await recorder.pushToSheet(groupId, [saved]);
+      expect(mockSheetWriter.appendExpenseRows).toHaveBeenCalledWith(
+        expect.anything(),
+        expect.anything(),
+        [expect.objectContaining({ amounts: { USD: 100 }, eurAmount: 80, rate: 0.8 })],
+      );
+    });
+
     it('writes existing DB expenses to sheet without creating new DB entries', async () => {
       const { groupId, userId } = seedGroup();
 

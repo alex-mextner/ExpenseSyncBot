@@ -37,6 +37,7 @@ import { executeGetTechnicalAnalysis } from './tool-executor/technical-analysis'
 import type { AgentContext, ToolResult } from './types';
 
 const logger = createLogger('tool-executor');
+const activeBankDeletes = new Map<string, Promise<ToolResult>>();
 
 interface ToolCall {
   input: Record<string, unknown>;
@@ -423,32 +424,175 @@ async function executeDeleteExpenseSingle(
     return { success: false, error: 'Access denied: expense belongs to a different group' };
   }
 
-  // Remove the matching row from Google Sheets BEFORE deleting from DB.
-  // The DB delete is the LAST step: if sheet delete fails, we must NOT touch
-  // the DB — the next /sync (auto-sync fires before get_expenses) would
-  // re-import the still-present sheet row, silently resurrecting the expense.
-  // That's the exact bug this whole fix addresses.
-  const { getExpenseRecorder } = await import('../expense-recorder');
-  let sheetSuffix = '';
-  try {
-    const sheetResult = await getExpenseRecorder().deleteFromSheet(ctx.groupId, expense);
-    if (sheetResult.deletedRowIndex === null) {
-      sheetSuffix = ' (not found in sheet — already removed manually?)';
-    }
-  } catch (err) {
-    const msg = err instanceof Error ? err.message : 'unknown';
+  const deleteKey = `${ctx.groupId}:${expenseId}`;
+  const active = activeBankDeletes.get(deleteKey);
+  if (active) return active;
+
+  // A bank proposal keeps its actual sheet identity even after a date edit changes the year.
+  const readBankClaims = () =>
+    database.queryAll<{
+      id: number;
+      status: string;
+      sheet_state: string;
+      sheet_spreadsheet_id: string | null;
+    }>(
+      `SELECT id, status, sheet_state, sheet_spreadsheet_id FROM bank_proposal_items
+       WHERE group_id = ? AND expense_id = ? ORDER BY id`,
+      ctx.groupId,
+      expenseId,
+    );
+  const bankClaims = readBankClaims();
+  const bankSheetId = bankClaims[0]?.sheet_spreadsheet_id;
+  if (
+    bankClaims.length &&
+    (!bankSheetId ||
+      bankClaims.some(
+        (claim) =>
+          claim.status !== 'recorded' ||
+          claim.sheet_state !== 'synced' ||
+          claim.sheet_spreadsheet_id !== bankSheetId,
+      ))
+  ) {
     return {
       success: false,
-      error: `Could not delete expense ${expenseId} from the sheet: ${msg}. DB row preserved to avoid silent resurrection on next sync. Run /repair if the sheet is inaccessible.`,
+      error: bankClaims.some((claim) => claim.sheet_state === 'delete_unknown')
+        ? 'The previous bank expense deletion is unconfirmed. Its expense and bank links are preserved; another deletion has not been attempted.'
+        : 'Bank expense delivery is not confirmed. Reconcile its sheet before deleting; the expense and bank links are preserved.',
     };
   }
 
-  database.expenses.delete(expenseId);
+  if (bankSheetId) {
+    const defaultSheet =
+      database.groupSpreadsheets.getByYear(ctx.groupId, Number(expense.date.slice(0, 4))) ??
+      database.groups.findById(ctx.groupId)?.spreadsheet_id;
+    const otherOwners = database.queryAll<{ sheet_spreadsheet_id: string | null }>(
+      `SELECT p.sheet_spreadsheet_id FROM expenses e
+       LEFT JOIN bank_proposal_items p ON p.expense_id = e.id AND p.group_id = e.group_id
+         AND p.status = 'recorded'
+       WHERE e.group_id = ? AND e.id != ? AND e.date = ? AND e.category = ?
+         AND e.comment = ? AND e.amount = ? AND e.currency = ? AND e.eur_amount != ?`,
+      ctx.groupId,
+      expenseId,
+      expense.date,
+      expense.category,
+      expense.comment,
+      expense.amount,
+      expense.currency,
+      expense.eur_amount,
+    );
+    if (otherOwners.some((owner) => (owner.sheet_spreadsheet_id ?? defaultSheet) === bankSheetId)) {
+      return {
+        success: false,
+        error:
+          'Several expenses have the same sheet row details but different EUR values. Resolve the ambiguous rows before deleting; the expense and bank links are preserved.',
+      };
+    }
+  }
 
-  return {
-    success: true,
-    output: `Expense ${expenseId} deleted (${expense.date} | ${expense.category} | ${expense.amount} ${expense.currency}).${sheetSuffix}`,
+  const removeExpense = async (): Promise<ToolResult> => {
+    // Remove the matching row from Google Sheets BEFORE deleting from DB.
+    // The DB delete is the LAST step: if sheet delete fails, we must NOT touch
+    // the DB — the next /sync (auto-sync fires before get_expenses) would
+    // re-import the still-present sheet row, silently resurrecting the expense.
+    // That's the exact bug this whole fix addresses.
+    const { getExpenseRecorder } = await import('../expense-recorder');
+    const expectedClaims = bankClaims.map((claim) => ({ ...claim, sheet_state: 'delete_unknown' }));
+    if (bankSheetId) {
+      const claimed = database.transaction(() => {
+        if (
+          JSON.stringify(readBankClaims()) !== JSON.stringify(bankClaims) ||
+          JSON.stringify(database.expenses.findById(expenseId)) !== JSON.stringify(expense)
+        )
+          return false;
+        database.exec(
+          `UPDATE bank_proposal_items SET sheet_state = 'delete_unknown', updated_at = datetime('now')
+           WHERE group_id = ? AND expense_id = ? AND status = 'recorded'
+             AND sheet_state = 'synced' AND sheet_spreadsheet_id = ?`,
+          ctx.groupId,
+          expenseId,
+          bankSheetId,
+        );
+        return true;
+      });
+      if (!claimed) {
+        return {
+          success: false,
+          error: 'Bank expense changed before deletion. No sheet row was deleted.',
+        };
+      }
+    }
+    let sheetSuffix = '';
+    try {
+      const recorder = getExpenseRecorder();
+      const sheetResult = bankSheetId
+        ? await recorder.deleteFromSheet(ctx.groupId, expense, { spreadsheetId: bankSheetId })
+        : await recorder.deleteFromSheet(ctx.groupId, expense);
+      if (sheetResult.deletedRowIndex === null) {
+        if (bankClaims.length) {
+          return {
+            success: false,
+            error:
+              'Deletion from the recorded sheet is unconfirmed. The expense and bank links are preserved. /sync does not clear this deletion state; a verified replacement spreadsheet can restore the saved record.',
+          };
+        }
+        sheetSuffix = ' (not found in sheet — already removed manually?)';
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'unknown';
+      return {
+        success: false,
+        error: bankClaims.length
+          ? `Deletion of bank expense ${expenseId} is unconfirmed: ${msg}. Its expense and bank links are preserved. /sync does not clear this deletion state; a verified replacement spreadsheet can restore the saved record.`
+          : `Could not delete expense ${expenseId} from the sheet: ${msg}. DB row preserved to avoid silent resurrection on next sync. Run /repair if the sheet is inaccessible.`,
+      };
+    }
+
+    if (bankClaims.length) {
+      const { deleteSyncedBankProposalExpense } = await import('../bank/proposal-sheet-delivery');
+      const deleted = database.transaction(() => {
+        // No stale local deletion after an in-flight reconnect or another edit.
+        if (
+          JSON.stringify(readBankClaims()) !== JSON.stringify(expectedClaims) ||
+          JSON.stringify(database.expenses.findById(expenseId)) !== JSON.stringify(expense)
+        )
+          return false;
+        // Only a confirmed removal receipt can finalize this durable deletion claim.
+        database.exec(
+          `UPDATE bank_proposal_items SET sheet_state = 'synced'
+           WHERE group_id = ? AND expense_id = ? AND status = 'recorded'
+             AND sheet_state = 'delete_unknown' AND sheet_spreadsheet_id IS ?`,
+          ctx.groupId,
+          expenseId,
+          bankSheetId ?? null,
+        );
+        return deleteSyncedBankProposalExpense(ctx.groupId, expenseId);
+      });
+      if (!deleted) {
+        return {
+          success: false,
+          error:
+            'Bank expense changed during sheet deletion. Its current local state was preserved. Check the current spreadsheet before another deletion; /sync does not clear an unresolved deletion state.',
+        };
+      }
+    } else {
+      database.expenses.delete(expenseId);
+    }
+
+    return {
+      success: true,
+      output: `Expense ${expenseId} deleted (${expense.date} | ${expense.category} | ${expense.amount} ${expense.currency}).${sheetSuffix}`,
+    };
   };
+
+  if (!bankClaims.length) return removeExpense();
+  // Coalesce concurrent attempts before either caller can delete another matching sheet row.
+  const pending = removeExpense();
+  activeBankDeletes.set(deleteKey, pending);
+  try {
+    return await pending;
+  } finally {
+    if (activeBankDeletes.get(deleteKey) === pending) activeBankDeletes.delete(deleteKey);
+  }
 }
 
 // === Sync tools ===
@@ -474,9 +618,15 @@ async function executeSyncFromSheets(ctx: AgentContext): Promise<ToolResult> {
     const moreSkipped = result.skipped.length - shownSkipped.length;
     const skipped =
       result.skipped.length > 0
-        ? `\nSkipped: ${result.skipped.length} sheet rows NOT written — their expense's author is missing in the DB:\n${shownSkipped
-            .map((e) =>
-              `${e.date} ${e.amount} ${e.currency} ${e.category} ${e.comment}`.slice(0, 150).trim(),
+        ? `\nSkipped: ${result.skipped.length} sheet rows require reconciliation:\n${shownSkipped
+            .map(
+              (e) =>
+                `${e.date} ${e.amount} ${e.currency} ${e.category} ${e.comment}`
+                  .slice(0, 150)
+                  .trim() +
+                (e.reason === 'ambiguous_bank_identity'
+                  ? ' — ambiguous bank row identity'
+                  : ' — expense author is missing in the DB'),
             )
             .join('\n')}${moreSkipped > 0 ? `\n…and ${moreSkipped} more` : ''}`
         : '';
