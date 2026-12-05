@@ -1,0 +1,4 @@
+# Route this personal repository to its own issue tracker.
+backend: github-issues
+github:
+  repo: alex-mextner/ExpenseSyncBot
