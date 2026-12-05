@@ -36,6 +36,7 @@ export function mockDatabase(
     'bankCredentials',
     'bankAccounts',
     'bankTransactions',
+    'bankProposals',
     'expenseItems',
     'receipts',
     'receiptItems',

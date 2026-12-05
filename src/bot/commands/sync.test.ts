@@ -139,6 +139,7 @@ const mockSyncSnapshots = {
 
 mock.module('../../database', () => ({
   database: {
+    queryAll: mock(() => []), // No bank proposals or pinned sheets in this isolated orchestration fixture.
     expenses: mockExpensesRepo,
     budgets: mockBudgetsRepo,
     syncSnapshots: mockSyncSnapshots,
@@ -149,6 +150,17 @@ mock.module('../../database', () => ({
     transaction: <T>(fn: () => T): T => fn(),
   },
   _budgetWriter: () => mockBudgetsRepo,
+}));
+
+mock.module('../../services/bank/proposal-sheet-delivery', () => ({
+  bankProposalExpenseIds: () => new Set<number>(),
+  protectedBankProposalExpenseIds: () => new Set<number>(),
+  flushBankProposalSheetDelivery: async () => {},
+  recoverBankProposalSheetDelivery: async () => ({ requeued: 0, unresolved: 0 }),
+  bindBankProposalSheetReplacement: () => {},
+  deleteSyncedBankProposalExpense: () => false,
+  prepareBankProposalRollback: () => new Map(),
+  restoreBankProposalRollback: () => {},
 }));
 
 const { handleSyncCommand } = await import('./sync');
@@ -212,6 +224,7 @@ describe('handleSyncCommand', () => {
 
   test('"/sync" shows "Синхронизирую..." before running', async () => {
     await handleSyncCommand(fakeCtx('/sync'), fakeGroup());
+    expect(logMock.error).not.toHaveBeenCalled();
 
     const firstText = sendMessageMock.mock.calls[0]?.[0] as string;
     expect(firstText).toContain('Синхронизирую');
@@ -219,6 +232,7 @@ describe('handleSyncCommand', () => {
 
   test('"/sync" with no expenses → no "rollback" hint, result message sent', async () => {
     await handleSyncCommand(fakeCtx('/sync'), fakeGroup());
+    expect(logMock.error).not.toHaveBeenCalled();
 
     const combined = sendMessageMock.mock.calls.map((c) => c[0]).join('\n');
     // handleSyncCommand only appends "/sync rollback" hint when pre-sync expenses existed
@@ -243,6 +257,7 @@ describe('handleSyncCommand', () => {
     ]);
 
     await handleSyncCommand(fakeCtx('/sync'), fakeGroup());
+    expect(logMock.error).not.toHaveBeenCalled();
 
     // handleSyncCommand saves a pre-sync snapshot; syncExpenses internally
     // also saves one. Either way ≥1 means the guard ran.
@@ -251,6 +266,7 @@ describe('handleSyncCommand', () => {
 
   test('"/sync rollback" with no snapshots → refusal message', async () => {
     await handleSyncCommand(fakeCtx('/sync rollback'), fakeGroup());
+    expect(logMock.error).not.toHaveBeenCalled();
 
     const text = sendMessageMock.mock.calls.map((c) => c[0]).join('\n');
     expect(text).toContain('Нет сохранённых снимков');
@@ -281,6 +297,7 @@ describe('handleSyncCommand', () => {
     snapshotBudgets['snap-1'] = [];
 
     await handleSyncCommand(fakeCtx('/sync rollback'), fakeGroup());
+    expect(logMock.error).not.toHaveBeenCalled();
 
     expect(mockSyncSnapshots.getExpenseSnapshots).toHaveBeenCalledWith('snap-1');
     expect(mockExpensesRepo.deleteAllByGroupId).toHaveBeenCalledWith(1);
@@ -299,6 +316,7 @@ describe('handleSyncCommand', () => {
     }));
 
     await handleSyncCommand(fakeCtx('/sync'), fakeGroup());
+    expect(logMock.error).not.toHaveBeenCalled();
 
     const combined = sendMessageMock.mock.calls.map((c) => c[0]).join('\n');
     expect(combined).toContain('EUR формулы');
@@ -313,6 +331,7 @@ describe('handleSyncCommand', () => {
     }));
 
     await handleSyncCommand(fakeCtx('/sync'), fakeGroup());
+    expect(logMock.error).not.toHaveBeenCalled();
 
     const combined = sendMessageMock.mock.calls.map((c) => c[0]).join('\n');
     expect(combined).toContain('нескольких валютах');

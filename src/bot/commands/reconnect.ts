@@ -5,6 +5,12 @@ import { google } from 'googleapis';
 import { InlineKeyboard } from 'gramio';
 import { database } from '../../database';
 import type { Budget, Expense, Group } from '../../database/types';
+import {
+  bankProposalExpenseIds,
+  bindBankProposalSheetReplacement,
+  protectedBankProposalExpenseIds,
+  recoverBankProposalSheetDelivery,
+} from '../../services/bank/proposal-sheet-delivery';
 import { sendMessage } from '../../services/bank/telegram-sender';
 import { getBudgetManager } from '../../services/budget-manager';
 import { getExchangeRate } from '../../services/currency/converter';
@@ -164,19 +170,26 @@ export async function auditAndRepairSpreadsheets(
     '[REPAIR] Lost spreadsheets detected — recreating',
   );
 
+  const copiedByYear = new Map<number, Expense[]>();
   const recreated = await recreateLostSpreadsheets(
     {
       createExpenseSpreadsheet,
       appendExpenseRows,
       writeMonthBudgetRow,
-      loadExpensesForYear: (groupId, year) =>
-        database.expenses
+      loadExpensesForYear: (groupId, year) => {
+        const expenses = database.expenses
           .findByGroupId(groupId, 100000)
-          .filter((e) => e.date.startsWith(`${year}-`)),
+          .filter((e) => e.date.startsWith(`${year}-`));
+        copiedByYear.set(year, expenses);
+        return expenses;
+      },
       loadBudgetsForYear: (groupId, year) =>
         database.budgets.findByGroupId(groupId).filter((b) => b.month.startsWith(`${year}-`)),
       setSpreadsheetIdForYear: (groupId, year, spreadsheetId) =>
-        database.groupSpreadsheets.setYear(groupId, year, spreadsheetId),
+        database.transaction(() => {
+          database.groupSpreadsheets.setYear(groupId, year, spreadsheetId);
+          bindBankProposalSheetReplacement(groupId, copiedByYear.get(year) ?? [], spreadsheetId);
+        }),
       getExchangeRate,
     },
     conn,
@@ -290,7 +303,8 @@ export async function fullSyncAfterReconnect(groupId: number): Promise<void> {
     report.sheetRowsSkippedNoOwner = importResult.skippedNoOwner;
 
     // Step 4: DB → Sheet expenses (push missing)
-    report.dbToSheetExpenses = await pushMissingExpensesToSheet(freshGroup);
+    const expensePush = await pushMissingExpensesToSheet(freshGroup);
+    report.dbToSheetExpenses = expensePush.pushed;
 
     // Step 5: Sheet → DB budgets (import from all month tabs)
     report.sheetToBudgets = await importBudgetsFromSheet(freshGroup);
@@ -300,7 +314,14 @@ export async function fullSyncAfterReconnect(groupId: number): Promise<void> {
     report.budgetTabsCreated = budgetResult.tabsCreated;
     report.budgetRowsWritten = budgetResult.rowsWritten;
 
-    await sendMessage(formatFullSyncReport(report));
+    const unresolved = Math.max(
+      expensePush.unresolved,
+      protectedBankProposalExpenseIds(groupId).size,
+    );
+    await sendMessage(
+      formatFullSyncReport(report) +
+        (unresolved > 0 ? `\n\n⏳ Ожидают сверки с таблицей: ${unresolved}` : ''),
+    );
   } catch (err) {
     logger.error({ err }, '[RECONNECT] Full sync failed');
     await sendMessage(
@@ -428,15 +449,22 @@ async function ensureCurrentYearSpreadsheet(group: Group): Promise<number | null
  *
  * Returns count of pushed expenses.
  */
-async function pushMissingExpensesToSheet(group: Group): Promise<number> {
-  if (!group.google_refresh_token || !group.spreadsheet_id) return 0;
+async function pushMissingExpensesToSheet(
+  group: Group,
+): Promise<{ pushed: number; unresolved: number }> {
+  if (!group.google_refresh_token || !group.spreadsheet_id)
+    return { pushed: 0, unresolved: protectedBankProposalExpenseIds(group.id).size };
 
+  const recovery = await recoverBankProposalSheetDelivery(group.id);
+  const bankOwned = bankProposalExpenseIds(group.id);
   const currentYear = new Date().getFullYear();
   const currentYearPrefix = `${currentYear}-`;
 
   const allDbExpenses = database.expenses.findByGroupId(group.id, 100000);
-  const dbExpenses = allDbExpenses.filter((e) => e.date.startsWith(currentYearPrefix));
-  if (dbExpenses.length === 0) return 0;
+  const dbExpenses = allDbExpenses.filter(
+    (e) => e.date.startsWith(currentYearPrefix) && !bankOwned.has(e.id),
+  );
+  if (dbExpenses.length === 0) return { pushed: 0, unresolved: recovery.unresolved };
 
   const { expenses: sheetExpenses } = await readExpensesFromSheet(
     googleConn(group),
@@ -457,7 +485,7 @@ async function pushMissingExpensesToSheet(group: Group): Promise<number> {
     }
   }
 
-  if (missing.length === 0) return 0;
+  if (missing.length === 0) return { pushed: 0, unresolved: recovery.unresolved };
 
   logger.info(`[RECONNECT] Pushing ${missing.length} missing current-year expenses to sheet`);
   const recorder = getExpenseRecorder();
@@ -465,9 +493,9 @@ async function pushMissingExpensesToSheet(group: Group): Promise<number> {
     await recorder.pushToSheet(group.id, missing);
   } catch (err) {
     logger.error({ err }, '[RECONNECT] Failed to push missing expenses to sheet');
-    return 0;
+    return { pushed: 0, unresolved: recovery.unresolved };
   }
-  return missing.length;
+  return { pushed: missing.length, unresolved: recovery.unresolved };
 }
 
 /** Build dedup key from first currency in the row (multi-currency rows are filtered upstream) */

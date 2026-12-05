@@ -946,3 +946,38 @@ describe('handleBankReceiptCallback', () => {
     );
   });
 });
+
+test('a corrected bank amount refreshes old buttons and requires the current revision', async () => {
+  mockExpenses.create.mockReturnValue({ id: 99 });
+  const tx = makeTx({ amount: 25, evidence_revision: 1 });
+  mockGroups.findByTelegramGroupId.mockReturnValue(group);
+  mockUsers.findByTelegramId.mockReturnValue(user);
+  mockBankTransactions.findById.mockReturnValue(tx);
+  mockTransaction.mockImplementation((fn) => fn());
+
+  const old = makeCallbackCtx({ data: 'bank_confirm:7' });
+  await handleBankConfirmCallback(old as never, 7, 100);
+  await handleBankConfirmCallback(old as never, 7, 100);
+  expect(mockExpenses.create).not.toHaveBeenCalled();
+  expect(mockBankTransactions.setEditInProgress).not.toHaveBeenCalled();
+  const refresh = (senderModule.editMessageText as ReturnType<typeof mock>).mock.calls[0];
+  expect(refresh?.[1]).toContain('25');
+  expect(JSON.stringify(refresh?.[2])).toContain('bank_confirm:7:v1');
+
+  const fresh = makeCallbackCtx({ data: 'bank_confirm:7:v1' });
+  await handleBankConfirmCallback(fresh as never, 7, 100);
+  expect(mockBankTransactions.setAwaitingComment).toHaveBeenCalledWith(7, true);
+  expect(JSON.stringify(mockBankSendMessage.mock.calls.at(-1)?.[1])).toContain(
+    'bank_nocomment:7:v1',
+  );
+
+  const staleFinish = makeCallbackCtx({ data: 'bank_nocomment:7' });
+  await handleBankNoCommentCallback(staleFinish as never, 7, 100);
+  expect(mockExpenses.create).not.toHaveBeenCalled();
+  await handleBankNoCommentCallback(
+    makeCallbackCtx({ data: 'bank_nocomment:7:v1' }) as never,
+    7,
+    100,
+  );
+  expect(mockExpenses.create).toHaveBeenCalledWith(expect.objectContaining({ amount: 25 }));
+});

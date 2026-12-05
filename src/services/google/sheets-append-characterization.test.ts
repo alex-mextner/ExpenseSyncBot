@@ -164,19 +164,21 @@ describe.each(WRITERS)('%s — row building', (_name, write) => {
     expect(appendedRow()).toEqual(['2026-04-10', 'Food', 'c', 7, '', 0.0086]);
   });
 
-  test('logs an error when the API reports zero appended rows', async () => {
+  test('rejects and logs when the API reports zero appended rows', async () => {
     useHeaders(['Дата', 'Категория', 'Комментарий', 'EUR (calc)', 'RSD (дин.)', 'Rate (→EUR)']);
     mockValuesAppend.mockResolvedValueOnce({
       data: { updates: { updatedRange: 'Expenses!A2', updatedRows: 0 } },
     });
-    await write({
-      date: '2026-04-10',
-      category: 'Food',
-      comment: 'c',
-      amounts: { RSD: 500 },
-      eurAmount: 4.3,
-      rate: 0.0086,
-    });
+    await expect(
+      write({
+        date: '2026-04-10',
+        category: 'Food',
+        comment: 'c',
+        amounts: { RSD: 500 },
+        eurAmount: 4.3,
+        rate: 0.0086,
+      }),
+    ).rejects.toThrow('append confirmation');
     expect(logMock.error).toHaveBeenCalledTimes(1);
   });
 

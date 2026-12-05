@@ -7,10 +7,8 @@
 # could not save that work off this machine (#340). No workflow runs on a push of them; work that
 # ships goes through a PR, whose CI runs the suite, from a branch whose push runs it here too.
 #
-# The full suite never runs on the shared workstation (CLAUDE.md § Heavy work runs on the server):
-# where server-run is installed the push waits for the server run; elsewhere it runs locally.
-# Absolute path first: a GUI/IDE git has no ~/.local/bin on PATH, and a silent local fallback on
-# that machine is the overload this exists to prevent.
+# Full suites run on an isolated RunPod runner; never on the shared workstation or server.
+# A missing approved runner fails closed. The suite's exit status still gates every feature push.
 set -eu
 
 preservation=0
@@ -32,9 +30,10 @@ if [ "$preservation" -gt 0 ] && [ "$other" -eq 0 ]; then
   exit 0
 fi
 
-r="$HOME/.agents/skills/server-offload/server-run"
-[ -x "$r" ] || r=$(command -v server-run) || r=
+r="$HOME/.agents/skills/runpod-offload/runpod-run"
+[ -x "$r" ] || r=$(command -v runpod-run) || r=
 if [ -n "$r" ]; then
-  exec "$r" -- bun run test
+  exec "$r" --timeout 900 -- bun run test
 fi
-exec bun run test
+echo 'pre-push: runpod-run is required for the full test suite; no local fallback' >&2
+exit 2

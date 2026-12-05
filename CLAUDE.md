@@ -31,33 +31,25 @@ bun run format        # format with Biome
 node_modules/.bin/lefthook install --force
 ```
 
-### Heavy work runs on the server
+### Heavy work placement
 
-This workstation is shared by many agent sessions, the review queue and the owner's own
-desktop; a full suite here starves all of them (it froze the machine twice on 2026-10-10).
-**Rule: locally, a single test file at most; the full suite, coverage, whole-repo typecheck and
-docker go to the owner's server** via the shared `server-offload` skill
-(script `~/.agents/skills/server-offload/server-run`, on PATH as `server-run`). Never the
-production host (bananapi-m4) for heavy work.
-
-Heavy here: `bun run test` (the isolated runner over every test file), `bun run
-test:coverage`.
+The workstation and the owner's servers are shared. Locally, run at most one focused test file
+or a quick changed-file check. Full test suites and coverage run through the provisioned `runpod-offload` runner or established CI.
+Other heavy work, including whole-repository type checks and knip, keeps the approved
+`server-offload` lane under nice and the shared server slot. Never run heavy work on production.
 
 ```bash
-server-run -- bun run test                  # full suite on the server
-server-run -- bun run test:coverage         # coverage
-bun test src/<area>/<one>.test.ts           # local: one file, that's the limit
+runpod-run --timeout 900 -- bun run test    # isolated full suite, exit status preserved
+server-run -- bun run type-check
+bun test src/<area>/<one>.test.ts          # one bounded local file
 ```
 
-The pre-push hook (`lefthook.yml`) runs the same `server-run -- bun run test`
-(`~/.agents/skills/server-offload/server-run` by absolute path, else `server-run` on PATH; machines
-with neither run it locally). The
-sync copies every tracked and untracked-but-not-ignored file in the checkout to the server:
-keep secrets (only `.env`, `.env.development.local`, `.env.test.local` and `.env.production.local` are ignored; a stray `.env.staging.local`, `tokens.local`, downloaded credential, …) out of
-the checkout or git-ignored before offloading — tests need no credentials.
-
-`server-run --status` lists the remote checkouts; run `server-run --clean` when you finish a task so
-stale checkouts do not pile up on the server.
+The pre-push hook uses `~/.agents/skills/runpod-offload/runpod-run` (or `runpod-run` on PATH)
+and fails closed when no approved runner is available. It preserves the existing exemption
+for preservation-only refs; feature branches always run the full suite. Source sync excludes
+ignored files; keep credentials and private financial snapshots outside the checkout. Tests
+need no production credentials. The runner terminates its pod on completion; verify its
+`--status` before finishing the task.
 
 ### Deployment
 
@@ -605,7 +597,7 @@ ssh root@bananapi-m4 'su - www-data -c "pm2 list"'
 
 AI-статистика по провайдерам (read-only, дёшево): `ssh root@bananapi-m4 'su - www-data -c "cd /var/www/ExpenseSyncBot && bun scripts/report-ai-usage.ts --days 7"'` (`DATABASE_PATH` берётся из окружения, иначе `./data/expenses.db`; на проде БД лежит в `/var/www/ExpenseSyncBot/data/expenses.db`).
 
-**Никаких тяжёлых проверок на проде.** У bananapi-m4 всего 2 GB RAM (1.7 GB доступно) и zram-swap. На прежнем хосте (odroidn2) 2026-10-12 агент запустил бенчмарк ONNX-эмбеддингов (модель 118 MB) — нехватка памяти и перезагрузка сервера с прод-ботом. Не загружай модели, не гоняй бенчмарки и браузерные проверки на проде — тяжёлую работу гоняй на сервере владельца (`server-run`, § Heavy work runs on the server). Любая проверка на самом устройстве — только в окне, согласованном с владельцем.
+**Никаких тяжёлых проверок на проде.** У bananapi-m4 всего 2 GB RAM (1.7 GB доступно) и zram-swap. На прежнем хосте (odroidn2) 2026-10-12 агент запустил бенчмарк ONNX-эмбеддингов (модель 118 MB) — нехватка памяти и перезагрузка сервера с прод-ботом. Не загружай модели, не гоняй бенчмарки и браузерные проверки на проде — полные тесты и coverage гоняй через `runpod-run` или установленный CI, другую тяжёлую работу — через согласованный `server-offload`. Любая проверка на самом устройстве — только в окне, согласованном с владельцем.
 
 ### AI chat logs
 
@@ -699,11 +691,11 @@ AI-статистика по провайдерам (read-only, дёшево): `
 - **Changing tests to match code is a red flag**: always analyze WHY.
 - **Every commit must have tests**: no committing code without corresponding test coverage. Tests are NOT a "separate task" — they are part of the same unit of work as the code they cover. Never defer tests to a follow-up.
 - **Regression tests for every bugfix**: reproduce the exact bug scenario in a test BEFORE fixing.
-- **Maintain ~80% test coverage**: run `bun run test:coverage` regularly (on the server — § Heavy work runs on the server). New files must have corresponding test files.
+- **Maintain ~80% test coverage**: run `bun run test:coverage` regularly (through the provisioned RunPod runner or established CI — § Heavy work placement). New files must have corresponding test files.
 - **Commit atomically and often**: after each logical unit of work (feature, bugfix, refactor), commit immediately. Don't accumulate 30+ changed files.
 - **`mock.module()` is safe** — each test file runs in its own process via `scripts/test-runner.ts`. Use `mock.module()` freely for mocking dependencies. Use `spyOn` when you need to assert call counts or arguments on a real implementation.
 - **Database in tests uses `:memory:`** — `initDatabase()` detects `NODE_ENV=test` and uses in-memory SQLite instead of file-based `./data/expenses.db`. This prevents `SQLITE_BUSY_RECOVERY` errors when 14 parallel test processes compete for the same database file. Never change this to file-based in tests.
-- **Always run tests via `bun run test`** (isolated runner, on the server — § Heavy work runs on the server), not `bun test` directly — the latter runs all files in one process and mock.module leaks between files. Use `bun test <file>` only for running a single file.
+- **Always run tests via `bun run test`** (isolated test runner through RunPod or established CI — § Heavy work placement), not `bun test` directly — the latter runs all files in one process and mock.module leaks between files. Use `bun test <file>` only for running a single file.
 - **Coverage**: run `bun run test:coverage` — uses single-process `bun test --coverage` (coverage requires single process). Isolated runner does not collect coverage.
 - **Test logging discipline**: every test that exercises code with logging MUST mock the logger:
   - Error-path tests: mock logger AND assert expected error/warn calls (`expect(logMock.error).toHaveBeenCalled()`)
@@ -780,8 +772,9 @@ const logger = createLogger('my-module');
 
 `lefthook.yml` configures pre-commit and pre-push hooks:
 - **pre-commit**: typecheck + biome lint on staged files
-- **pre-push**: full test suite (`scripts/pre-push-tests.sh`) — on the server where `server-run` is
-  installed (the shared workstation; § Heavy work runs on the server), locally elsewhere. A push
+- **pre-push**: full test suite (`scripts/pre-push-tests.sh`) — through the provisioned `runpod-run`
+  runner; it fails closed when that runner is unavailable. Established CI also runs the full suite.
+  A push
   whose every ref is a preservation ref (`refs/wip/*` checkpoints, `refs/heads/archive/*`
   branches) skips it: those hold work as it was left, and no workflow runs on a push of them.
 
