@@ -1,5 +1,6 @@
 // Bank transaction storage — all read queries require group_id for isolation.
 import type { Database } from 'bun:sqlite';
+import { bankOriginalAmount } from '../../services/bank/subscription-data';
 import { resolvePeriodDates } from '../../utils/period';
 import type {
   BankTransaction,
@@ -90,6 +91,145 @@ export class BankTransactionsRepository {
    */
   insertIgnore(data: CreateBankTransactionData): BankTransaction | null {
     return this.insert(data, 'DO NOTHING');
+  }
+
+  /** Refresh unlinked bank evidence while preserving booking time and accounting decisions. */
+  storeEvidence(
+    data: CreateBankTransactionData,
+    observedAt: string,
+    mode: 'live' | 'historical' = 'live',
+  ): BankTransaction | null {
+    return this.db.transaction(() => {
+      const inserted = this.insertIgnore(data);
+      const current =
+        inserted ??
+        this.db
+          .query<BankTransaction, [number, string]>(
+            'SELECT * FROM bank_transactions WHERE connection_id = ? AND external_id = ?',
+          )
+          .get(data.connection_id, data.external_id);
+      if (!current) return null;
+      const isBooked =
+        this.db
+          .query<{ value: number }, [string, string]>(
+            "SELECT CASE WHEN json_valid(?) THEN json_type(?, '$.hold') = 'false' ELSE 0 END AS value",
+          )
+          .get(data.raw_data, data.raw_data)?.value === 1;
+      if (inserted) {
+        this.db
+          .query('UPDATE bank_transactions SET booked_at = ?, booking_origin = ? WHERE id = ?')
+          .run(isBooked ? observedAt : null, mode, inserted.id);
+        return this.db
+          .query<BankTransaction, [number]>('SELECT * FROM bank_transactions WHERE id = ?')
+          .get(inserted.id);
+      }
+      if (
+        (current.status !== 'pending' &&
+          !(
+            current.status === 'skipped_reversal' &&
+            current.sign_type !== 'debit' &&
+            data.sign_type !== 'debit'
+          )) ||
+        current.matched_expense_id !== null ||
+        current.matched_receipt_id !== null ||
+        current.edit_in_progress ||
+        current.awaiting_comment
+      )
+        return null;
+      if (current.booked_at && !isBooked) return null;
+      const merged =
+        this.db
+          .query<{ raw: string }, [string, string, string, string]>(
+            'SELECT CASE WHEN json_valid(?) AND json_valid(?) THEN json_patch(?, ?) ELSE ?1 END AS raw',
+          )
+          .get(data.raw_data, current.raw_data, current.raw_data, data.raw_data)?.raw ??
+        data.raw_data;
+      const wasHeld =
+        this.db
+          .query<{ value: number }, [string, string]>(
+            "SELECT CASE WHEN json_valid(?) THEN json_type(?, '$.hold') = 'true' ELSE 0 END AS value",
+          )
+          .get(current.raw_data, current.raw_data)?.value === 1;
+      const next = {
+        account_id: data.account_id ?? null,
+        date: data.date,
+        time: data.time ?? null,
+        amount: data.amount,
+        currency: data.currency,
+        sign_type: data.sign_type,
+        invoice_amount: data.invoice_amount ?? null,
+        invoice_currency: data.invoice_currency ?? null,
+        merchant: data.merchant ?? null,
+        merchant_normalized: data.merchant_normalized ?? current.merchant_normalized,
+        mcc: data.mcc ?? null,
+        raw_data: merged,
+        booked_at: current.booked_at ?? (isBooked ? observedAt : null),
+        booking_origin:
+          mode === 'live' && wasHeld && isBooked
+            ? 'live'
+            : (current.booking_origin ?? 'historical'),
+      };
+      const previous = {
+        account_id: current.account_id,
+        date: current.date,
+        time: current.time,
+        amount: current.amount,
+        currency: current.currency,
+        sign_type: current.sign_type,
+        invoice_amount: current.invoice_amount,
+        invoice_currency: current.invoice_currency,
+        merchant: current.merchant,
+        merchant_normalized: current.merchant_normalized,
+        mcc: current.mcc,
+        raw_data: current.raw_data,
+        booked_at: current.booked_at ?? null,
+        booking_origin: current.booking_origin ?? 'historical',
+      };
+      if (JSON.stringify(next) === JSON.stringify(previous)) return null;
+      const economicFacts = (row: typeof next) =>
+        JSON.stringify([
+          row.account_id,
+          row.date,
+          row.time,
+          row.amount,
+          row.currency,
+          row.sign_type,
+          row.merchant,
+          row.merchant_normalized,
+          row.mcc,
+          bankOriginalAmount(row),
+          row.booked_at !== null,
+        ]);
+      const evidenceRevision =
+        (current.evidence_revision ?? 0) +
+        (economicFacts(next) === economicFacts(previous) ? 0 : 1);
+      this.db
+        .query(`UPDATE bank_transactions SET account_id = ?, date = ?, time = ?, amount = ?,
+        currency = ?, sign_type = ?, invoice_amount = ?, invoice_currency = ?, merchant = ?,
+        merchant_normalized = ?, mcc = ?, raw_data = ?, booked_at = ?, booking_origin = ?,
+        evidence_revision = ? WHERE id = ?`)
+        .run(
+          next.account_id,
+          next.date,
+          next.time,
+          next.amount,
+          next.currency,
+          next.sign_type,
+          next.invoice_amount,
+          next.invoice_currency,
+          next.merchant,
+          next.merchant_normalized,
+          next.mcc,
+          next.raw_data,
+          next.booked_at,
+          next.booking_origin,
+          evidenceRevision,
+          current.id,
+        );
+      return this.db
+        .query<BankTransaction, [number]>('SELECT * FROM bank_transactions WHERE id = ?')
+        .get(current.id);
+    })();
   }
 
   /** Reconcile transfer legs that an older sync may have stored as ordinary transactions. */

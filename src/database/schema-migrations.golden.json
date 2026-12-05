@@ -304,7 +304,7 @@
       "type": "table",
       "name": "bank_transactions",
       "tbl_name": "bank_transactions",
-      "sql": "CREATE TABLE bank_transactions (\n            id INTEGER PRIMARY KEY AUTOINCREMENT,\n            connection_id INTEGER NOT NULL\n              REFERENCES bank_connections(id) ON DELETE CASCADE,\n            external_id TEXT NOT NULL,\n            date TEXT NOT NULL,\n            amount REAL NOT NULL,\n            sign_type TEXT NOT NULL DEFAULT 'debit'\n              CHECK(sign_type IN ('debit', 'credit', 'reversal')),\n            currency TEXT NOT NULL,\n            merchant TEXT,\n            merchant_normalized TEXT,\n            mcc INTEGER,\n            raw_data TEXT NOT NULL,\n            matched_expense_id INTEGER REFERENCES expenses(id) ON DELETE SET NULL,\n            telegram_message_id INTEGER,\n            edit_in_progress INTEGER NOT NULL DEFAULT 0,\n            status TEXT NOT NULL DEFAULT 'pending'\n              CHECK(status IN ('pending', 'confirmed', 'skipped', 'skipped_reversal')),\n            created_at TEXT NOT NULL DEFAULT (datetime('now')), prefill_category TEXT, prefill_comment TEXT, awaiting_comment INTEGER NOT NULL DEFAULT 0, time TEXT, account_id TEXT, invoice_amount REAL, invoice_currency TEXT, matched_receipt_id INTEGER REFERENCES receipts(id) ON DELETE SET NULL,\n            UNIQUE(connection_id, external_id)\n          )"
+      "sql": "CREATE TABLE bank_transactions (\n            id INTEGER PRIMARY KEY AUTOINCREMENT,\n            connection_id INTEGER NOT NULL\n              REFERENCES bank_connections(id) ON DELETE CASCADE,\n            external_id TEXT NOT NULL,\n            date TEXT NOT NULL,\n            amount REAL NOT NULL,\n            sign_type TEXT NOT NULL DEFAULT 'debit'\n              CHECK(sign_type IN ('debit', 'credit', 'reversal')),\n            currency TEXT NOT NULL,\n            merchant TEXT,\n            merchant_normalized TEXT,\n            mcc INTEGER,\n            raw_data TEXT NOT NULL,\n            matched_expense_id INTEGER REFERENCES expenses(id) ON DELETE SET NULL,\n            telegram_message_id INTEGER,\n            edit_in_progress INTEGER NOT NULL DEFAULT 0,\n            status TEXT NOT NULL DEFAULT 'pending'\n              CHECK(status IN ('pending', 'confirmed', 'skipped', 'skipped_reversal')),\n            created_at TEXT NOT NULL DEFAULT (datetime('now')), prefill_category TEXT, prefill_comment TEXT, awaiting_comment INTEGER NOT NULL DEFAULT 0, time TEXT, account_id TEXT, invoice_amount REAL, invoice_currency TEXT, matched_receipt_id INTEGER REFERENCES receipts(id) ON DELETE SET NULL, booked_at TEXT, evidence_revision INTEGER NOT NULL DEFAULT 0, booking_origin TEXT NOT NULL DEFAULT 'historical'\n        CHECK(booking_origin IN ('live', 'historical')),\n            UNIQUE(connection_id, external_id)\n          )"
     },
     {
       "type": "index",
@@ -569,6 +569,114 @@
       "name": "bank_sync_leases",
       "tbl_name": "bank_sync_leases",
       "sql": "CREATE TABLE bank_sync_leases (\n      connection_id INTEGER PRIMARY KEY REFERENCES bank_connections(id) ON DELETE CASCADE,\n      owner TEXT NOT NULL,\n      expires_at INTEGER NOT NULL\n    )"
+    },
+    {
+      "type": "table",
+      "name": "bank_proposal_settings",
+      "tbl_name": "bank_proposal_settings",
+      "sql": "CREATE TABLE bank_proposal_settings (\n        group_id INTEGER PRIMARY KEY REFERENCES groups(id) ON DELETE CASCADE,\n        enabled INTEGER NOT NULL DEFAULT 0 CHECK(enabled IN (0, 1)),\n        timezone TEXT NOT NULL DEFAULT 'Europe/Belgrade',\n        enabled_at TEXT,\n        updated_at TEXT NOT NULL DEFAULT (datetime('now'))\n      )"
+    },
+    {
+      "type": "table",
+      "name": "bank_proposal_batches",
+      "tbl_name": "bank_proposal_batches",
+      "sql": "CREATE TABLE bank_proposal_batches (\n        id INTEGER PRIMARY KEY AUTOINCREMENT,\n        group_id INTEGER NOT NULL REFERENCES groups(id) ON DELETE CASCADE,\n        period_key TEXT NOT NULL,\n        message_thread_id INTEGER,\n        telegram_message_id INTEGER,\n        current_item_id INTEGER,\n        render_hash TEXT,\n        delivery_state TEXT NOT NULL DEFAULT 'pending'\n          CHECK(delivery_state IN ('pending', 'sending', 'sent', 'unknown')),\n        created_at TEXT NOT NULL DEFAULT (datetime('now')),\n        updated_at TEXT NOT NULL DEFAULT (datetime('now')),\n        UNIQUE(group_id, period_key)\n      )"
+    },
+    {
+      "type": "index",
+      "name": "sqlite_autoindex_bank_proposal_batches_1",
+      "tbl_name": "bank_proposal_batches",
+      "sql": null
+    },
+    {
+      "type": "table",
+      "name": "bank_proposal_items",
+      "tbl_name": "bank_proposal_items",
+      "sql": "CREATE TABLE bank_proposal_items (\n        id INTEGER PRIMARY KEY AUTOINCREMENT,\n        group_id INTEGER NOT NULL REFERENCES groups(id) ON DELETE CASCADE,\n        batch_id INTEGER NOT NULL REFERENCES bank_proposal_batches(id) ON DELETE CASCADE,\n        candidate_key TEXT NOT NULL,\n        merchant_key TEXT NOT NULL,\n        payload_json TEXT NOT NULL,\n        source_hash TEXT NOT NULL,\n        revision INTEGER NOT NULL DEFAULT 1,\n        status TEXT NOT NULL DEFAULT 'pending'\n          CHECK(status IN ('pending', 'recorded', 'matched', 'skipped', 'suppressed', 'stale')),\n        category_id INTEGER REFERENCES categories(id) ON DELETE SET NULL,\n        category_candidates_json TEXT NOT NULL DEFAULT '[]',\n        expense_id INTEGER REFERENCES expenses(id) ON DELETE SET NULL,\n        sheet_spreadsheet_id TEXT,\n        relation_state TEXT NOT NULL DEFAULT 'none'\n          CHECK(relation_state IN ('none', 'pending', 'same', 'new', 'unknown')),\n        sheet_state TEXT NOT NULL DEFAULT 'pending'\n          CHECK(sheet_state IN ('pending', 'sending', 'synced', 'unknown', 'delete_unknown')),\n        created_at TEXT NOT NULL DEFAULT (datetime('now')),\n        updated_at TEXT NOT NULL DEFAULT (datetime('now')),\n        UNIQUE(group_id, candidate_key)\n      )"
+    },
+    {
+      "type": "index",
+      "name": "sqlite_autoindex_bank_proposal_items_1",
+      "tbl_name": "bank_proposal_items",
+      "sql": null
+    },
+    {
+      "type": "index",
+      "name": "bank_proposal_items_batch",
+      "tbl_name": "bank_proposal_items",
+      "sql": "CREATE INDEX bank_proposal_items_batch ON bank_proposal_items(group_id, batch_id, status)"
+    },
+    {
+      "type": "table",
+      "name": "bank_proposal_sheet_deletions",
+      "tbl_name": "bank_proposal_sheet_deletions",
+      "sql": "CREATE TABLE bank_proposal_sheet_deletions (\n        proposal_id INTEGER NOT NULL REFERENCES bank_proposal_items(id) ON DELETE CASCADE,\n        group_id INTEGER NOT NULL REFERENCES groups(id) ON DELETE CASCADE,\n        expense_id INTEGER NOT NULL,\n        transaction_ids_json TEXT NOT NULL,\n        deleted_at TEXT NOT NULL DEFAULT (datetime('now')),\n        PRIMARY KEY (proposal_id, expense_id)\n      )"
+    },
+    {
+      "type": "index",
+      "name": "sqlite_autoindex_bank_proposal_sheet_deletions_1",
+      "tbl_name": "bank_proposal_sheet_deletions",
+      "sql": null
+    },
+    {
+      "type": "table",
+      "name": "bank_proposal_suppressions",
+      "tbl_name": "bank_proposal_suppressions",
+      "sql": "CREATE TABLE bank_proposal_suppressions (\n        group_id INTEGER NOT NULL REFERENCES groups(id) ON DELETE CASCADE,\n        merchant_key TEXT NOT NULL,\n        created_at TEXT NOT NULL DEFAULT (datetime('now')),\n        PRIMARY KEY(group_id, merchant_key)\n      )"
+    },
+    {
+      "type": "index",
+      "name": "sqlite_autoindex_bank_proposal_suppressions_1",
+      "tbl_name": "bank_proposal_suppressions",
+      "sql": null
+    },
+    {
+      "type": "table",
+      "name": "bank_reconciliation_hints",
+      "tbl_name": "bank_reconciliation_hints",
+      "sql": "CREATE TABLE bank_reconciliation_hints (\n        connection_id INTEGER NOT NULL REFERENCES bank_connections(id) ON DELETE CASCADE,\n        external_id TEXT NOT NULL,\n        possible_expense_ids_json TEXT NOT NULL DEFAULT '[]',\n        evidence_at TEXT NOT NULL,\n        source TEXT NOT NULL,\n        resolution TEXT CHECK(resolution IS NULL OR resolution = 'new'),\n        PRIMARY KEY(connection_id, external_id)\n      )"
+    },
+    {
+      "type": "index",
+      "name": "sqlite_autoindex_bank_reconciliation_hints_1",
+      "tbl_name": "bank_reconciliation_hints",
+      "sql": null
+    },
+    {
+      "type": "table",
+      "name": "bank_subscription_series",
+      "tbl_name": "bank_subscription_series",
+      "sql": "CREATE TABLE bank_subscription_series (\n        group_id INTEGER NOT NULL REFERENCES groups(id) ON DELETE CASCADE,\n        series_key TEXT NOT NULL,\n        payload_json TEXT NOT NULL,\n        PRIMARY KEY(group_id, series_key)\n      )"
+    },
+    {
+      "type": "index",
+      "name": "sqlite_autoindex_bank_subscription_series_1",
+      "tbl_name": "bank_subscription_series",
+      "sql": null
+    },
+    {
+      "type": "table",
+      "name": "bank_fx_rates",
+      "tbl_name": "bank_fx_rates",
+      "sql": "CREATE TABLE bank_fx_rates (\n        rate_date TEXT NOT NULL,\n        currency TEXT NOT NULL,\n        usd_per_unit REAL NOT NULL CHECK(usd_per_unit > 0),\n        source TEXT NOT NULL,\n        PRIMARY KEY(rate_date, currency)\n      )"
+    },
+    {
+      "type": "index",
+      "name": "sqlite_autoindex_bank_fx_rates_1",
+      "tbl_name": "bank_fx_rates",
+      "sql": null
+    },
+    {
+      "type": "table",
+      "name": "merchant_lookup_cache",
+      "tbl_name": "merchant_lookup_cache",
+      "sql": "CREATE TABLE merchant_lookup_cache (\n        merchant_key TEXT PRIMARY KEY,\n        evidence_json TEXT NOT NULL,\n        expires_at TEXT NOT NULL,\n        updated_at TEXT NOT NULL DEFAULT (datetime('now'))\n      )"
+    },
+    {
+      "type": "index",
+      "name": "sqlite_autoindex_merchant_lookup_cache_1",
+      "tbl_name": "merchant_lookup_cache",
+      "sql": null
     }
   ],
   "migrations": [
@@ -630,6 +738,7 @@
     "056_create_budget_prompts",
     "057_budget_prompt_target_month",
     "058_ai_usage_native_cache",
-    "059_bank_sync_leases"
+    "059_bank_sync_leases",
+    "060_bank_spending_proposals"
   ]
 }

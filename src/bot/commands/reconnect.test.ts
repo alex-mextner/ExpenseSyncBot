@@ -122,6 +122,17 @@ mock.module('../../services/google/sheets', () => ({
   isRateLimitError: () => false,
 }));
 
+mock.module('../../services/bank/proposal-sheet-delivery', () => ({
+  bankProposalExpenseIds: () => new Set<number>(),
+  protectedBankProposalExpenseIds: () => new Set<number>(),
+  flushBankProposalSheetDelivery: async () => {},
+  recoverBankProposalSheetDelivery: async () => ({ requeued: 0, unresolved: 0 }),
+  bindBankProposalSheetReplacement: () => {},
+  deleteSyncedBankProposalExpense: () => false,
+  prepareBankProposalRollback: () => new Map(),
+  restoreBankProposalRollback: () => {},
+}));
+
 const pushToSheetMock = mock(async (..._args: unknown[]) => {});
 
 mock.module('../../services/expense-recorder', () => ({

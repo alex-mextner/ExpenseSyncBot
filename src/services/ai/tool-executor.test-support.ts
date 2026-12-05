@@ -179,17 +179,20 @@ export const mockRecurringPatterns = {
 };
 
 mock.module('../../database', () => ({
-  database: mockDatabase({
-    expenses: mockExpenses,
-    budgets: mockBudgets,
-    categories: mockCategories,
-    groups: mockGroups,
-    users: mockUsers,
-    bankTransactions: mockBankTransactions,
-    bankAccounts: mockBankAccounts,
-    bankConnections: mockBankConnections,
-    recurringPatterns: mockRecurringPatterns,
-  }),
+  database: {
+    queryAll: mock(() => []),
+    ...mockDatabase({
+      expenses: mockExpenses,
+      budgets: mockBudgets,
+      categories: mockCategories,
+      groups: mockGroups,
+      users: mockUsers,
+      bankTransactions: mockBankTransactions,
+      bankAccounts: mockBankAccounts,
+      bankConnections: mockBankConnections,
+      recurringPatterns: mockRecurringPatterns,
+    }),
+  },
 }));
 
 // Mock Google Sheets (used by sync/write tools)

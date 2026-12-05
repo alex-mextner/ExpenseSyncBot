@@ -1,5 +1,8 @@
 /** Inline keyboard callback handler — processes button presses for OAuth, budget, and receipt flows */
+
+import { chatStorage } from '../../utils/chat-context';
 import { createLogger } from '../../utils/logger.ts';
+import { handleBankProposalCallback } from '../commands/bank/proposal-callbacks';
 import { handleDevCallback } from '../commands/dev';
 import { handleSettingsCallback } from '../commands/settings';
 
@@ -38,6 +41,18 @@ const logger = createLogger('callback.handler');
  * "__proto__" can never resolve to an inherited member.
  */
 const ROUTES = new Map<string, RouteHandler>([
+  [
+    'bank_proposal',
+    ({ ctx, params, chatId, telegramId }) =>
+      handleBankProposalCallback({
+        params,
+        chatId,
+        telegramId,
+        messageId: ctx.message?.id,
+        threadId: chatStorage.getStore()?.threadId ?? null,
+        answer: (text) => ctx.answerCallbackQuery(text ? { text } : undefined),
+      }),
+  ],
   ['feedback_cancel', handleFeedbackCancel],
   ['settings', ({ ctx, params }) => handleSettingsCallback(ctx, params)],
   ['setup', handleSetupChoice],

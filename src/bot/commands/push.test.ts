@@ -76,6 +76,17 @@ mock.module('../../services/google/sheets', () => ({
 
 // ── Import after mocks ────────────────────────────────────────────────────
 
+mock.module('../../services/bank/proposal-sheet-delivery', () => ({
+  bankProposalExpenseIds: () => new Set<number>(),
+  protectedBankProposalExpenseIds: () => new Set<number>(),
+  flushBankProposalSheetDelivery: async () => {},
+  recoverBankProposalSheetDelivery: async () => ({ requeued: 0, unresolved: 0 }),
+  bindBankProposalSheetReplacement: () => {},
+  deleteSyncedBankProposalExpense: () => false,
+  prepareBankProposalRollback: () => new Map(),
+  restoreBankProposalRollback: () => {},
+}));
+
 const { handlePushCommand } = await import('./push');
 
 // ── Fixtures ──────────────────────────────────────────────────────────────
