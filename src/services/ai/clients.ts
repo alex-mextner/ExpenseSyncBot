@@ -38,7 +38,7 @@ export function zaiClient(): OpenAI {
 export function claudeClient(): OpenAI {
   if (!_claude) {
     _claude = createClaudeClient({
-      tokens: [env.CLAUDE_API_TOKEN, env.CLAUDE_API_TOKEN2],
+      tokens: [env.CLAUDE_API_TOKEN, env.CLAUDE_API_TOKEN2, env.CLAUDE_API_TOKEN3],
       transport: env.AI_CLAUDE_TRANSPORT ?? 'native',
       baseURL: env.CLAUDE_BASE_URL,
       timeout: DEFAULT_TIMEOUT_MS,

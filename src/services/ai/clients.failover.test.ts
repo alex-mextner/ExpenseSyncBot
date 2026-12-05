@@ -11,6 +11,7 @@ const mockEnv = {
   AI_BASE_URL: 'https://zai.test/v1',
   CLAUDE_API_TOKEN: 'primary-key',
   CLAUDE_API_TOKEN2: 'secondary-key',
+  CLAUDE_API_TOKEN3: '',
   CLAUDE_BASE_URL: 'https://claude.test/v1',
   CLAUDE_MODEL: 'claude-haiku-fixture',
   AI_SMART_CHAIN: { order: ['claude'], fromEnv: true, fallback: ['claude'] },
@@ -86,12 +87,29 @@ describe('Claude credential wiring through the real SDK', () => {
     logMock.error.mockClear();
     mockEnv.CLAUDE_API_TOKEN = 'primary-key';
     mockEnv.CLAUDE_API_TOKEN2 = 'secondary-key';
+    mockEnv.CLAUDE_API_TOKEN3 = '';
   });
   afterEach(() => {
     globalThis.fetch = originalFetch;
     resetClients();
     expect(logMock.warn).not.toHaveBeenCalled();
     expect(logMock.error).not.toHaveBeenCalled();
+  });
+
+  it('reaches fallback 2 after both earlier credentials reject authentication', async () => {
+    mockEnv.CLAUDE_API_TOKEN3 = 'third-key';
+    const attempts: (string | null)[] = [];
+    globalThis.fetch = (async (_url: string | URL | Request, init?: RequestInit) => {
+      attempts.push(new Headers(init?.headers).get('authorization'));
+      if (attempts.length < 3)
+        return Response.json(
+          { error: { type: 'authentication_error', message: 'synthetic rejection' } },
+          { status: 401 },
+        );
+      return response();
+    }) as unknown as typeof fetch;
+    expect(await readClaude()).toBe('{"amount":12.5,"currency":"EUR"}');
+    expect(attempts).toEqual(['Bearer primary-key', 'Bearer secondary-key', 'Bearer third-key']);
   });
 
   it('repeats the identical model request with the secondary credential after rejected authentication', async () => {
@@ -165,6 +183,19 @@ describe('Claude credential wiring through the real SDK', () => {
     }) as unknown as typeof fetch;
     expect(await readClaude()).toBe('{"amount":12.5,"currency":"EUR"}');
     expect(authorizations).toEqual(['Bearer secondary-key']);
+  });
+
+  it('accepts the third credential when both earlier keys are absent', async () => {
+    mockEnv.CLAUDE_API_TOKEN = '';
+    mockEnv.CLAUDE_API_TOKEN2 = '';
+    mockEnv.CLAUDE_API_TOKEN3 = 'third-key';
+    const authorizations: (string | null)[] = [];
+    globalThis.fetch = (async (_url: string | URL | Request, init?: RequestInit) => {
+      authorizations.push(new Headers(init?.headers).get('authorization'));
+      return response();
+    }) as unknown as typeof fetch;
+    expect(await readClaude()).toBe('{"amount":12.5,"currency":"EUR"}');
+    expect(authorizations).toEqual(['Bearer third-key']);
   });
 
   it('records the rejected credential and successful secondary as separate provider attempts', async () => {
