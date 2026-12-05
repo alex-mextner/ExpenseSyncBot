@@ -314,14 +314,19 @@ export function createClaudeCredentialPool(
         if (!token) break;
         const remaining = options.timeoutMs - (performance.now() - startedAt);
         if (remaining <= 0 && !lastFailure) throw new CredentialAttemptTimeoutError();
-        // A sliver of budget cannot complete a request and would cool a healthy key; keep the real failure.
-        if (lastFailure && remaining < Math.min(options.timeoutMs / 4, MIN_USEFUL_ATTEMPT_MS))
+        // Keep a usable final slice after earlier attempts each consume half the remainder.
+        // The two-key floor stays timeout/4; extra fallbacks must not be excluded by that old floor.
+        if (
+          lastFailure &&
+          remaining < Math.min(options.timeoutMs / 2 ** credentials.length, MIN_USEFUL_ATTEMPT_MS)
+        )
           break;
         attempted.add(token);
         const result = await attempt(
           operation,
           token,
-          remaining / eligible.length,
+          // An extra fallback must not shorten the primary's established half-budget allowance.
+          remaining / Math.min(eligible.length, 2),
           options,
           lastFailure,
         );

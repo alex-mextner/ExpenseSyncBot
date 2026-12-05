@@ -30,6 +30,55 @@ test('healthy primary keeps identical result and counts one HTTP attempt', async
   expect(attempts).toBe(1);
 });
 
+test('a third credential preserves a healthy primary header allowance and avoids cooldown', async () => {
+  const seen: string[] = [];
+  const pool = createClaudeCredentialPool(['primary', 'backup', 'fallback2']);
+  const result = await pool.run(
+    async (token) => {
+      seen.push(token);
+      if (token === 'primary') await Bun.sleep(1600);
+      return token;
+    },
+    { timeoutMs: 4000 },
+  );
+  expect(result).toBe('primary');
+  expect(await pool.run(async (token) => token, options)).toBe('primary');
+  expect(seen).toEqual(['primary']);
+});
+
+test('two timed-out credentials leave a useful attempt for the third within the deadline', async () => {
+  let elapsed = 0;
+  let timeouts = 0;
+  const seen: string[] = [];
+  const clock = spyOn(performance, 'now').mockImplementation(() => elapsed);
+  try {
+    const result = await createClaudeCredentialPool(['primary', 'backup', 'fallback2']).run(
+      async (token, signal) => {
+        seen.push(token);
+        if (token === 'fallback2') return 'third answered';
+        return new Promise<never>((_resolve, reject) => {
+          signal.addEventListener(
+            'abort',
+            () => {
+              elapsed = token === 'primary' ? 2001 : 3001; // deterministic timer overhead
+              timeouts++;
+              reject(signal.reason);
+            },
+            { once: true },
+          );
+        });
+      },
+      { timeoutMs: 4000 },
+    );
+    expect(result).toBe('third answered');
+    expect(seen).toEqual(['primary', 'backup', 'fallback2']);
+    expect(timeouts).toBe(2);
+    expect(elapsed).toBeLessThan(4000);
+  } finally {
+    clock.mockRestore();
+  }
+});
+
 for (const status of [401, 402, 403, 408, 409, 429, 500, 529]) {
   test(`HTTP ${status} tries the backup once and counts both requests`, async () => {
     const seen: string[] = [];
